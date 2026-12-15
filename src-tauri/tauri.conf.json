@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "叠号",
-  "version": "0.8.0",
-  "identifier": "com.ldjx.accountmanager",
+  "productName": "舰队",
+  "version": "0.1.0",
+  "identifier": "com.cyi.fleet",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
@@ -17,8 +17,11 @@
   },
   "bundle": {
     "active": true,
-    "shortDescription": "AI 助手账号切换器",
-    "targets": ["dmg", "nsis"],
+    "shortDescription": "AI 舰队指挥台（基于叠号二次开发）",
+    "targets": [
+      "dmg",
+      "nsis"
+    ],
     "macOS": {
       "minimumSystemVersion": "14.0"
     },
