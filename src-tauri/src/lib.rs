@@ -1,7 +1,6 @@
 #[cfg(desktop)]
 mod browser_bridge;
 mod desktop_tools;
-mod extensions;
 mod group_orchestrator;
 mod group_transport;
 #[cfg(desktop)]
@@ -2910,8 +2909,6 @@ pub fn run() {
   #[cfg(mobile)]
   let builder = builder.plugin(platform::mobile::init());
 
-  let builder = extensions::register_plugins(builder);
-
   builder
     .setup(|app| {
       let app_data_dir = app.path().app_data_dir()?;
@@ -3263,7 +3260,6 @@ pub fn run() {
     .expect("error while building tauri application")
     .run(|app_handle, event| {
       if matches!(event, tauri::RunEvent::Exit) {
-        extensions::on_app_exit();
         singbox_sidecar::shutdown_all();
       }
       #[cfg(target_os = "macos")]

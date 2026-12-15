@@ -69,26 +69,9 @@ export interface DesktopExtension {
   ): boolean | Promise<boolean>;
 }
 
-interface LocalExtensionModule {
-  default?: DesktopExtension | DesktopExtension[];
-  extensions?: DesktopExtension[];
-}
-
-const localModules = import.meta.glob<LocalExtensionModule>("./local/index.ts", {
-  eager: true,
-});
-
+// 舰队版不加载任何私有扩展（原作者 Pro overlay 的内置额度/会员功能
+// 靠这里注入）。保留类型与查询接口，扩展列表恒为空。
 const loadedExtensions: DesktopExtension[] = [];
-for (const mod of Object.values(localModules)) {
-  if (Array.isArray(mod.extensions)) {
-    loadedExtensions.push(...mod.extensions);
-  }
-  if (Array.isArray(mod.default)) {
-    loadedExtensions.push(...mod.default);
-  } else if (mod.default) {
-    loadedExtensions.push(mod.default);
-  }
-}
 
 export function getDesktopExtensions(): readonly DesktopExtension[] {
   return loadedExtensions;

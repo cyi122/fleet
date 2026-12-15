@@ -173,32 +173,9 @@ fn main() {
     println!("cargo:rustc-link-lib=framework=SystemConfiguration");
     println!("cargo:rustc-link-lib=resolv");
   }
-  println!("cargo:rustc-check-cfg=cfg(has_local_extensions)");
-  println!("cargo:rerun-if-changed=src/extensions_local");
-  println!("cargo:rerun-if-changed=src/extensions_local/mod.rs");
-  println!("cargo:rerun-if-changed=src/extensions_local/commands.txt");
-
-  let mut attributes = tauri_build::Attributes::new()
+  // 舰队版不加载私有扩展（原作者 Pro overlay），无 pro 插件注入点。
+  let attributes = tauri_build::Attributes::new()
     .app_manifest(tauri_build::AppManifest::new().commands(APP_COMMANDS));
-
-  if std::path::Path::new("src/extensions_local/mod.rs").exists() {
-    println!("cargo:rustc-cfg=has_local_extensions");
-    if let Ok(raw) = std::fs::read_to_string("src/extensions_local/commands.txt") {
-      let refs: Vec<&'static str> = raw
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(|line| -> &'static str { Box::leak(line.to_string().into_boxed_str()) })
-        .collect();
-      if !refs.is_empty() {
-        let leaked: &'static [&'static str] = Box::leak(refs.into_boxed_slice());
-        attributes = attributes.plugin(
-          "pro",
-          tauri_build::InlinedPlugin::new().commands(leaked),
-        );
-      }
-    }
-  }
 
   tauri_build::try_build(attributes).expect("failed to run tauri-build");
 }
