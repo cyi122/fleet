@@ -13,6 +13,15 @@ if [ ! -f "src-tauri/gen/apple/project.yml" ]; then
   npm run tauri -- ios init --ci --skip-targets-install
 fi
 
+# cyi 修改版图标以 base64 文本入库（连接器推不了二进制），构建时解码生成各尺寸
+if [ -f "$ROOT_DIR/src-tauri/icons/icon.png.b64" ]; then
+  mkdir -p "$ROOT_DIR/src-tauri/icons/ios"
+  base64 -D -i "$ROOT_DIR/src-tauri/icons/icon.png.b64" -o "$ROOT_DIR/src-tauri/icons/icon.png" 2>/dev/null || base64 -d "$ROOT_DIR/src-tauri/icons/icon.png.b64" > "$ROOT_DIR/src-tauri/icons/icon.png"
+  for sz in 20 29 40 58 60 76 80 87 120 152 167 180 1024; do
+    sips -z $sz $sz "$ROOT_DIR/src-tauri/icons/icon.png" --out "$ROOT_DIR/src-tauri/icons/ios/AppIcon-${sz}.png" >/dev/null 2>&1 || true
+  done
+fi
+
 if [ -d "$ROOT_DIR/src-tauri/icons/ios" ] && [ -d "$ROOT_DIR/src-tauri/gen/apple/Assets.xcassets/AppIcon.appiconset" ]; then
   cp -f "$ROOT_DIR/src-tauri/icons/ios/"*.png "$ROOT_DIR/src-tauri/gen/apple/Assets.xcassets/AppIcon.appiconset/"
 fi
@@ -66,12 +75,12 @@ for sdk_dep in ("CoreFoundation.framework", "SystemConfiguration.framework", "li
             text = text.replace(anchor, f"{anchor}      {dep_line}\n", 1)
 
 text = text.replace("      PRODUCT_NAME: 叠号\n", "      PRODUCT_NAME: AccountManager\n")
-text = text.replace("      PRODUCT_NAME: 舰队\n", "      PRODUCT_NAME: AccountManager\n")
-text = text.replace("CFBundleDisplayName: 叠号", "CFBundleDisplayName: 舰队")
+text = text.replace("      PRODUCT_NAME: 叠号·cyi修改版\n", "      PRODUCT_NAME: AccountManager\n")
+text = text.replace("CFBundleDisplayName: 叠号", "CFBundleDisplayName: 叠号·cyi修改版")
 if "        CFBundleDisplayName:" not in text:
     text = text.replace(
         "        LSRequiresIPhoneOS: true\n",
-        "        CFBundleDisplayName: 舰队\n        LSRequiresIPhoneOS: true\n",
+        "        CFBundleDisplayName: 叠号·cyi修改版\n        LSRequiresIPhoneOS: true\n",
         1,
     )
 for key in ("LSSupportsOpeningDocumentsInPlace", "UIFileSharingEnabled"):

@@ -1,4 +1,13 @@
-# 叠号（Multi-Agent Account Manager）
+# 叠号 · cyi 修改版 (Multi-Agent Account Manager — cyi fork)
+
+> 本仓库是 [@ldjx7](https://github.com/ldjx7) 原项目 [叠号](https://github.com/ldjx7/multi-agent-account-manager) 的二次修改版，遵循 Apache-2.0 协议，保留原作者署名与许可证。感谢原作者开源。
+>
+> This is a modified fork of the original project by [@ldjx7](https://github.com/ldjx7): [multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager), licensed under Apache-2.0 with original attribution retained. Thanks to the original author for open-sourcing it.
+>
+> cyi 修改版主要改动 / Changes in this fork: 20+ 主流大模型 API 预置（Groq、魔塔、通义、Kimi、GLM、硅基流动等）/ 20+ mainstream LLM API presets; 移除作者赞助、交流群与内置额度入口，纯 BYOK（自带 API Key）/ removed donation, community and built-in quota entries, BYOK only; 群聊模式简化为「指挥官派活 / 一起回答」，组长可自选 / simplified group modes with selectable commander; 外部链接跳系统浏览器、中文系统弹窗、拖动排序与收起选项等移动端体验修复 / mobile UX fixes.
+>
+> 本应用免费，没有会员。API 成员需要你自己的 API Key。/ This app is free with no membership. API members use your own API keys.
+
 
 **简体中文** | [English](README.en.md)
 

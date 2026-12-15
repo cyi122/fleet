@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "舰队",
+  "productName": "叠号·cyi修改版",
   "version": "0.1.0",
   "identifier": "com.cyi.fleet",
   "build": {
@@ -17,7 +17,7 @@
   },
   "bundle": {
     "active": true,
-    "shortDescription": "AI 舰队指挥台（基于叠号二次开发）",
+    "shortDescription": "叠号 cyi 修改版（基于原作者 ldjx7 的叠号二次开发）",
     "targets": [
       "dmg",
       "nsis"

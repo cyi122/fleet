@@ -2692,6 +2692,8 @@ let desktopQuickMenuOpen = false;
 let desktopDrawerOpen = false;
 let groupTargetPopoverOpen = false;
 let workflowMoreOpen = false;
+let groupControlsOpen = true;
+let groupControlsGroupId = "";
 // 消息列表始终手动顺序：长按拖动排定，不随新消息跳动（固定/最近切换已移除）。
 type DesktopChatSortMode = "manual" | "recent";
 function loadDesktopChatOrder(): string[] {
@@ -3413,7 +3415,7 @@ function renderGroupAvatarGrid(
 }
 
 function renderAppLogoSvg(className: string): string {
-  return `<svg class="${className}" viewBox="0 0 512 512" aria-label="叠号" role="img"><rect x="20" y="20" width="472" height="472" rx="112" fill="#1556E8"/><rect x="127" y="130" width="302" height="210" rx="36" fill="#65DED0"/><rect x="83" y="172" width="302" height="210" rx="36" fill="#F7FAFF"/><circle cx="234" cy="247" r="33" fill="#1556E8"/><path d="M 167 333 C 167 308 190 290 220 290 H 248 C 278 290 301 308 301 333 Q 301 342 292 342 H 176 Q 167 342 167 333 Z" fill="#1556E8"/></svg>`;
+  return `<svg class="${className}" viewBox="0 0 512 512" aria-label="叠号·cyi修改版" role="img"><rect x="20" y="20" width="472" height="472" rx="112" fill="#1556E8"/><rect x="127" y="130" width="302" height="210" rx="36" fill="#65DED0"/><rect x="83" y="172" width="302" height="210" rx="36" fill="#F7FAFF"/><circle cx="234" cy="247" r="33" fill="#1556E8"/><path d="M 167 333 C 167 308 190 290 220 290 H 248 C 278 290 301 308 301 333 Q 301 342 292 342 H 176 Q 167 342 167 333 Z" fill="#1556E8"/></svg>`;
 }
 
 function normalizeCloudProviderUi(provider?: CloudSyncProvider | null): "self_hosted" | "webdav" {
@@ -3643,7 +3645,7 @@ function renderDesktopTopCapsuleBar(state: ManagerSnapshot): string {
     <header class="glass-topbar" data-wx-drag="1">
       <div class="glass-topbar-left" data-wx-drag="1">
         ${renderAppLogoSvg("glass-topbar-brand-img")}
-        <span class="glass-topbar-title">${tHtml("叠号")}</span>
+        <span class="glass-topbar-title">${tHtml("叠号·cyi修改版")}</span>
         <button class="glass-icon-pill ${desktopSidebarLayout.listVisible ? "active" : ""}" data-toggle-desktop-pane="list" title="${desktopSidebarLayout.listVisible ? t("收起左侧列表") : t("展开左侧列表")}" type="button">
           <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="10" y1="3" x2="10" y2="21"/></svg>
         </button>
@@ -7414,6 +7416,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   <button id="settings-api-guide-btn" class="settings-nav-link" type="button" title="${tHtml("本应用免费，API Key 自己申请")}">
                     <span>${tHtml("免费 API 申请")}</span>
                   </button>
+                  <button id="settings-github-btn" class="settings-nav-link" type="button" title="github.com/cyi122/multi-agent-account-manager">
+                    <span>${tHtml("GitHub 项目主页")}</span>
+                  </button>
                   <button id="settings-update-btn" class="settings-nav-link" type="button">
                     <span class="settings-nav-link-icon">${ICON_UPDATE}</span>
                     <span>${tHtml("检查更新")}</span>
@@ -9241,6 +9246,18 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   </table>`
             }
           </div>
+          ${(state.externalAgents ?? []).length > 0 ? `
+          <div class="dash-api-section">
+            <div class="dash-alerts-title">${tHtml("API / CLI 成员 ({0})", (state.externalAgents ?? []).length)}</div>
+            ${(state.externalAgents ?? []).map((ext) => `
+              <div class="dash-alert-item">
+                <div class="dash-alert-info">
+                  <span class="wx-brand-tag">${ext.kind === "openai_api" ? "API" : "CLI"}</span>
+                  <span class="dash-alert-alias">${escapeHtml(ext.name || ext.id)}</span>
+                  <span class="dash-alert-msg">${escapeHtml(ext.model || ext.baseUrl || "")} · ${tHtml("平台不提供剩余量查询")}</span>
+                </div>
+              </div>`).join("")}
+          </div>` : ""}
           <div class="modal-footer">
             <button id="modal-cancel-btn" class="btn primary" type="button">${tHtml("关闭")}</button>
           </div>
@@ -9946,7 +9963,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
 
   return `
     <div class="mobile-im-header wx-mob-header">
-      <div class="mobile-im-title">${tHtml("叠号")}</div>
+      <div class="mobile-im-title">${tHtml("叠号·cyi修改版")}</div>
       <div class="mobile-im-header-actions">
         <button id="mobile-quick-menu-btn" class="ghost-icon-btn mobile-plus-btn" type="button" title="${tHtml("快捷菜单")}" aria-label="${tHtml("快捷菜单")}">${ICON_PLUS}</button>
       </div>
@@ -10192,7 +10209,7 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
         <div class="me-profile-card">
           ${renderAppLogoSvg("me-profile-logo")}
           <div class="me-profile-meta">
-            <div class="me-profile-name">${tHtml("叠号")}</div>
+            <div class="me-profile-name">${tHtml("叠号·cyi修改版")}</div>
             <div class="me-profile-sub">${tHtml("{0} 个账号 · {1} 个群聊 · {2} 个 API/CLI", state.accounts.length, state.groupChats.length, extCount)}</div>
           </div>
         </div>
@@ -10325,6 +10342,13 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
               <span class="me-cell-label">${tHtml("检查更新")}</span>
             </span>
             ${hasUpdate ? `<span class="me-update-badge">v${escapeHtml(updateState.result!.latestVersion)}</span>` : ""}
+            <span class="me-cell-arrow">›</span>
+          </button>
+          <button id="github-home-btn" class="me-cell" type="button">
+            <span class="me-cell-main">
+              <span class="me-cell-label">${tHtml("GitHub 项目主页")}</span>
+              <span class="me-cell-sub">cyi122/multi-agent-account-manager</span>
+            </span>
             <span class="me-cell-arrow">›</span>
           </button>
           <button id="api-guide-btn" class="me-cell" type="button">
@@ -12981,6 +13005,9 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
           }
           `
             : `
+        ${(() => { if (groupControlsGroupId !== activeGroup.id) { groupControlsGroupId = activeGroup.id; groupControlsOpen = true; } return ""; })()}
+        <button id="group-controls-toggle-btn" class="group-controls-toggle ${groupControlsOpen ? "is-open" : ""}" type="button" aria-expanded="${groupControlsOpen}" title="${tHtml(groupControlsOpen ? "收起选项" : "展开选项")}"><span class="group-controls-chevron"></span></button>
+        <div class="group-controls-wrap ${groupControlsOpen ? "is-open" : "is-closed"}">
         <div class="group-workflow-bar">
           ${renderWorkflowModePicker(workflowMode)}
           ${commanderSelectHtml}
@@ -13050,6 +13077,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
             .join("")}
         </div>
         <div id="group-target-hint" class="group-composer-hint">${escapeHtml(targetHint)}</div>
+        </div>
         `
         }
         <div class="group-input-wrap">
@@ -14614,6 +14642,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     void setModal({ kind: "api-guide" });
   });
 
+  document.querySelector("#settings-github-btn")?.addEventListener("click", () => {
+    void invoke("open_external_url", { url: "https://github.com/cyi122/multi-agent-account-manager" }).catch(() => {});
+  });
+  document.querySelector("#github-home-btn")?.addEventListener("click", () => {
+    void invoke("open_external_url", { url: "https://github.com/cyi122/multi-agent-account-manager" }).catch(() => {});
+  });
   document.querySelector("#settings-api-guide-btn")?.addEventListener("click", () => {
     void setModal({ kind: "api-guide" });
   });
@@ -21359,6 +21393,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector("#direct-note-btn")?.addEventListener("click", () => {
     if (modal.kind !== "none") return;
     void setModal({ kind: "note-picker", target: "direct", query: "" });
+  });
+  document.querySelector("#group-controls-toggle-btn")?.addEventListener("click", () => {
+    groupControlsOpen = !groupControlsOpen;
+    rerenderPreservingScroll();
   });
   document.querySelector("#group-note-btn")?.addEventListener("click", () => {
     if (modal.kind !== "none") return;
