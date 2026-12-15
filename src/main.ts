@@ -2219,7 +2219,6 @@ let mobileGroupToolsOpen = false;
 const MOBILE_COLLAPSED_GROUPS_KEY = "maam.mobile.collapsedGroups";
 const DESKTOP_COLLAPSED_GROUPS_KEY = "maam.desktop.collapsedGroups";
 const DESKTOP_PINNED_IDS_KEY = "maam.desktop.pinnedIds";
-const DESKTOP_CHAT_SORT_MODE_KEY = "maam.desktop.chatSortMode";
 const DESKTOP_CHAT_ORDER_KEY = "maam.desktop.chatOrder";
 const DESKTOP_SIDEBAR_LAYOUT_KEY = "maam_desktop_sidebar_layout_v1";
 const SYNC_INCLUDE_PROXY_KEY = "maam_sync_include_proxy";
@@ -2697,19 +2696,8 @@ let desktopSearchQuery = "";
 let desktopQuickMenuOpen = false;
 let desktopDrawerOpen = false;
 let groupTargetPopoverOpen = false;
+// 消息列表始终手动顺序：长按拖动排定，不随新消息跳动（固定/最近切换已移除）。
 type DesktopChatSortMode = "manual" | "recent";
-function loadDesktopChatSortMode(): DesktopChatSortMode {
-  try {
-    return localStorage.getItem(DESKTOP_CHAT_SORT_MODE_KEY) === "recent" ? "recent" : "manual";
-  } catch {
-    return "manual";
-  }
-}
-function saveDesktopChatSortMode(mode: DesktopChatSortMode): void {
-  try {
-    localStorage.setItem(DESKTOP_CHAT_SORT_MODE_KEY, mode);
-  } catch {}
-}
 function loadDesktopChatOrder(): string[] {
   try {
     const raw = localStorage.getItem(DESKTOP_CHAT_ORDER_KEY);
@@ -2766,7 +2754,7 @@ function applyChatOrderReorder(visibleIds: string[], reorderedVisible: string[])
 
 const desktopCollapsedGroups = new Set<string>(loadStringSetStorage(DESKTOP_COLLAPSED_GROUPS_KEY));
 const desktopPinnedIds = new Set<string>(loadStringSetStorage(DESKTOP_PINNED_IDS_KEY));
-let desktopChatSortMode: DesktopChatSortMode = loadDesktopChatSortMode();
+const desktopChatSortMode: DesktopChatSortMode = "manual";
 let desktopChatOrder: string[] = loadDesktopChatOrder();
 let draggingChatEntryId: string | null = null;
 let draggingChatEntryPinned = false;
@@ -4617,11 +4605,6 @@ function renderDesktopMiddleColumn(state: ManagerSnapshot, provider: ProviderInf
           <input id="desktop-search-input" class="wx-search-input" type="text" placeholder="${placeholder}" value="${escapeHtml(desktopSearchQuery)}" autocomplete="off" />
           ${desktopSearchQuery ? `<button id="desktop-search-clear" class="wx-search-clear" title="${tHtml("清除搜索")}" type="button">×</button>` : ""}
         </div>
-        ${
-          desktopTab === "chats"
-            ? `<button id="desktop-chat-sort-toggle-btn" class="wx-plus-btn wx-sort-toggle-btn ${desktopChatSortMode === "recent" ? "active" : ""}" data-chat-sort-toggle="1" title="${desktopChatSortMode === "recent" ? tHtml("当前：新消息置前（点击切回固定顺序）") : tHtml("当前：固定顺序，可拖动排序（点击切为新消息置前）")}" aria-label="${tHtml("消息列表排序")}" type="button">${ICON_SORT}</button>`
-            : ""
-        }
         <button id="desktop-quick-plus-btn" class="wx-plus-btn ${desktopQuickMenuOpen ? "active" : ""}" title="${escapeHtml(plusTitle)}" type="button">${ICON_PLUS}</button>
       </div>
       ${renderDesktopQuickMenu(state)}
@@ -7096,11 +7079,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         <div class="appearance-row-head">
           <div>
             <div class="appearance-title">${tHtml("消息列表排序")}</div>
-            <div class="appearance-sub">${desktopChatSortMode === "recent" ? tHtml("有新消息自动跳到最上方；置顶会话始终优先") : isMobile ? tHtml("保持手动长按拖动排定的顺序，不随新消息跳动；置顶会话始终优先") : tHtml("保持手动拖拽排定的顺序，不随新消息跳动；置顶会话始终优先")}</div>
-          </div>
-          <div class="appearance-seg" role="group">
-            <button class="appearance-seg-btn ${desktopChatSortMode === "manual" ? "active" : ""}" data-chat-sort-mode="manual" type="button">${tHtml("固定顺序")}</button>
-            <button class="appearance-seg-btn ${desktopChatSortMode === "recent" ? "active" : ""}" data-chat-sort-mode="recent" type="button">${tHtml("新消息置前")}</button>
+            <div class="appearance-sub">${isMobile ? tHtml("长按会话拖动调整顺序，不随新消息跳动；置顶会话始终优先") : tHtml("拖拽会话调整顺序，不随新消息跳动；置顶会话始终优先")}</div>
           </div>
         </div>
       </div>
@@ -10044,7 +10023,6 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
     <div class="mobile-im-header wx-mob-header">
       <div class="mobile-im-title">${tHtml("叠号")}</div>
       <div class="mobile-im-header-actions">
-        <button id="mobile-chat-sort-toggle-btn" class="ghost-icon-btn mobile-sort-btn ${desktopChatSortMode === "recent" ? "active" : ""}" data-chat-sort-toggle="1" type="button" title="${desktopChatSortMode === "recent" ? tHtml("当前：新消息置前（点击切回固定顺序）") : tHtml("当前：固定顺序，可拖动排序（点击切为新消息置前）")}" aria-label="${tHtml("消息列表排序")}">${ICON_SORT}<span>${desktopChatSortMode === "recent" ? tHtml("最近") : tHtml("固定")}</span></button>
         <button id="mobile-quick-menu-btn" class="ghost-icon-btn mobile-plus-btn" type="button" title="${tHtml("快捷菜单")}" aria-label="${tHtml("快捷菜单")}">${ICON_PLUS}</button>
       </div>
       ${renderMobileQuickMenu(state)}
@@ -14380,25 +14358,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
-  document.querySelectorAll<HTMLButtonElement>("[data-chat-sort-mode]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const next: DesktopChatSortMode = btn.dataset.chatSortMode === "recent" ? "recent" : "manual";
-      if (desktopChatSortMode === next) return;
-      desktopChatSortMode = next;
-      saveDesktopChatSortMode(next);
-      rerenderPreservingScroll();
-    });
-  });
 
-  document.querySelectorAll<HTMLButtonElement>("[data-chat-sort-toggle]").forEach((btn) => {
-    btn.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      const next: DesktopChatSortMode = desktopChatSortMode === "recent" ? "manual" : "recent";
-      desktopChatSortMode = next;
-      saveDesktopChatSortMode(next);
-      rerenderPreservingScroll();
-    });
-  });
 
   document.querySelector("#dock-rail-pager-btn")?.addEventListener("click", (ev) => {
     const btn = ev.currentTarget as HTMLButtonElement;
@@ -19267,7 +19227,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   });
 
   if (isMobilePlatform(state.platform) && modal.kind === "none" && state.conflicts.length === 0) {
-    document.querySelectorAll<HTMLButtonElement>(".mob-drag-handle").forEach((handle) => {
+    document.querySelectorAll<HTMLElement>(".mob-drag-handle, .wx-mob-chat-row[data-chat-entry-id]").forEach((handle) => {
       let pressTimer: number | null = null;
       let startX = 0;
       let startY = 0;
@@ -19279,6 +19239,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       let dragChatId: string | null = null;
       let dragChatPinned = false;
       let dragOrigVisibleIds: string[] = [];
+      let dragAnchorY = 0;
 
       const clearPressTimer = () => {
         if (pressTimer !== null) {
@@ -19294,6 +19255,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           return;
         }
         dragActive = false;
+        dragRow.style.transform = "";
         dragRow.classList.remove("mob-dragging");
         dragParent.classList.remove("mob-drag-active");
         suppressMobileRowClickUntilMs = Date.now() + 350;
@@ -19358,8 +19320,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         "touchstart",
         (ev) => {
           if (ev.touches.length !== 1 || busy) return;
+          const isHandle = handle.classList.contains("mob-drag-handle");
+          if (!isHandle) {
+            // 整行长按：点在置顶按钮/拖拽手柄上时不触发，手柄有自己的绑定
+            if ((ev.target as HTMLElement | null)?.closest(".mob-drag-handle, [data-desktop-pin-id]")) return;
+            if (mobileMessagesQuery.trim()) return;
+          }
           ev.stopPropagation();
-          const chatId = handle.dataset.mobChatDragId;
+          const chatId = handle.dataset.mobChatDragId || handle.dataset.chatEntryId;
           if (chatId) {
             const row = handle.closest<HTMLElement>("[data-chat-entry-id]");
             const parent = row?.parentElement;
@@ -19368,7 +19336,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             dragParent = parent;
             dragPid = null;
             dragChatId = chatId;
-            dragChatPinned = handle.dataset.mobChatPinned === "1";
+            dragChatPinned = (handle.dataset.mobChatPinned ?? handle.dataset.chatPinned) === "1";
             dragOrigVisibleIds = Array.from(parent.children)
               .filter((el): el is HTMLElement => el instanceof HTMLElement && Boolean(el.dataset.chatEntryId))
               .map((el) => el.dataset.chatEntryId || "")
@@ -19393,6 +19361,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             pressTimer = null;
             if (dragCancelled || !dragRow || !dragParent) return;
             dragActive = true;
+            dragAnchorY = startY;
             dragRow.classList.add("mob-dragging");
             dragParent.classList.add("mob-drag-active");
             try {
@@ -19434,6 +19403,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           const dragIdx = siblings.indexOf(dragRow);
           if (dragIdx === -1) return;
           const y = touch.clientY;
+          const rowH = dragRow.getBoundingClientRect().height || 64;
+          const follow = Math.max(-rowH / 2, Math.min(rowH / 2, y - dragAnchorY));
+          dragRow.style.transform = `translateY(${follow}px) scale(1.01)`;
           for (let i = 0; i < siblings.length; i++) {
             const sib = siblings[i];
             if (sib === dragRow) continue;
@@ -19441,10 +19413,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             const mid = rect.top + rect.height / 2;
             if (i < dragIdx && y < mid) {
               dragParent.insertBefore(dragRow, sib);
+              dragAnchorY = y;
+              dragRow.style.transform = "scale(1.01)";
               break;
             }
             if (i > dragIdx && y > mid) {
               dragParent.insertBefore(dragRow, sib.nextElementSibling);
+              dragAnchorY = y;
+              dragRow.style.transform = "scale(1.01)";
               break;
             }
           }

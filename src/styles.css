@@ -9994,6 +9994,12 @@ body,
   user-select: none;
 }
 
+.wx-mob-chat-row {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
 .wx-mob-chat-row.mob-dragging,
 .account-row.mob-dragging {
   background: var(--primary-soft) !important;
