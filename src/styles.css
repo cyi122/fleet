@@ -9964,31 +9964,7 @@ body,
   color: var(--wx-mob-muted);
 }
 
-.mob-drag-handle {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 30px;
-  height: 36px;
-  padding: 0;
-  border: none;
-  background: transparent;
-  color: var(--text-sub);
-  opacity: 0.65;
-  flex-shrink: 0;
-  cursor: grab;
-  touch-action: pan-y;
-  -webkit-user-select: none;
-  user-select: none;
-}
-
-.mob-drag-handle:active {
-  opacity: 1;
-  color: var(--primary);
-}
-
-.mob-drag-active,
-.mob-drag-active .mob-drag-handle {
+.mob-drag-active {
   touch-action: none;
   -webkit-user-select: none;
   user-select: none;

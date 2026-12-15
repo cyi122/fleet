@@ -1808,7 +1808,6 @@ const ICON_EXPORT = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none"
 const ICON_CONTACTS = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>`;
 const ICON_ME = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M20 21a8 8 0 0 0-16 0"/></svg>`;
 const ICON_PLUS = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>`;
-const ICON_GRIP_SIX = `<svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><circle cx="5.5" cy="3.5" r="1.3"/><circle cx="10.5" cy="3.5" r="1.3"/><circle cx="5.5" cy="8" r="1.3"/><circle cx="10.5" cy="8" r="1.3"/><circle cx="5.5" cy="12.5" r="1.3"/><circle cx="10.5" cy="12.5" r="1.3"/></svg>`;
 const ICON_CHAT_BUBBLE = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>`;
 const ICON_MORE_DOTS = `<svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>`;
 const ICON_CHEVRON_DOWN = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`;
@@ -9626,7 +9625,7 @@ function renderAccountRowHtml(
     acc.alias === "已登录账号";
 
   return `
-    <div class="${rowClass}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}" ${!isMobile && canReorder ? `draggable="true"` : ""}>
+    <div class="${rowClass}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}" ${isMobile && canReorder ? `data-mob-reorder="1"` : ""} ${!isMobile && canReorder ? `draggable="true"` : ""}>
       <div class="account-header">
         <div class="avatar-wrap">
           ${avatarNodeHtml}
@@ -9666,7 +9665,6 @@ function renderAccountRowHtml(
           ` : ""}
           <button class="action-icon-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-rename-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("账号设置")}" type="button">${ICON_EDIT}</button>
           <button class="action-icon-btn danger" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("从本机移除")}" type="button">${ICON_TRASH}</button>
-          ${isMobile && canReorder ? `<button class="mob-drag-handle" data-mob-drag-provider="${escapeHtml(acc.providerId)}" data-mob-drag-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("长按拖动排序")}" aria-label="${tHtml("长按拖动排序")}" type="button">${ICON_GRIP_SIX}</button>` : ""}
         </div>
       </div>
       ${!isLoggedOut && !hasPageError && acc.quotaDetail ? renderQuotaDetailPanel(acc.quotaDetail, alertStatus, extraDepleted) : ""}
@@ -9732,8 +9730,6 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
     html: string;
   };
   const entries: ImEntry[] = [];
-  const canDragMobChatRow = (isPinned: boolean) =>
-    !q && state.conflicts.length === 0 && (isPinned || desktopChatSortMode === "manual");
 
   if (effectiveFilter === "all" || effectiveFilter === "group") {
     for (const g of state.groupChats) {
@@ -9798,7 +9794,6 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
               <button class="wx-pin-btn ${pinned ? "pinned" : ""}" data-desktop-pin-id="${escapeHtml(id)}" title="${pinned ? t("取消置顶") : t("置顶会话")}" type="button">${pinned ? t("已置顶") : t("置顶")}</button>
             </div>
           </div>
-          ${canDragMobChatRow(pinned) ? `<button class="mob-drag-handle" data-mob-chat-drag-id="${escapeHtml(id)}" data-mob-chat-pinned="${pinned ? "1" : "0"}" title="${tHtml("长按拖动排序")}" aria-label="${tHtml("长按拖动排序")}" type="button">${ICON_GRIP_SIX}</button>` : ""}
         </div>
       `,
     });
@@ -9891,7 +9886,6 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
             </div>
             ${renderSidebarQuotaStrip(acc, sidebarQuota)}
           </div>
-          ${canDragMobChatRow(pinned) ? `<button class="mob-drag-handle" data-mob-chat-drag-id="${escapeHtml(id)}" data-mob-chat-pinned="${pinned ? "1" : "0"}" title="${tHtml("长按拖动排序")}" aria-label="${tHtml("长按拖动排序")}" type="button">${ICON_GRIP_SIX}</button>` : ""}
         </div>
       `,
     });
@@ -9949,7 +9943,6 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
               <button class="wx-pin-btn ${pinned ? "pinned" : ""}" data-desktop-pin-id="${escapeHtml(id)}" title="${pinned ? t("取消置顶") : t("置顶会话")}" type="button">${pinned ? t("已置顶") : t("置顶")}</button>
             </div>
           </div>
-          ${canDragMobChatRow(pinned) ? `<button class="mob-drag-handle" data-mob-chat-drag-id="${escapeHtml(id)}" data-mob-chat-pinned="${pinned ? "1" : "0"}" title="${tHtml("长按拖动排序")}" aria-label="${tHtml("长按拖动排序")}" type="button">${ICON_GRIP_SIX}</button>` : ""}
         </div>
       `,
     });
@@ -14070,7 +14063,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelectorAll<HTMLElement>("[data-mobile-ext-chat-id]").forEach((row) => {
     row.addEventListener("click", async (ev) => {
       if (
-        (ev.target as HTMLElement | null)?.closest(".mob-drag-handle, [data-desktop-pin-id]") ||
+        (ev.target as HTMLElement | null)?.closest("[data-desktop-pin-id]") ||
         Date.now() < suppressMobileRowClickUntilMs
       ) {
         return;
@@ -14868,7 +14861,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelectorAll<HTMLElement>("[data-select-group-id]").forEach((row) => {
     row.addEventListener("click", async (ev) => {
       if (
-        (ev.target as HTMLElement | null)?.closest(".reorder-stack, .mob-drag-handle, [data-desktop-pin-id]") ||
+        (ev.target as HTMLElement | null)?.closest(".reorder-stack, [data-desktop-pin-id]") ||
         Date.now() < suppressMobileRowClickUntilMs
       ) {
         return;
@@ -19213,7 +19206,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
     row.addEventListener("click", async (ev) => {
       if (
-        (ev.target as HTMLElement | null)?.closest(".reorder-stack, .mob-drag-handle, [data-desktop-pin-id]") ||
+        (ev.target as HTMLElement | null)?.closest(".reorder-stack, [data-desktop-pin-id]") ||
         Date.now() < suppressMobileRowClickUntilMs
       ) {
         return;
@@ -19227,7 +19220,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   });
 
   if (isMobilePlatform(state.platform) && modal.kind === "none" && state.conflicts.length === 0) {
-    document.querySelectorAll<HTMLElement>(".mob-drag-handle, .wx-mob-chat-row[data-chat-entry-id]").forEach((handle) => {
+    document.querySelectorAll<HTMLElement>(".wx-mob-chat-row[data-chat-entry-id], .account-row[data-mob-reorder]").forEach((handle) => {
       let pressTimer: number | null = null;
       let startX = 0;
       let startY = 0;
@@ -19320,14 +19313,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         "touchstart",
         (ev) => {
           if (ev.touches.length !== 1 || busy) return;
-          const isHandle = handle.classList.contains("mob-drag-handle");
-          if (!isHandle) {
-            // 整行长按：点在置顶按钮/拖拽手柄上时不触发，手柄有自己的绑定
-            if ((ev.target as HTMLElement | null)?.closest(".mob-drag-handle, [data-desktop-pin-id]")) return;
-            if (mobileMessagesQuery.trim()) return;
-          }
+          // 整行长按拖动：点在行内按钮（置顶/上下移/编辑等）上时不触发
+          if ((ev.target as HTMLElement | null)?.closest("button, a, input, select, textarea")) return;
+          if (handle.dataset.chatEntryId && mobileMessagesQuery.trim()) return;
           ev.stopPropagation();
-          const chatId = handle.dataset.mobChatDragId || handle.dataset.chatEntryId;
+          const chatId = handle.dataset.chatEntryId;
           if (chatId) {
             const row = handle.closest<HTMLElement>("[data-chat-entry-id]");
             const parent = row?.parentElement;
@@ -19336,7 +19326,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             dragParent = parent;
             dragPid = null;
             dragChatId = chatId;
-            dragChatPinned = (handle.dataset.mobChatPinned ?? handle.dataset.chatPinned) === "1";
+            dragChatPinned = handle.dataset.chatPinned === "1";
             dragOrigVisibleIds = Array.from(parent.children)
               .filter((el): el is HTMLElement => el instanceof HTMLElement && Boolean(el.dataset.chatEntryId))
               .map((el) => el.dataset.chatEntryId || "")
@@ -19344,7 +19334,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           } else {
             const row = handle.closest<HTMLElement>("[data-switch-uuid]");
             const parent = row?.parentElement;
-            const pid = handle.dataset.mobDragProvider as ProviderId | undefined;
+            const pid = handle.dataset.providerId as ProviderId | undefined;
             if (!row || !parent || !pid) return;
             dragRow = row;
             dragParent = parent;
