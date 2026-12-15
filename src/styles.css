@@ -9444,34 +9444,11 @@ body,
   }
 }
 
-.sponsor-modal-card {
-  text-align: center;
-  align-items: center;
-  max-width: 640px;
-}
 
-.sponsor-qr-grid {
-  margin: 6px 0;
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 12px;
-  width: 100%;
-}
 
-.sponsor-qr-img {
-  width: 170px;
-  height: 220px;
-  object-fit: contain;
-  display: block;
-}
 
 @media (max-width: 480px) {
-  .sponsor-qr-img {
-    width: 140px;
-    height: 180px;
   }
-}
 
 .community-qr-placeholder {
   width: 216px;
@@ -9608,10 +9585,7 @@ body,
   width: min(860px, calc(100vw - 48px));
 }
 
-.wx-desktop > .inline-modal .sponsor-modal-card {
-  width: min(640px, calc(100vw - 48px));
-}
-
+.wx-desktop > .inline-modal 
 .wx-desktop > .inline-modal .note-editor-card {
   width: min(680px, calc(100vw - 48px));
 }
@@ -13996,3 +13970,9 @@ body.wx-col-resizing * {
 .mobile-shell .workflow-mode-card { flex: 1 1 0; min-width: 0; }
 .mobile-shell .workflow-mode-desc { white-space: normal; }
 .mobile-shell .workflow-more-btn { flex: 0 0 auto; }
+
+.api-guide-list { display: flex; flex-direction: column; gap: 8px; margin: 10px 0; }
+.api-guide-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; padding: 12px 14px; border: 1px solid var(--border, rgba(127,127,127,.25)); border-radius: 12px; background: transparent; color: inherit; text-align: left; cursor: pointer; }
+.api-guide-main { display: flex; flex-direction: column; gap: 2px; }
+.api-guide-name { font-weight: 600; }
+.api-guide-note { font-size: 12px; opacity: .65; }

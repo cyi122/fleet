@@ -22,17 +22,6 @@
 
 > 问题反馈 · 许愿新 AI 平台适配 · 交流多账号与智能体玩法｜QQ 群号 **`1134249277`** · 微信扫码入群 · [Telegram](https://t.me/+MvesIGdQFGxiODk9) · [X (`@ldjx_7`)](https://x.com/ldjx_7)
 
-## Token 赞助
-
-如果「叠号」帮你省下了时间，欢迎赞助一点 AI Token 续命 ☕（开源免费、纯属自愿，感谢每一份支持！）
-
-<p>
-  <img src="public/sponsor-wechat.jpg" alt="微信支付二维码" width="180" />
-  <img src="public/sponsor-alipay.jpg" alt="支付宝二维码" width="180" />
-  <img src="public/sponsor-binance.png" alt="币安支付二维码" width="180" />
-</p>
-
----
 
 基于 Tauri 2 构建的跨平台（macOS / Windows / Android / iOS）AI 助手多账号隔离、多智能体群聊编排与本地/远程桌面操控工作台，安装后应用名称为 **叠号**。
 

@@ -475,7 +475,7 @@ type ModalMode =
     }
   | { kind: "update" }
   | { kind: "community"; loading: boolean; data: CommunityQrInfo | null; error?: string }
-  | { kind: "sponsor" }
+  | { kind: "api-guide" }
   | { kind: "cue-auth"; providerId?: ProviderId; uuid: string }
   | {
       kind: "custom-provider";
@@ -1813,7 +1813,6 @@ const ICON_MORE_DOTS = `<svg width="17" height="17" viewBox="0 0 24 24" fill="cu
 const ICON_CHEVRON_DOWN = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`;
 const ICON_CHEVRON_RIGHT = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>`;
 const ICON_COMMUNITY = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3z"/><path d="M20 14v7h-6"/></svg>`;
-const ICON_SPONSOR = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21s-7-4.5-9.2-8.5C1 9.1 2.7 5 6.5 5c2.2 0 4 1.2 5.5 3 1.5-1.8 3.3-3 5.5-3C21.3 5 23 9.1 21.2 12.5 19 16.5 12 21 12 21z"/></svg>`;
 const ICON_WIN_MIN = `<svg width="10" height="10" viewBox="0 0 12 12" stroke="currentColor" stroke-width="1.4"><line x1="2" y1="6" x2="10" y2="6"/></svg>`;
 const ICON_WIN_MAX = `<svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="2.5" y="2.5" width="7" height="7" rx="0.8"/></svg>`;
 const ICON_WIN_CLOSE = `<svg width="10" height="10" viewBox="0 0 12 12" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><line x1="2.5" y1="2.5" x2="9.5" y2="9.5"/><line x1="9.5" y1="2.5" x2="2.5" y2="9.5"/></svg>`;
@@ -3637,9 +3636,6 @@ function renderDesktopLeftRail(state: ManagerSnapshot): string {
         }
         <button id="community-btn" class="wx-rail-util-btn" title="${tHtml("加入 AI 交流群 · QQ 1134249277")}" type="button">
           ${ICON_COMMUNITY}
-        </button>
-        <button id="sponsor-btn" class="wx-rail-util-btn" title="${tHtml("Token 赞助 · 支持项目持续维护")}" type="button">
-          ${ICON_SPONSOR}
         </button>
         <button id="settings-btn" class="wx-rail-util-btn ${state.globalShortcutError || updateState.result?.hasUpdate ? "has-warn" : ""}" title="${state.globalShortcutError ? escapeHtml(state.globalShortcutError) : t("设置与外观")}" type="button">
           ${ICON_SETTINGS}
@@ -6506,6 +6502,31 @@ function formatGroupPickerHint(
   return t("支持网页账号与 API / CLI 混合协同（已选 {0}/30）。", selectedCount);
 }
 
+const API_KEY_GUIDE_LINKS: Array<{ name: string; note: string; url: string }> = [
+  { name: "Gemini（Google AI Studio）", note: "免费额度，Flash-Lite 每天次数最多", url: "https://aistudio.google.com/apikey" },
+  { name: "魔塔 ModelScope", note: "国内直连，Qwen / DeepSeek / GLM 免费额度", url: "https://modelscope.cn/my/myaccesstoken" },
+  { name: "Groq", note: "免费额度，速度快，含 Qwen 中文模型", url: "https://console.groq.com/keys" },
+  { name: "Cloudflare Workers AI", note: "每天免费额度，需在控制台建 API Token", url: "https://dash.cloudflare.com/profile/api-tokens" },
+  { name: "OpenRouter", note: "一个 Key 用多家模型，有免费模型", url: "https://openrouter.ai/settings/keys" },
+  { name: "DeepSeek", note: "价格很低，充值后使用", url: "https://platform.deepseek.com/api_keys" },
+];
+
+function renderApiKeyGuide(): string {
+  const rows = API_KEY_GUIDE_LINKS.map(
+    (item) => `
+      <button class="api-guide-row" data-api-guide-url="${escapeHtml(item.url)}" type="button">
+        <span class="api-guide-main">
+          <span class="api-guide-name">${escapeHtml(t(item.name))}</span>
+          <span class="api-guide-note">${escapeHtml(t(item.note))}</span>
+        </span>
+        <span class="me-cell-arrow">›</span>
+      </button>`
+  ).join("");
+  return `
+    <div class="modal-desc">${tHtml("本应用免费，没有会员、不用付费解锁。API 成员需要你自己的 API Key：点下面任意一家，注册后创建 Key，复制回来填到成员配置里就行。Key 只保存在你自己的设备上，不要发给任何人。")}</div>
+    <div class="api-guide-list">${rows}</div>`;
+}
+
 function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
   const platform = state.platform;
   if (modal.kind === "none") {
@@ -6568,27 +6589,12 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       </div>
     `;
   }
-  if (modal.kind === "sponsor") {
+  if (modal.kind === "api-guide") {
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
-        <div class="modal-card sponsor-modal-card">
-          <div class="modal-title">${tHtml("Token 赞助")}</div>
-          <div class="modal-desc">${tHtml("如果「叠号」帮你省下了时间，欢迎赞助一点 AI Token 续命 ☕")}</div>
-          <div class="sponsor-qr-grid">
-            <div class="community-qr-item">
-              <div class="community-qr-label">${tHtml("微信支付")}</div>
-              <div class="community-qr-frame"><img src="/sponsor-wechat.jpg" alt="${tHtml("微信支付二维码")}" class="sponsor-qr-img" /></div>
-            </div>
-            <div class="community-qr-item">
-              <div class="community-qr-label">${tHtml("支付宝")}</div>
-              <div class="community-qr-frame"><img src="/sponsor-alipay.jpg" alt="${tHtml("支付宝二维码")}" class="sponsor-qr-img" /></div>
-            </div>
-            <div class="community-qr-item">
-              <div class="community-qr-label">${tHtml("币安支付")}</div>
-              <div class="community-qr-frame"><img src="/sponsor-binance.png" alt="${tHtml("币安支付二维码")}" class="sponsor-qr-img" /></div>
-            </div>
-          </div>
-          <div class="community-tip-box">${tHtml("开源免费、纯属自愿，感谢每一份支持！")}</div>
+        <div class="modal-card">
+          <div class="modal-title">${tHtml("免费 API 申请")}</div>
+          ${renderApiKeyGuide()}
           <div class="modal-footer">
             <button id="modal-cancel-btn" class="btn primary" type="button">${tHtml("关闭")}</button>
           </div>
@@ -7479,9 +7485,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                     <span class="settings-nav-link-icon">${ICON_COMMUNITY}</span>
                     <span>${tHtml("AI 交流群")}</span>
                   </button>
-                  <button id="settings-sponsor-btn" class="settings-nav-link" type="button" title="${tHtml("微信支付 · 支付宝 · 币安支付")}">
-                    <span class="settings-nav-link-icon">${ICON_SPONSOR}</span>
-                    <span>${tHtml("Token 赞助")}</span>
+                  <button id="settings-api-guide-btn" class="settings-nav-link" type="button" title="${tHtml("本应用免费，API Key 自己申请")}">
+                    <span>${tHtml("免费 API 申请")}</span>
                   </button>
                   <button id="settings-update-btn" class="settings-nav-link" type="button">
                     <span class="settings-nav-link-icon">${ICON_UPDATE}</span>
@@ -8486,6 +8491,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         <div class="modal-card group-knowledge-modal-card">
           <div class="modal-title">${tHtml("外部 API / 本地 CLI 成员")}</div>
           <div class="modal-desc">${tHtml("配置额外的 OpenAI 兼容接口或本地 CLI（如 Claude Code / Codex），与网页端账号混编入同一个群聊。")}</div>
+          ${renderApiKeyGuide()}
           <div class="ext-agent-list">${listHtml}</div>
           <div class="skill-presets-row">
             <span class="skill-presets-label">${tHtml("快速填充：")}</span>
@@ -9368,7 +9374,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       { label: t("打开外观与毛玻璃设置"), tag: t("设置"), action: "open-appearance" },
       { label: t("切换浅色 / 深色主题"), tag: t("主题"), action: "cycle-theme" },
       { label: t("加入 AI 交流群"), tag: t("社区"), action: "open-community" },
-      { label: t("Token 赞助支持"), tag: t("赞赏"), action: "open-sponsor" },
+      { label: t("免费 API 申请"), tag: t("API"), action: "open-api-guide" },
     ];
     for (const qc of quickCmds) {
       if (!q || qc.label.toLowerCase().includes(q)) {
@@ -10404,11 +10410,10 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             </span>
             <span class="me-cell-arrow">›</span>
           </button>
-          <button id="sponsor-btn" class="me-cell" type="button">
-            <span class="me-cell-icon">${ICON_SPONSOR}</span>
+          <button id="api-guide-btn" class="me-cell" type="button">
             <span class="me-cell-main">
-              <span class="me-cell-label">${tHtml("Token 赞助")}</span>
-              <span class="me-cell-sub">${tHtml("微信支付 · 支付宝 · 币安支付")}</span>
+              <span class="me-cell-label">${tHtml("免费 API 申请")}</span>
+              <span class="me-cell-sub">${tHtml("本应用免费，API Key 自己申请")}</span>
             </span>
             <span class="me-cell-arrow">›</span>
           </button>
@@ -14692,17 +14697,25 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     void openCommunityModal(false);
   });
 
-  document.querySelector("#sponsor-btn")?.addEventListener("click", () => {
+  document.querySelector("#api-guide-btn")?.addEventListener("click", () => {
     if (modal.kind !== "none") return;
-    void setModal({ kind: "sponsor" });
+    void setModal({ kind: "api-guide" });
   });
 
   document.querySelector("#settings-community-btn")?.addEventListener("click", () => {
     void openCommunityModal(false);
   });
 
-  document.querySelector("#settings-sponsor-btn")?.addEventListener("click", () => {
-    void setModal({ kind: "sponsor" });
+  document.querySelector("#settings-api-guide-btn")?.addEventListener("click", () => {
+    void setModal({ kind: "api-guide" });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-api-guide-url]").forEach((el) => {
+    el.addEventListener("click", async () => {
+      const url = el.dataset.apiGuideUrl;
+      if (!url) return;
+      await invoke("open_external_url", { url }).catch(() => {});
+    });
   });
 
   document.querySelector("#settings-update-btn")?.addEventListener("click", async () => {
@@ -22130,8 +22143,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         cycleThemeMode();
       } else if (act === "open-community") {
         await openCommunityModal(false);
-      } else if (act === "open-sponsor") {
-        await setModal({ kind: "sponsor" });
+      } else if (act === "open-api-guide") {
+        await setModal({ kind: "api-guide" });
       } else if (act && snapshot && !isMobilePlatform(snapshot.platform)) {
         const extCtx = buildDesktopExtensionContext(snapshot);
         for (const ext of getDesktopExtensions()) {
