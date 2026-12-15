@@ -759,9 +759,10 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
   }
 
   private func persistLegacyCookiesIfNeeded() {
-    if #available(iOS 17.0, *) {
-      return
-    }
+    // Also persist on iOS 17+: group-chat protocol export falls back to
+    // this vault when a fresh WKWebsiteDataStore read comes back empty,
+    // so the login the user just completed is visible to group chat
+    // without signing in a second time.
     guard let cookieStore = mainWebView?.configuration.websiteDataStore.httpCookieStore else {
       return
     }

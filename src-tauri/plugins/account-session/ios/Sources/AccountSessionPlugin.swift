@@ -736,7 +736,10 @@ public class AccountSessionPlugin: Plugin {
       DispatchQueue.main.async {
         if #available(iOS 17.0, *) {
           let store = WKWebsiteDataStore(forIdentifier: parsedUuid)
-          store.httpCookieStore.getAllCookies(finishCopy)
+          store.httpCookieStore.getAllCookies { cookies in
+            _ = store
+            finishCopy(cookies)
+          }
         } else if let activeWv = AccountSessionCoordinator.shared.activeWebViewIfMatching(uuid: normUuid) {
           activeWv.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in
             LegacyCookieVault.shared.saveCookies(uuid: normUuid, cookies: cookies)
@@ -834,12 +837,47 @@ public class AccountSessionPlugin: Plugin {
         .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased() }
         .filter { !$0.isEmpty }
       DispatchQueue.main.async {
-        if #available(iOS 17.0, *) {
+        // Read from the live login WebView first when it exists: that is the
+        // exact store single-chat uses, and freshly-set login cookies may
+        // not be visible yet through a second WKWebsiteDataStore instance
+        // for the same identifier. Group chat previously skipped this and
+        // reported "not signed in" right after a successful login.
+        if let activeWv = AccountSessionCoordinator.shared.activeWebViewIfMatching(uuid: normUuid) {
+          activeWv.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in
+            let items = Self.buildExportCookieItems(from: cookies, allowed: allowed)
+            if !items.isEmpty {
+              LegacyCookieVault.shared.saveCookies(uuid: normUuid, cookies: cookies)
+              invoke.resolve(ExportProfileCookiesResult(cookies: items))
+              return
+            }
+            if #available(iOS 17.0, *) {
+              let store = WKWebsiteDataStore(forIdentifier: parsedUuid)
+              store.httpCookieStore.getAllCookies { stored in
+                _ = store
+                invoke.resolve(ExportProfileCookiesResult(
+                  cookies: Self.buildExportCookieItems(from: stored, allowed: allowed)
+                ))
+              }
+            } else {
+              invoke.resolve(ExportProfileCookiesResult(cookies: items))
+            }
+          }
+        } else if #available(iOS 17.0, *) {
           let store = WKWebsiteDataStore(forIdentifier: parsedUuid)
           store.httpCookieStore.getAllCookies { cookies in
-            invoke.resolve(ExportProfileCookiesResult(
-              cookies: Self.buildExportCookieItems(from: cookies, allowed: allowed)
-            ))
+            // Retain the store until the async read completes; without this
+            // ARC can release it first and the read comes back empty.
+            _ = store
+            let items = Self.buildExportCookieItems(from: cookies, allowed: allowed)
+            if items.isEmpty {
+              let vault = LegacyCookieVault.shared.loadCookies(uuid: normUuid)
+              invoke.resolve(ExportProfileCookiesResult(
+                cookies: Self.buildExportCookieItems(from: vault, allowed: allowed)
+              ))
+            } else {
+              LegacyCookieVault.shared.saveCookies(uuid: normUuid, cookies: cookies)
+              invoke.resolve(ExportProfileCookiesResult(cookies: items))
+            }
           }
         } else if let activeWv = AccountSessionCoordinator.shared.activeWebViewIfMatching(uuid: normUuid) {
           activeWv.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in
