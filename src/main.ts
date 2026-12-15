@@ -2941,7 +2941,7 @@ function showInlineNotice(text: string): void {
 function scheduleDesktopNoticeDismiss(text: string): void {
   clearDesktopNoticeTimer();
   const isErr = /失败|错误|异常|拒绝|无法|失效|超时|failed|error|denied|invalid|expired|timeout|forbidden/i.test(text);
-  const delayMs = isErr ? 5000 : 2800;
+  const delayMs = isErr ? 10000 : 2800;
   desktopNoticeTimer = window.setTimeout(() => {
     desktopNoticeTimer = undefined;
     if (desktopNoticeHovering) return;
@@ -6238,6 +6238,31 @@ async function setModal(
 
 let navSwitchGen = 0;
 
+// invoke 本身无超时：任一 Rust 命令挂起都会让 busy 锁永不释放、界面假死。
+// 超时只结束前端等待，后台命令可能仍在执行，故提示勿重复提交、先确认结果。
+async function invokeWithTimeout<T>(
+  cmd: string,
+  args: Record<string, unknown> = {},
+  timeoutMs: number
+): Promise<T> {
+  let timer: number | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = window.setTimeout(() => {
+      const err = new Error(
+        `操作超时（${cmd}，已等待 ${Math.round(timeoutMs / 1000)} 秒）：界面已解锁，后台可能仍在执行，请勿重复提交，先确认结果后再操作。`
+      );
+      // 现有 catch 用 String(err) 显示给用户，清空 name 避免带上 "Error: " 前缀
+      err.name = "";
+      reject(err);
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([invoke<T>(cmd, args), timeout]);
+  } finally {
+    if (timer !== undefined) window.clearTimeout(timer);
+  }
+}
+
 async function callCommand(
   cmd: string,
   args: Record<string, unknown> = {},
@@ -6258,7 +6283,11 @@ async function callCommand(
       restoreScrollPosition();
     }
     try {
-      const nextSnap = await invoke<ManagerSnapshot>(cmd, args);
+      const nextSnap = await invokeWithTimeout<ManagerSnapshot>(
+        cmd,
+        args,
+        cmd === "switch_account" ? 45_000 : 30_000
+      );
       if (myGen !== navSwitchGen) return true;
       snapshot = nextSnap;
       syncViewModeFromSnapshot(snapshot);
@@ -6279,7 +6308,8 @@ async function callCommand(
   if (isGroupSendCmd) {
     saveScrollPosition();
     try {
-      snapshot = await invoke<ManagerSnapshot>(cmd, args);
+      // 群聊多成员接力可能很久，给足 600 秒，不能误杀
+      snapshot = await invokeWithTimeout<ManagerSnapshot>(cmd, args, 600_000);
       syncViewModeFromSnapshot(snapshot);
       return true;
     } catch (err) {
@@ -6292,7 +6322,13 @@ async function callCommand(
       restoreScrollPosition();
     }
   }
-  if (busy) return false;
+  if (busy) {
+    if (snapshot) {
+      snapshot = { ...snapshot, notice: "上一操作还在进行中，请稍候" };
+      render();
+    }
+    return false;
+  }
   busy = true;
   saveScrollPosition();
   if (optimisticTarget) {
@@ -6304,7 +6340,18 @@ async function callCommand(
     restoreScrollPosition();
   }
   try {
-    snapshot = await invoke<ManagerSnapshot>(cmd, args);
+    // retry/sync 的长活在 Rust 侧 spawn 到后台、命令本身快速返回，60 秒足够
+    const timeoutMs = [
+      "trigger_quota_sync",
+      "import_account_cookies",
+      "clear_account_data",
+      "remove_account",
+      "retry_group_message",
+      "sync_group_message_reply",
+    ].includes(cmd)
+      ? 60_000
+      : 30_000;
+    snapshot = await invokeWithTimeout<ManagerSnapshot>(cmd, args, timeoutMs);
     syncViewModeFromSnapshot(snapshot);
     return true;
   } catch (err) {
@@ -22581,7 +22628,7 @@ async function bootstrap(): Promise<void> {
   });
 
   try {
-    snapshot = await invoke<ManagerSnapshot>("get_manager_state");
+    snapshot = await invokeWithTimeout<ManagerSnapshot>("get_manager_state", {}, 20_000);
   } catch (error) {
     const root = document.getElementById("app");
     const errText = String(error);

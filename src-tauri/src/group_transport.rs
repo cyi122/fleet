@@ -403,11 +403,16 @@ where
     "content": build_openai_user_content(user_prompt, attachments)
   }));
 
-  let body = serde_json::json!({
+  let mut body = serde_json::json!({
     "model": agent.model,
     "stream": true,
     "messages": messages,
   });
+  // Groq free tier caps output tokens per minute at 1000; without an
+  // explicit max_tokens it reserves 2048 and rejects with HTTP 429.
+  if agent.base_url.contains("api.groq.com") {
+    body["max_tokens"] = serde_json::json!(1000);
+  }
 
   let body_bytes = serde_json::to_vec(&body).map_err(|e| format!("序列化 API 请求失败: {e}"))?;
   let mut req = client
