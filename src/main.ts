@@ -2695,6 +2695,7 @@ let desktopSearchQuery = "";
 let desktopQuickMenuOpen = false;
 let desktopDrawerOpen = false;
 let groupTargetPopoverOpen = false;
+let workflowMoreOpen = false;
 // 消息列表始终手动顺序：长按拖动排定，不随新消息跳动（固定/最近切换已移除）。
 type DesktopChatSortMode = "manual" | "recent";
 function loadDesktopChatOrder(): string[] {
@@ -12238,6 +12239,34 @@ function formatReviewStageChain(labels: string[]): string {
     .join(" → ");
 }
 
+
+function renderWorkflowModePicker(workflowMode: GroupWorkflowMode): string {
+  const primary: Array<{ mode: GroupWorkflowMode; title: string; desc: string }> = [
+    { mode: "commander", title: t("指挥官派活"), desc: t("组长拆任务派给成员并汇总") },
+    { mode: "parallel", title: t("一起回答"), desc: t("所有成员同时回答") },
+  ];
+  const more: Array<{ mode: GroupWorkflowMode; title: string; desc: string }> = [
+    { mode: "review", title: t("评审流"), desc: t("初稿 → 评审 → 定稿") },
+    { mode: "a2a_relay", title: t("A2A接力"), desc: t("成员互相 @ 接力完成") },
+  ];
+  const inMore = more.some((m) => m.mode === workflowMode);
+  const moreLabel = inMore
+    ? t("更多 · {0}", more.find((m) => m.mode === workflowMode)!.title)
+    : t("更多");
+  const btn = (m: { mode: GroupWorkflowMode; title: string; desc: string }) =>
+    `<button class="workflow-mode-btn workflow-mode-card ${workflowMode === m.mode ? "active" : ""}" data-workflow-mode="${m.mode}" type="button">
+       <span class="workflow-mode-title">${escapeHtml(m.title)}</span>
+       <span class="workflow-mode-desc">${escapeHtml(m.desc)}</span>
+     </button>`;
+  return `<div class="workflow-mode-picker">
+    <div class="workflow-mode-primary">
+      ${primary.map(btn).join("")}
+      <button class="workflow-mode-btn workflow-more-btn ${inMore ? "active" : ""}" data-workflow-more="1" type="button" aria-expanded="${workflowMoreOpen}">${escapeHtml(moreLabel)} ${workflowMoreOpen ? "▴" : "▾"}</button>
+    </div>
+    ${workflowMoreOpen ? `<div class="workflow-mode-more">${more.map(btn).join("")}</div>` : ""}
+  </div>`;
+}
+
 function formatComposerHintText(
   draft: string,
   selectedTargets: AccountKey[],
@@ -12847,6 +12876,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
   const commanderMember =
     (activeGroup.commander &&
       activeGroup.members.find((m) => sameAccountKey(m, activeGroup.commander!))) ??
+    activeGroup.members.find((m) => m.providerId === "muse") ??
     activeGroup.members[0] ??
     null;
   const commanderMetas = activeGroup.members.map((m) => ({
@@ -12860,20 +12890,20 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
   }
   const commanderSelectHtml =
     workflowMode === "commander" && activeGroup.members.length > 0
-      ? `<select id="group-commander-select" class="workflow-commander-select" title="${tHtml("指定群聊指挥官")}">
+      ? `<div class="workflow-commander-picker">
+          <span class="workflow-label">${tHtml("谁当组长")}</span>
           ${commanderMetas
             .map(({ member: m, meta }) => {
-              const val = `${m.providerId}::${m.uuid}`;
               const selected = commanderMember ? sameAccountKey(m, commanderMember) : false;
               const labelKey = `${meta.providerShort}::${meta.alias}`;
               const hasDuplicate = (commanderLabelCounts.get(labelKey) ?? 0) > 1;
               const label = hasDuplicate
                 ? `[${meta.providerShort}] ${meta.alias} (${m.uuid.slice(0, 6)})`
                 : `[${meta.providerShort}] ${meta.alias}`;
-              return `<option value="${escapeHtml(val)}" ${selected ? "selected" : ""}>${tHtml("指挥官：{0}", escapeHtml(label))}</option>`;
+              return `<button class="workflow-commander-chip ${selected ? "active" : ""}" data-commander-provider="${escapeHtml(m.providerId)}" data-commander-uuid="${escapeHtml(m.uuid)}" type="button" title="${tHtml("选为指挥官")}">${selected ? "★ " : ""}${escapeHtml(label)}</button>`;
             })
             .join("")}
-        </select>`
+        </div>`
       : "";
 
   const harkWorkflowHint =
@@ -12985,12 +13015,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
             ? `
           <div class="wx-composer-toolbar">
             <div class="wx-toolbar-left">
-              <div class="workflow-mode-group compact">
-                <button class="workflow-mode-btn ${workflowMode === "parallel" ? "active" : ""}" data-workflow-mode="parallel" type="button">${tHtml("并行")}</button>
-                <button class="workflow-mode-btn ${workflowMode === "review" ? "active" : ""}" data-workflow-mode="review" type="button">${tHtml("评审")}</button>
-                <button class="workflow-mode-btn ${workflowMode === "a2a_relay" ? "active" : ""}" data-workflow-mode="a2a_relay" type="button">${tHtml("接力")}</button>
-                <button class="workflow-mode-btn ${workflowMode === "commander" ? "active" : ""}" data-workflow-mode="commander" type="button">${tHtml("指挥官")}</button>
-              </div>
+              ${renderWorkflowModePicker(workflowMode)}
               ${commanderSelectHtml}
               ${
                 workflowMode === "a2a_relay" || workflowMode === "commander"
@@ -13035,13 +13060,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
           `
             : `
         <div class="group-workflow-bar">
-          <div class="workflow-mode-group">
-            <span class="workflow-label">${tHtml("模式")}</span>
-            <button class="workflow-mode-btn ${workflowMode === "parallel" ? "active" : ""}" data-workflow-mode="parallel" type="button">${tHtml("并行")}</button>
-            <button class="workflow-mode-btn ${workflowMode === "review" ? "active" : ""}" data-workflow-mode="review" type="button">${tHtml("评审流")}</button>
-            <button class="workflow-mode-btn ${workflowMode === "a2a_relay" ? "active" : ""}" data-workflow-mode="a2a_relay" type="button">${tHtml("A2A接力")}</button>
-            <button class="workflow-mode-btn ${workflowMode === "commander" ? "active" : ""}" data-workflow-mode="commander" type="button">${tHtml("指挥官")}</button>
-          </div>
+          ${renderWorkflowModePicker(workflowMode)}
           ${commanderSelectHtml}
           ${workflowMode === "a2a_relay" || workflowMode === "commander" ? `
             <div class="workflow-hops-group">
@@ -15318,27 +15337,42 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const mode = btn.dataset.workflowMode as GroupWorkflowMode | undefined;
       const activeGroup = state.groupChats.find((g) => g.id === state.activeGroupId);
       if (!mode || !activeGroup || (activeGroup.workflowMode ?? "parallel") === mode) return;
+      workflowMoreOpen = false;
+      const defaultCommander =
+        activeGroup.commander ??
+        activeGroup.members.find((m) => m.providerId === "muse") ??
+        activeGroup.members[0] ??
+        null;
       await callCommand("update_group_workflow", {
         groupId: activeGroup.id,
         workflowMode: mode,
         maxRelayHops: activeGroup.maxRelayHops ?? 2,
-        commander: activeGroup.commander ?? null,
+        commander: mode === "commander" ? defaultCommander : (activeGroup.commander ?? null),
       });
     });
   });
 
-  document.querySelector<HTMLSelectElement>("#group-commander-select")?.addEventListener("change", async (ev) => {
-    if (modal.kind !== "none" || !state.activeGroupId) return;
-    const raw = (ev.currentTarget as HTMLSelectElement).value;
-    const sep = raw.indexOf("::");
-    if (sep <= 0) return;
-    const activeGroup = state.groupChats.find((g) => g.id === state.activeGroupId);
-    if (!activeGroup) return;
-    await callCommand("update_group_workflow", {
-      groupId: activeGroup.id,
-      workflowMode: activeGroup.workflowMode ?? "commander",
-      maxRelayHops: activeGroup.maxRelayHops ?? 2,
-      commander: { providerId: raw.slice(0, sep) as ProviderId, uuid: raw.slice(sep + 2) },
+  document.querySelectorAll<HTMLButtonElement>("[data-commander-provider]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (modal.kind !== "none" || !state.activeGroupId) return;
+      const providerId = btn.dataset.commanderProvider as ProviderId | undefined;
+      const uuid = btn.dataset.commanderUuid;
+      const activeGroup = state.groupChats.find((g) => g.id === state.activeGroupId);
+      if (!providerId || !uuid || !activeGroup) return;
+      await callCommand("update_group_workflow", {
+        groupId: activeGroup.id,
+        workflowMode: activeGroup.workflowMode ?? "commander",
+        maxRelayHops: activeGroup.maxRelayHops ?? 2,
+        commander: { providerId, uuid },
+      });
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-workflow-more]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      workflowMoreOpen = !workflowMoreOpen;
+      rerenderPreservingScroll();
     });
   });
 

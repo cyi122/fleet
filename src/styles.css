@@ -1851,8 +1851,8 @@ body,
 }
 
 .mobile-shell .group-workflow-bar {
-  flex-wrap: nowrap;
-  overflow-x: auto;
+  flex-wrap: wrap;
+  overflow-x: visible;
   scrollbar-width: none;
   gap: 6px;
   padding: 0;
@@ -13980,3 +13980,19 @@ body.wx-col-resizing * {
   -webkit-backdrop-filter: none !important;
   background: var(--glass-surface-strong);
 }
+
+/* 舰队: 群聊模式精简（两大按钮 + 更多收纳 + 组长点选） */
+.workflow-mode-picker { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.workflow-mode-primary, .workflow-mode-more { display: flex; gap: 6px; flex-wrap: wrap; align-items: stretch; }
+.workflow-mode-card { display: flex; flex-direction: column; align-items: flex-start; gap: 1px; border-radius: 12px; padding: 6px 12px; text-align: left; }
+.workflow-mode-title { font-size: 13px; font-weight: 650; }
+.workflow-mode-desc { font-size: 10.5px; font-weight: 450; color: var(--text-sub); white-space: nowrap; }
+.workflow-more-btn { align-self: center; }
+.workflow-commander-picker { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.workflow-commander-chip { border: 1px solid var(--border); background: var(--stage-bg); color: var(--text-sub); font-size: 11.5px; font-weight: 550; padding: 4px 10px; border-radius: 999px; cursor: pointer; white-space: nowrap; }
+.workflow-commander-chip.active { background: var(--primary-soft); border-color: rgba(0,100,224,.35); color: var(--primary); font-weight: 650; }
+.mobile-shell .workflow-mode-picker { width: 100%; }
+.mobile-shell .workflow-mode-primary { flex-wrap: nowrap; }
+.mobile-shell .workflow-mode-card { flex: 1 1 0; min-width: 0; }
+.mobile-shell .workflow-mode-desc { white-space: normal; }
+.mobile-shell .workflow-more-btn { flex: 0 0 auto; }
