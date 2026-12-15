@@ -1040,7 +1040,18 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       return
     }
     if navigationAction.request.httpMethod == "GET",
-       (navigationAction.navigationType == .linkActivated || navigationAction.navigationType == .other),
+       navigationAction.navigationType == .linkActivated,
+       resolveSourceIsAllowed() {
+      // 用户点开的外部链接交给系统浏览器，不困在内置弹窗里
+      if webView === popupWebView && !popupCommitted {
+        closePopupWebView()
+      }
+      UIApplication.shared.open(url, options: [:], completionHandler: nil)
+      decisionHandler(.cancel)
+      return
+    }
+    if navigationAction.request.httpMethod == "GET",
+       navigationAction.navigationType == .other,
        resolveSourceIsAllowed() {
       decisionHandler(.allow)
       return
