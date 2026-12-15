@@ -75,12 +75,12 @@ for sdk_dep in ("CoreFoundation.framework", "SystemConfiguration.framework", "li
             text = text.replace(anchor, f"{anchor}      {dep_line}\n", 1)
 
 text = text.replace("      PRODUCT_NAME: 叠号\n", "      PRODUCT_NAME: AccountManager\n")
-text = text.replace("      PRODUCT_NAME: 叠号·cyi修改版\n", "      PRODUCT_NAME: AccountManager\n")
-text = text.replace("CFBundleDisplayName: 叠号", "CFBundleDisplayName: 叠号·cyi修改版")
+text = text.replace("      PRODUCT_NAME: 舰队\n", "      PRODUCT_NAME: AccountManager\n")
+text = text.replace("CFBundleDisplayName: 叠号", "CFBundleDisplayName: 舰队")
 if "        CFBundleDisplayName:" not in text:
     text = text.replace(
         "        LSRequiresIPhoneOS: true\n",
-        "        CFBundleDisplayName: 叠号·cyi修改版\n        LSRequiresIPhoneOS: true\n",
+        "        CFBundleDisplayName: 舰队\n        LSRequiresIPhoneOS: true\n",
         1,
     )
 for key in ("LSSupportsOpeningDocumentsInPlace", "UIFileSharingEnabled"):

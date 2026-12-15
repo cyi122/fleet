@@ -1,4 +1,4 @@
-# 叠号 · cyi 修改版 (Multi-Agent Account Manager — cyi fork)
+# 舰队（叠号 cyi 修改版） (Multi-Agent Account Manager — cyi fork)
 
 > 本仓库是 [@ldjx7](https://github.com/ldjx7) 原项目 [叠号](https://github.com/ldjx7/multi-agent-account-manager) 的二次修改版，遵循 Apache-2.0 协议，保留原作者署名与许可证。感谢原作者开源。
 >
