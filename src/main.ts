@@ -22348,19 +22348,34 @@ async function bootstrap(): Promise<void> {
     rerenderPreservingScroll();
   });
 
+  // 外链统一走系统浏览器：Tauri WebView 里普通 <a target="_blank"> 点击
+  // 不会跳转（无新窗口），必须拦截后交给 open_external_url。捕获阶段
+  // 拦截全部 a[href]，覆盖消息链接、弹窗、设置页等所有场景；锚点和
+  // 应用内相对导航不拦截。防重复触发：同一链接 800ms 内只开一次。
+  let lastExternalOpen = { url: "", at: 0 };
+  document.addEventListener(
+    "click",
+    (ev) => {
+      const target = ev.target as HTMLElement | null;
+      const anchor = target?.closest<HTMLAnchorElement>("a[href]");
+      if (!anchor) return;
+      const href = (anchor.getAttribute("href") ?? "").trim();
+      if (!/^(https?|mailto|tel):/i.test(href)) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const now = Date.now();
+      if (lastExternalOpen.url === href && now - lastExternalOpen.at < 800) return;
+      lastExternalOpen = { url: href, at: now };
+      void invoke("open_external_url", { url: href }).catch(() => {});
+    },
+    true,
+  );
+
   document.addEventListener("click", (ev) => {
     const target = ev.target as HTMLElement | null;
     const historyButton = target?.closest<HTMLButtonElement>("button[data-history-owner]");
     if (historyButton) {
       void loadHistory(historyButton);
-      return;
-    }
-    const anchor = target?.closest<HTMLAnchorElement>("a.md-link[href], a.group-media-file[href], a.group-media-img-link[href], .group-media-doc-ops a[href], .modal-footer a.btn[href]");
-    if (!anchor) return;
-    const href = anchor.getAttribute("href") ?? "";
-    if (/^https?:\/\//i.test(href)) {
-      ev.preventDefault();
-      void invoke("open_external_url", { url: href });
     }
   });
 

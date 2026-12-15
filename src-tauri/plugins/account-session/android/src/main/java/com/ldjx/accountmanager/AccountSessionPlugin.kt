@@ -591,8 +591,8 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
             try {
                 val uri = Uri.parse(args.url)
                 val scheme = uri.scheme?.lowercase() ?: ""
-                if (scheme != "http" && scheme != "https") {
-                    invoke.reject(AccountSessionLanguage.text("仅允许打开 http/https 外部链接", "Only http/https external URLs are allowed"))
+                if (scheme != "http" && scheme != "https" && scheme != "mailto" && scheme != "tel") {
+                    invoke.reject(AccountSessionLanguage.text("仅允许打开 http/https/mailto/tel 外部链接", "Only http/https/mailto/tel external URLs are allowed"))
                     return@runOnUiThread
                 }
                 val intent = Intent(Intent.ACTION_VIEW, uri).apply {

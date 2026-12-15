@@ -906,8 +906,8 @@ public class AccountSessionPlugin: Plugin {
       let args = try invoke.parseArgs(OpenExternalUrlArgs.self)
       guard let url = URL(string: args.url),
             let scheme = url.scheme?.lowercased(),
-            scheme == "http" || scheme == "https" else {
-        invoke.reject(AccountSessionLanguage.text("仅允许打开 http/https 外部链接", "Only http/https external URLs are allowed"))
+            scheme == "http" || scheme == "https" || scheme == "mailto" || scheme == "tel" else {
+        invoke.reject(AccountSessionLanguage.text("仅允许打开 http/https/mailto/tel 外部链接", "Only http/https/mailto/tel external URLs are allowed"))
         return
       }
       DispatchQueue.main.async {
