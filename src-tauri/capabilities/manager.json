@@ -117,7 +117,6 @@
     "allow-reset-site-adapter-overrides",
     "allow-check-for-updates",
     "allow-download-and-install-update",
-    "allow-get-community-qr",
     "allow-window-control",
     "allow-open-external-url",
     "allow-export-sync-bundle",

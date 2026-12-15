@@ -775,15 +775,3 @@ export interface WebDavPushResult {
   sizeBytes: number;
 }
 
-export interface CommunityQrInfo {
-  title: string;
-  subtitle: string;
-  qrDataUrl: string | null;
-  wechatQrDataUrl: string | null;
-  wechatId: string;
-  telegramUrl: string;
-  groupTip: string;
-  githubUrl: string;
-  updatedAt: string | null;
-  source: string;
-}

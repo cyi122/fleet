@@ -2,26 +2,12 @@
 
 **简体中文** | [English](README.en.md)
 
-[![Website](https://img.shields.io/badge/Website-diehao.ldjx7.qzz.io-1556e8?style=flat-square)](https://diehao.ldjx7.qzz.io)
-[![X](https://img.shields.io/badge/X-@ldjx__7-000000?style=flat-square&logo=x&logoColor=white)](https://x.com/ldjx_7)
 [![Release](https://img.shields.io/github/v/release/ldjx7/multi-agent-account-manager?style=flat-square&label=Release)](https://github.com/ldjx7/multi-agent-account-manager/releases)
 [![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%20%7C%20Android%20%7C%20iOS-2ea44f?style=flat-square)](#下载与安装)
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue?style=flat-square)](LICENSE)
 [![LINUX DO](https://img.shields.io/badge/Community-LINUX%20DO-0064e0?style=flat-square)](https://linux.do/)
 
-> **官网**：[https://diehao.ldjx7.qzz.io](https://diehao.ldjx7.qzz.io) ｜ **X**：[@ldjx_7](https://x.com/ldjx_7) ｜ **Telegram**：[加入交流群](https://t.me/+MvesIGdQFGxiODk9) ｜ **QQ 群**：**`1134249277`**
-
 [支持服务](#支持服务与核心特性) · [使用说明](#核心功能使用说明) · [电脑操控与 MCP](#10-内置大脑与本地--远程电脑操控computer-use) · [界面预览](#界面预览) · [下载与安装](#下载与安装) · [本地开发](#本地开发)
-
-## 加入交流群
-
-<p>
-  <img src="public/community-qr.jpg" alt="叠号 QQ 交流群二维码" width="180" />
-  <img src="public/community-wechat-qr.jpg" alt="叠号微信交流群二维码" width="180" />
-</p>
-
-> 问题反馈 · 许愿新 AI 平台适配 · 交流多账号与智能体玩法｜QQ 群号 **`1134249277`** · 微信扫码入群 · [Telegram](https://t.me/+MvesIGdQFGxiODk9) · [X (`@ldjx_7`)](https://x.com/ldjx_7)
-
 
 基于 Tauri 2 构建的跨平台（macOS / Windows / Android / iOS）AI 助手多账号隔离、多智能体群聊编排与本地/远程桌面操控工作台，安装后应用名称为 **叠号**。
 
