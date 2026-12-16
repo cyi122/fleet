@@ -8224,7 +8224,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const computerTabHtml = `
       <label class="modal-check-row">
         <input id="cu-enabled-checkbox" class="setting-checkbox" type="checkbox" ${bModal.cuEnabledDraft ? "checked" : ""} ${saving ? "disabled" : ""} />
-        <span>${tHtml("允许叠号中的 AI 助手控制当前电脑（Muse / Hark / Cue / 内置大脑均可用，无需强制配置大脑）")}</span>
+        <span>${tHtml("允许舰队中的 AI 助手控制当前电脑（Muse / Hark / Cue / 内置大脑均可用，无需强制配置大脑）")}</span>
       </label>
       <label class="modal-check-row">
         <input id="cu-remote-control-checkbox" class="setting-checkbox" type="checkbox" ${bModal.cuAllowRemoteControlDraft ? "checked" : ""} ${saving ? "disabled" : ""} />
@@ -8301,7 +8301,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const mcpTabHtml = `
       <div class="mcp-section-box">
         <div class="mcp-section-head">
-          <span class="mcp-section-title">${tHtml("本地 MCP Server（开放叠号能力给 Claude Code / Codex）")}</span>
+          <span class="mcp-section-title">${tHtml("本地 MCP Server（开放舰队能力给 Claude Code / Codex）")}</span>
           <span class="cu-perm-pill ${localMcpSt?.running ? "ok" : "warn"}">${localMcpSt?.running ? tHtml("运行中") : tHtml("未启动")}</span>
         </div>
         <label class="modal-check-row">
@@ -8379,7 +8379,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card brain-modal-card">
           <div class="modal-title">${tHtml("内置大脑")}</div>
-          <div class="modal-desc">${tHtml("为叠号配置唯一的主大模型（支持视觉识图与控制电脑），可用于单聊与群聊协作。")}</div>
+          <div class="modal-desc">${tHtml("为舰队配置唯一的主大模型（支持视觉识图与控制电脑），可用于单聊与群聊协作。")}</div>
           ${
             isDesktop
               ? `
@@ -10452,6 +10452,14 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             })()}
             <span class="me-cell-arrow">›</span>
           </button>
+          <button id="open-backup-mobile-btn" class="me-cell" type="button">
+            <span class="me-cell-icon">${ICON_SYNC}</span>
+            <span class="me-cell-main">
+              <span class="me-cell-label">${tHtml("加密备份与恢复")}</span>
+              <span class="me-cell-sub">${tHtml("导出 .maam 备份 / 导入恢复，升级覆盖前先备份")}</span>
+            </span>
+            <span class="me-cell-arrow">›</span>
+          </button>
           <button id="open-brain-mobile-btn" class="me-cell" type="button">
             <span class="me-cell-icon">${ICON_BRAIN}</span>
             <span class="me-cell-main">
@@ -11286,7 +11294,7 @@ function renderExternalDirectStageCard(
       : `${ext.command} ${ext.args.join(" ")}`.trim();
   const limitBannerHtml = remoteSt.isRemote
     ? !remoteSt.online
-      ? `<div class="wx-limit-banner warn">${tHtml("目标电脑「{0}」当前离线，请保持电脑端叠号运行并连接自建实时同步。", escapeHtml(remoteSt.hostName))}</div>`
+      ? `<div class="wx-limit-banner warn">${tHtml("目标电脑「{0}」当前离线，请保持电脑端舰队运行并连接自建实时同步。", escapeHtml(remoteSt.hostName))}</div>`
       : !remoteSt.remoteControlEnabled
         ? `<div class="wx-limit-banner warn">${tHtml("目标电脑「{0}」未开启「允许远程控制」，请在电脑端 内置大脑 → 电脑控制 中勾选。", escapeHtml(remoteSt.hostName))}</div>`
         : ""
@@ -11797,7 +11805,7 @@ function renderRightStage(state: ManagerSnapshot, provider: ProviderInfo): strin
                 <div class="stage-logo-tile">${renderProviderLogo(provider)}</div>
               </div>
               <div class="placeholder-title">${tHtml("正在等待系统浏览器完成 Google 授权…")}</div>
-              <div class="placeholder-desc">${tHtml("请在默认浏览器中选择 Google 账号并确认返回「叠号」，授权完成后将自动接入原生协议单聊。")}</div>
+              <div class="placeholder-desc">${tHtml("请在默认浏览器中选择 Google 账号并确认返回「舰队」，授权完成后将自动接入原生协议单聊。")}</div>
               <div class="progress-track"><div class="progress-bar"></div></div>
               ${cueStageError ? `<div class="update-error-box" role="alert">${escapeHtml(tBackend(cueStageError))}</div>` : ""}
               <div class="cue-stage-actions">
@@ -11841,7 +11849,7 @@ function renderRightStage(state: ManagerSnapshot, provider: ProviderInfo): strin
               <div class="stage-logo-tile">${renderProviderLogo(provider)}</div>
             </div>
             <div class="placeholder-title">${tHtml("正在等待系统浏览器完成授权…")}</div>
-            <div class="placeholder-desc">${tHtml("请在默认浏览器中选择登录账号，授权完成后将自动同步会话并返回「叠号」。")}</div>
+            <div class="placeholder-desc">${tHtml("请在默认浏览器中选择登录账号，授权完成后将自动同步会话并返回「舰队」。")}</div>
             <div class="progress-track"><div class="progress-bar"></div></div>
             ${harkStageError ? `<div class="update-error-box" role="alert">${escapeHtml(tBackend(harkStageError))}</div>` : ""}
             <div class="cue-stage-actions">
@@ -14049,7 +14057,7 @@ function bindGroupMessageRegionEvents(
 }
 
 function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
-  const openSyncModal = async () => {
+  const openSyncModal = async (initialTab?: "lan" | "webdav" | "file") => {
     if (modal.kind !== "none") return;
     let savedRelay = "";
     try {
@@ -14064,7 +14072,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     );
     await setModal({
       kind: "sync",
-      tab: preferCloudTab ? "webdav" : "lan",
+      tab: initialTab ?? (preferCloudTab ? "webdav" : "lan"),
       includeProxy: savedIncludeProxy,
       selectedAccountKeys: state.accounts.map((a) => `${a.providerId}:${a.uuid}`),
       accountPickerExpanded: false,
@@ -16612,6 +16620,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelector("#sync-btn")?.addEventListener("click", () => {
     void openSyncModal();
+  });
+  document.querySelector("#open-backup-mobile-btn")?.addEventListener("click", () => {
+    void openSyncModal("file");
   });
 
   document.querySelector("#sync-account-picker-toggle")?.addEventListener("click", () => {
@@ -23245,7 +23256,7 @@ function renderImChannelsSettingsCard(
           })
           .join("")}
       </div>`
-    : `<div class="modal-hint">${tHtml("暂未配置外部消息通道。接入后可在微信或 QQ 里直接给叠号群聊或单聊账号发指令并接收回复。")}</div>`;
+    : `<div class="modal-hint">${tHtml("暂未配置外部消息通道。接入后可在微信或 QQ 里直接给舰队群聊或单聊账号发指令并接收回复。")}</div>`;
 
   const ed = m.imEditing;
   const editorHtml = ed
