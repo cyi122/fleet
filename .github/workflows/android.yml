@@ -33,8 +33,20 @@ jobs:
           rm -rf src-tauri/gen/android
           npx tauri android init --ci
       - name: Build APK
-        run: npx tauri android build --apk --debug
+        run: npx tauri android build --apk --target aarch64
+      - name: Sign APK
+        run: |
+          BT=$(ls -d $ANDROID_HOME/build-tools/*/ | sort -V | tail -1)
+          find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" -exec ls -lh {} \;
+          UNSIGNED=$(find src-tauri/gen/android/app/build/outputs/apk -name "*arm64*release*.apk" | head -1)
+          if [ -z "$UNSIGNED" ]; then UNSIGNED=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -1); fi
+          echo "Signing: $UNSIGNED"
+          keytool -genkeypair -keystore /tmp/fleet-debug.keystore -storepass android -keypass android -alias fleet -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Fleet Debug,O=Fleet,C=CN"
+          ${BT}zipalign -f -p 4 "$UNSIGNED" /tmp/fleet-aligned.apk
+          ${BT}apksigner sign --ks /tmp/fleet-debug.keystore --ks-pass pass:android --key-pass pass:android --out fleet-0.1.1.apk /tmp/fleet-aligned.apk
+          ${BT}apksigner verify fleet-0.1.1.apk
+          ls -lh fleet-0.1.1.apk
       - uses: actions/upload-artifact@v4
         with:
           name: fleet-apk
-          path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+          path: fleet-0.1.1.apk
