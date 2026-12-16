@@ -13902,3 +13902,13 @@ body.wx-col-resizing * {
   will-change: transform;
   box-shadow: 0 4px 12px rgba(15, 23, 42, 0.12);
 }
+
+/* 借鉴同类工具：字数统计 + 快速追问 */
+.composer-input-box { position: relative; }
+.composer-input-box .group-chat-input { padding-right: 56px; }
+.composer-char-count { position: absolute; right: 8px; bottom: 4px; font-size: 11px; opacity: .45; pointer-events: none; }
+.msg-char-count { font-size: 11px; opacity: .45; align-self: center; margin-left: 6px; }
+.quick-followup-row { display: flex; gap: 6px; overflow-x: auto; padding: 6px 10px 0; scrollbar-width: none; }
+.quick-followup-row::-webkit-scrollbar { display: none; }
+.quick-followup-chip { flex: 0 0 auto; border: 1px solid rgba(127,127,127,.35); background: transparent; color: inherit; border-radius: 999px; padding: 5px 12px; font-size: 13px; cursor: pointer; }
+.quick-followup-chip:active { opacity: .6; }

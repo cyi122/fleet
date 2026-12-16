@@ -8840,7 +8840,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
   if (modal.kind === "prompt-templates") {
     const tModal = modal;
     const saving = Boolean(tModal.saving);
-    const templates: PromptTemplate[] = state.promptTemplates ?? [];
+    const templates: PromptTemplate[] = mergedPromptTemplates(state);
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card group-knowledge-modal-card">
@@ -8862,8 +8862,12 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                         <div class="tpl-preview">${escapeHtml(t.content)}</div>
                       </div>
                       <div class="tpl-item-ops">
-                        <button class="mini-btn" data-edit-tpl-id="${escapeHtml(t.id)}" type="button" ${saving ? "disabled" : ""}>${tHtml("编辑")}</button>
-                        <button class="mini-btn danger" data-delete-tpl-id="${escapeHtml(t.id)}" type="button" ${saving ? "disabled" : ""}>${tHtml("删除")}</button>
+                        ${
+                          t.id.startsWith("builtin-")
+                            ? `<span class="tpl-title">${tHtml("内置")}</span>`
+                            : `<button class="mini-btn" data-edit-tpl-id="${escapeHtml(t.id)}" type="button" ${saving ? "disabled" : ""}>${tHtml("编辑")}</button>
+                        <button class="mini-btn danger" data-delete-tpl-id="${escapeHtml(t.id)}" type="button" ${saving ? "disabled" : ""}>${tHtml("删除")}</button>`
+                        }
                       </div>
                     </div>
                   `
@@ -10433,6 +10437,31 @@ type DirectShellConfig = {
   logoutBtnHtml?: string;
 };
 
+// 借鉴 Cherry Studio / Chatbox / NextChat：内置快捷模板开箱即用，用户同名模板优先
+const BUILTIN_PROMPT_TEMPLATES: PromptTemplate[] = [
+  { id: "builtin-sum", shortcut: "sum", title: "总结要点", content: "请把上面的内容总结成不超过 5 条要点，每条一句话，最后给一句结论。" },
+  { id: "builtin-tr", shortcut: "tr", title: "翻译", content: "请把下面这段翻译成中文，保留原意和语气，专有名词附原文：\n" },
+  { id: "builtin-code", shortcut: "code", title: "写代码", content: "请写代码实现下面需求，先说思路再给完整可运行代码，并说明怎么验证：\n" },
+  { id: "builtin-polish", shortcut: "polish", title: "润色", content: "请润色下面这段文字，意思不变，更简洁自然，只给修改后的版本：\n" },
+  { id: "builtin-why", shortcut: "why", title: "讲清原理", content: "请用大白话讲清下面这件事的原理，先一句话结论，再分步解释，最后举一个生活中的例子：\n" },
+  { id: "builtin-compare", shortcut: "compare", title: "对比选型", content: "请对比下面几个选项，用表格列优点、缺点、适合谁，最后明确推荐一个并说理由：\n" },
+  { id: "builtin-check", shortcut: "check", title: "挑毛病", content: "请严格审查上面的方案/文字，只挑毛病：哪里会出错、哪里没说清、哪里有风险，按严重程度排序。" },
+  { id: "builtin-plan", shortcut: "plan", title: "拆计划", content: "请把下面这个目标拆成可执行的步骤清单，每步写清做什么、做到什么算完成、预计多久：\n" },
+];
+function mergedPromptTemplates(state: ManagerSnapshot): PromptTemplate[] {
+  const user = state.promptTemplates ?? [];
+  const taken = new Set(user.map((t) => t.shortcut.toLowerCase()));
+  return [...user, ...BUILTIN_PROMPT_TEMPLATES.filter((t) => !taken.has(t.shortcut))];
+}
+function charCountLabel(text: string): string {
+  const n = [...text.trim()].length;
+  return n > 0 ? `${n} 字` : "";
+}
+function updateCharCount(elId: string, text: string): void {
+  const el = document.querySelector<HTMLElement>(`#${elId}`);
+  if (el) el.textContent = charCountLabel(text);
+}
+
 async function copyTextWithFlash(text: string, btn: HTMLElement | null, doneLabel = t("已复制")): Promise<void> {
   if (!text) return;
   try {
@@ -10882,7 +10911,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                   ? `<button class="mini-link-btn" data-direct-cancel-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("停止")}</button>`
                   : "";
               const copyBtnHtml = msg.content.trim()
-                ? `<button class="mini-link-btn" data-copy-direct-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("复制")}</button><button class="mini-link-btn" data-save-note-direct-id="${escapeHtml(msg.id)}" type="button">${tHtml("存笔记")}</button>`
+                ? `<button class="mini-link-btn" data-copy-direct-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("复制")}</button><button class="mini-link-btn" data-save-note-direct-id="${escapeHtml(msg.id)}" type="button">${tHtml("存笔记")}</button><span class="msg-char-count">${escapeHtml(charCountLabel(msg.content))}</span>`
                 : "";
               const metaParts = [
                 !isMobile ? `<span class="group-msg-name">${escapeHtml(cfg.displayName)}</span>` : "",
@@ -11036,6 +11065,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
               rows="1"
               placeholder="${escapeHtml(inputPlaceholder)}"
             >${escapeHtml(draftVal)}</textarea>
+            <span id="direct-char-count" class="composer-char-count">${escapeHtml(charCountLabel(draftVal))}</span>
           </div>
           ${
             hasBusyMsg
@@ -12529,7 +12559,7 @@ function renderGroupMessagesHtml(
               : "";
             const pinHoverAction =
               syncBtnHtml || pinBtnHtml || copyBtnHtml
-                ? `<div class="group-save-ctx-wrap ${isSyncing ? "is-active" : ""}">${copyBtnHtml}${syncBtnHtml}${pinBtnHtml}</div>`
+                ? `<div class="group-save-ctx-wrap ${isSyncing ? "is-active" : ""}">${copyBtnHtml}${syncBtnHtml}${pinBtnHtml}${msg.content.trim() ? `<span class="msg-char-count">${escapeHtml(charCountLabel(msg.content))}</span>` : ""}</div>`
                 : "";
 
             const groupApprovalCard =
@@ -12862,6 +12892,13 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
     ? `<div class="workflow-hark-hint">${escapeHtml(harkWorkflowHint)}</div>`
     : "";
 
+  const senderCounts = new Map<string, number>();
+  for (const msg of activeGroup.messages) {
+    if (!msg.sender || !msg.content.trim()) continue;
+    const k = `${msg.sender.providerId}::${msg.sender.uuid}`;
+    senderCounts.set(k, (senderCounts.get(k) ?? 0) + 1);
+  }
+
   const mobileHeaderHtml = `
     <div class="group-chat-header wx-mob-group-header">
       <div class="wx-mob-group-top-row">
@@ -12904,6 +12941,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                           >
                             <span class="group-chip-dot"></span>
                             <span class="group-chip-name">${escapeHtml(m.alias)}</span>
+                            ${(() => { const n = senderCounts.get(`${m.key.providerId}::${m.key.uuid}`) ?? 0; return n > 0 ? `<span class="group-chip-provider">${n} 次</span>` : ""; })()}
                             ${m.hasBinding ? `<span class="group-chip-provider">${tHtml("会话")}</span>` : ""}
                           </button>
                         `;
@@ -13080,6 +13118,14 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
         </div>
         `
         }
+        ${
+          (() => {
+            const last = [...activeGroup.messages].reverse().find((m) => m.content.trim());
+            if (!last || last.role === "user" || groupSending || draftVal.trim()) return "";
+            const chips = ["继续展开说说", "举个具体例子", "总结成要点", "换个说法，简单点", "挑挑毛病"];
+            return `<div class="quick-followup-row">${chips.map((c) => `<button class="quick-followup-chip" data-quick-followup="${escapeHtml(c)}" type="button">${escapeHtml(c)}</button>`).join("")}</div>`;
+          })()
+        }
         <div class="group-input-wrap">
           <div id="group-mention-menu" class="group-mention-menu" hidden></div>
           <div id="group-slash-menu" class="group-mention-menu slash-menu" hidden></div>
@@ -13104,6 +13150,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                 rows="1"
                 placeholder="${isMobilePlatform(state.platform) ? t("输入消息，@ 点名…") : t("输入消息，输入 @ 可点名成员，输入 / 可调出提示词模板（Enter 发送，Shift+Enter 换行）")}"
               >${escapeHtml(draftVal)}</textarea>
+              <span id="group-char-count" class="composer-char-count">${escapeHtml(charCountLabel(draftVal))}</span>
             </div>
             <button id="group-send-btn" class="btn primary group-send-btn" type="button" ${groupSending ? "disabled" : ""}>${groupSending ? t("发送中…") : t("发送")}</button>
           </div>
@@ -15669,7 +15716,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     menuEl: HTMLElement | null,
     onDraftChange: (nextVal: string) => void
   ): { isOpen: () => boolean; handleKeyDown: (ev: KeyboardEvent) => boolean } => {
-    const templates = state.promptTemplates ?? [];
+    const templates = mergedPromptTemplates(state);
     let activeStart = -1;
     let activeIdx = 0;
     let filtered: PromptTemplate[] = [];
@@ -16057,6 +16104,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     autoResizeComposerTextarea(groupInputEl);
     groupInputEl.addEventListener("input", () => {
       groupDrafts[activeGid] = groupInputEl.value;
+      updateCharCount("group-char-count", groupInputEl.value);
       autoResizeComposerTextarea(groupInputEl);
       syncInlineMentionAutoExclusion();
       updateComposerHint();
@@ -16132,6 +16180,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     }
   });
 
+  document.querySelectorAll<HTMLButtonElement>("[data-quick-followup]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const gid = snapshot?.activeGroupId;
+      if (!gid) return;
+      groupDrafts[gid] = btn.dataset.quickFollowup ?? "";
+      render();
+      const input = document.querySelector<HTMLTextAreaElement>("#group-chat-input");
+      input?.focus();
+      if (input) input.setSelectionRange(input.value.length, input.value.length);
+    });
+  });
   document.querySelector("#group-send-btn")?.addEventListener("click", () => {
     void submitGroupMessage();
   });
@@ -18635,6 +18694,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     autoResizeComposerTextarea(cueDirectInput);
     cueDirectInput?.addEventListener("input", () => {
       cueDirectDrafts[activeDraftKey] = cueDirectInput.value;
+      updateCharCount("direct-char-count", cueDirectInput.value);
       autoResizeComposerTextarea(cueDirectInput);
     });
     cueDirectInput?.addEventListener("dragover", (e) => {
