@@ -4793,7 +4793,7 @@ async fn stream_muse_reply(
             && state.settle_deadline.is_none()
             && (!state.reply_text.trim().is_empty() || !state.media.is_empty())
           {
-            muse_extend_settle_deadline(state);
+            muse_extend_settle_deadline(&mut state);
           }
         }
         conn.push_sub_bytes(&body);
@@ -4835,7 +4835,7 @@ async fn stream_muse_reply(
             && state.settle_deadline.is_none()
             && (!state.reply_text.trim().is_empty() || !state.media.is_empty())
           {
-            muse_extend_settle_deadline(state);
+            muse_extend_settle_deadline(&mut state);
           }
         }
         conn.push_sub_bytes(&data);
@@ -4861,7 +4861,7 @@ async fn stream_muse_reply(
             && state.settle_deadline.is_none()
             && (!state.reply_text.trim().is_empty() || !state.media.is_empty())
           {
-            muse_extend_settle_deadline(state);
+            muse_extend_settle_deadline(&mut state);
           }
         }
       }
