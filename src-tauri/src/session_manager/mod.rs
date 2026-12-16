@@ -1301,6 +1301,11 @@ impl SessionManager {
     });
   }
 
+  // 仅桌面：依赖 warm_pool 多 WebView 与 eval_json_callback 回传结果。
+  // 移动端是 account-session 原生插件的单一会话页，eval 无返回值、
+  // 未注入 __maamPopWebReply 追踪脚本，且切后台后 WKWebView 定时器被
+  // 系统挂起，监听也无法在后台触发；移动端网页成员回复走群聊
+  // notify_ai_reply 路径，直聊页面内回复时用户正在看该会话不弹通知。
   #[cfg(desktop)]
   fn start_webview_reply_notify_watcher(self: &Arc<Self>, app: AppHandle) {
     let mgr = Arc::clone(self);
@@ -1446,6 +1451,19 @@ impl SessionManager {
     self.store_mutation_version.fetch_add(1, Ordering::SeqCst);
   }
 
+  /// 权限处于待询问状态时请求一次；已授予/已拒绝都静默返回，
+  /// 不反复弹系统授权框（被拒后只能去系统设置开启）。
+  fn request_notification_permission_if_needed(app: &AppHandle) {
+    use tauri_plugin_notification::{NotificationExt, PermissionState};
+    let notif = app.notification();
+    if matches!(
+      notif.permission_state(),
+      Ok(PermissionState::Prompt | PermissionState::PromptWithRationale)
+    ) {
+      let _ = notif.request_permission();
+    }
+  }
+
   fn send_system_notification(app: &AppHandle, notif_id: i32, title: &str, body: &str) {
     use tauri_plugin_notification::{NotificationExt, PermissionState};
     let notif = app.notification();
@@ -1497,18 +1515,14 @@ impl SessionManager {
     if !show_popup && !play_sound {
       return;
     }
-    if only_when_background
-      && cfg!(desktop)
-      && self.main_window_focused.load(Ordering::SeqCst)
-      && is_same_chat
-    {
+    // 移动端由 lib.rs 的 Focused 事件真实更新，不再恒为 false。
+    let window_focused = self.main_window_focused.load(Ordering::SeqCst);
+    if only_when_background && window_focused && is_same_chat {
       return;
     }
-
-    #[cfg(desktop)]
-    let window_focused = self.main_window_focused.load(Ordering::SeqCst);
-    #[cfg(not(desktop))]
-    let window_focused = false;
+    // 正在看同一会话时不弹系统通知（未读/提示音仍按前端逻辑处理）；
+    // 后台或非当前会话才弹。
+    let show_system_popup = show_popup && !(window_focused && is_same_chat);
 
     let payload = AiReplyNotificationPayload {
       kind: kind.to_string(),
@@ -1518,13 +1532,13 @@ impl SessionManager {
       account_uuid: account_uuid.clone(),
       group_id: group_id.clone(),
       play_sound,
-      show_popup,
+      show_popup: show_system_popup,
       only_when_background,
       window_focused,
     };
     let _ = app.emit("ai-reply-notify", &payload);
 
-    if show_popup {
+    if show_system_popup {
       let notif_id = self.notification_seq.fetch_add(1, Ordering::SeqCst);
       if let Ok(mut map) = self.notification_targets.lock() {
         if map.len() > 100 {
@@ -2319,6 +2333,18 @@ impl SessionManager {
 
     #[cfg(mobile)]
     {
+      // 首次启动即请求通知权限（默认开启时），不等用户进设置页；
+      // 已拒绝则静默降级，不反复弹框。
+      let reply_notification_enabled = {
+        let locked = self.inner.lock().await;
+        locked.store.settings.reply_notification_enabled
+      };
+      if reply_notification_enabled {
+        let app_perm = app.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+          Self::request_notification_permission_if_needed(&app_perm);
+        });
+      }
       if let Err(err) = self.sync_singbox_runtime(app).await {
         self.inner.lock().await.notice = Some(err);
       }

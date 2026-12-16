@@ -2731,14 +2731,7 @@ impl SessionManager {
     if snap.settings.reply_notification_enabled {
       let app_perm = app.clone();
       let _ = tokio::task::spawn_blocking(move || {
-        use tauri_plugin_notification::{NotificationExt, PermissionState};
-        let notif = app_perm.notification();
-        if matches!(
-          notif.permission_state(),
-          Ok(PermissionState::Prompt | PermissionState::PromptWithRationale)
-        ) {
-          let _ = notif.request_permission();
-        }
+        Self::request_notification_permission_if_needed(&app_perm);
       });
     }
 

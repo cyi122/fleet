@@ -7272,7 +7272,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const notificationsTabHtml = `
       <div class="setting-field">
         <div class="setting-field-head">
-          <span class="modal-desc">${tHtml("消息提醒与提示音（协议直聊 / 群聊回复）")}</span>
+          <span class="modal-desc">${tHtml("消息提醒与提示音（网页版 / API 成员回复）")}</span>
           <button id="modal-test-notify-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("测试通知")}</button>
         </div>
         <label class="setting-row" for="modal-reply-notification-checkbox">
@@ -7325,7 +7325,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <span class="setting-label">${tHtml("仅窗口后台或非当前会话时提醒")}</span>
           <input id="modal-notify-background-only-checkbox" class="setting-checkbox" type="checkbox" ${modal.notifyOnlyWhenBackground ? "checked" : ""} ${saving ? "disabled" : ""} />
         </label>
-        <div class="modal-hint">${tHtml("覆盖协议直聊与群聊 AI 回复，可随时关闭通知或声音；网页模式不触发。")}</div>
+        <div class="modal-hint">${tHtml("覆盖网页版成员与 API 成员的直聊、群聊回复，可随时关闭通知或声音；正在看的会话不会重复弹通知。")}</div>
+        <div class="modal-hint">${tHtml("首次开启会请求系统通知权限；若曾拒绝，请到系统设置 → 通知 → 舰队 中开启。App 被系统杀掉后收不到通知，需保持挂在后台才有效。")}</div>
       </div>
     `;
 
@@ -22641,7 +22642,8 @@ async function bootstrap(): Promise<void> {
 
   await listen<AiReplyNotificationPayload>("ai-reply-notify", (event) => {
     const p = event.payload;
-    const isFocused = Boolean(p.windowFocused) || document.hasFocus();
+    // 以 Rust 跟踪的窗口前后台为准：移动端切后台后 document.hasFocus() 可能仍为 true。
+    const isFocused = typeof p.windowFocused === "boolean" ? p.windowFocused : document.hasFocus();
     const viewingSameGroup = Boolean(
       snapshot &&
         p.kind === "group" &&

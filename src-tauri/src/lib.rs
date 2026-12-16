@@ -3071,8 +3071,13 @@ pub fn run() {
         let app_for_mobile = app.handle().clone();
         let mgr_for_mobile = Arc::clone(&session_mgr);
         mobile_wv.on_window_event(move |event| {
-          if let tauri::WindowEvent::Focused(true) = event {
-            mgr_for_mobile.trigger_cloud_pull_on_resume(&app_for_mobile, 60_000);
+          // 移动端同样跟踪前后台：通知抑制（正在看同一会话不弹、
+          // only_when_background）依赖真实 focused 值，不能恒为 false。
+          if let tauri::WindowEvent::Focused(focused) = event {
+            mgr_for_mobile.set_main_window_focused(*focused);
+            if *focused {
+              mgr_for_mobile.trigger_cloud_pull_on_resume(&app_for_mobile, 60_000);
+            }
           }
         });
       }
