@@ -1419,7 +1419,7 @@ const PROVIDER_LOGOS: Record<string, ProviderLogoSpec> = {
   dot: { src: "/logos/dot.png", fullBleed: false },
 };
 
-const UNSUPPORTED_BUILTIN_PROVIDER_IDS = new Set(["grok", "instinct"]);
+const UNSUPPORTED_BUILTIN_PROVIDER_IDS = new Set<string>([]);
 
 function isUnsupportedProvider(provider?: ProviderInfo | null): boolean {
   if (!provider) return false;
@@ -3779,7 +3779,7 @@ function renderDesktopPaneToggleGroup(): string {
 
 function renderDesktopQuickMenu(state: ManagerSnapshot): string {
   if (!desktopQuickMenuOpen) return "";
-  const enabledProviders = state.providers.filter((p) => p.enabled);
+  const enabledProviders = state.providers.filter((p) => p.enabled && !isUnsupportedProvider(p));
   return `
     <div id="desktop-quick-backdrop" class="wx-plus-backdrop"></div>
     <div class="wx-plus-menu" role="menu">
@@ -7054,12 +7054,12 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card sync-modal-card">
-          <div class="modal-title">${tHtml("多端加密同步")}</div>
+          <div class="modal-title">${modal.tab === "file" ? tHtml("加密备份与恢复") : tHtml("多端加密同步")}</div>
+          ${modal.tab === "file" ? "" : `
           <div class="sync-tabs">
             <button id="sync-tab-lan" class="sync-tab-btn ${modal.tab === "lan" ? "active" : ""}" type="button" ${busyAny ? "disabled" : ""}>${tHtml("扫码 / 局域网")}</button>
             <button id="sync-tab-webdav" class="sync-tab-btn ${modal.tab === "webdav" ? "active" : ""}" type="button" ${busyAny ? "disabled" : ""}>${tHtml("云端自动同步")}</button>
-            <button id="sync-tab-file" class="sync-tab-btn ${modal.tab === "file" ? "active" : ""}" type="button" ${busyAny ? "disabled" : ""}>${tHtml("加密备份文件")}</button>
-          </div>
+          </div>`}
           <label class="sync-relay-toggle">
             <input id="sync-include-proxy-toggle" type="checkbox" ${modal.includeProxy ? "checked" : ""} ${busyAny ? "disabled" : ""} />
             <span>${tHtml("同步 / 导出时包含账号代理与代理池配置（默认关闭，跨设备建议关闭）")}</span>

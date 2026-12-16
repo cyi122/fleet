@@ -29,3 +29,32 @@ workflows:
           bash scripts/build-ios-ipa.sh
     artifacts:
       - src-tauri/target/ios/*.ipa
+  android-apk:
+    name: 舰队 Android APK
+    max_build_duration: 60
+    instance_type: linux_x2
+    environment:
+      vars:
+        ANDROID_HOME: /usr/local/share/android-sdk
+        NDK_HOME: /usr/local/share/android-sdk/ndk/27.0.12077973
+      node: 22
+      java: 17
+    scripts:
+      - name: 安装 Rust 与 Android 目标
+        script: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+          source "$HOME/.cargo/env"
+          rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
+      - name: 安装前端依赖
+        script: npm ci
+      - name: 初始化 Android 工程
+        script: |
+          source "$HOME/.cargo/env"
+          npx tauri android init --ci || true
+          node scripts/sync-android-resources.mjs || true
+      - name: 编译 APK
+        script: |
+          source "$HOME/.cargo/env"
+          npx tauri android build --apk --debug
+    artifacts:
+      - src-tauri/gen/android/app/build/outputs/apk/**/*.apk

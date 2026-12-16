@@ -4284,7 +4284,16 @@ pub(super) fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> 
     const isGenerating = domGenerating || netGenerating;
 
     if (candidateText && candidateText !== job.lastText) {
-      job.lastText = candidateText;
+      // Multi-bubble replies: a later bubble replaces candidateText instead of
+      // extending it. Keep earlier bubbles instead of dropping them.
+      const prev = job.lastText || '';
+      const prevTail = prev.slice(-120);
+      const hintsContinuation = /(下一条|单独发|马上发|随后发|接着发|第一条|第二条|分两条|两条消息)/.test(prevTail);
+      if (prev && hintsContinuation && !candidateText.includes(prev) && !prev.includes(candidateText)) {
+        job.lastText = prev + '\n\n' + candidateText;
+      } else {
+        job.lastText = candidateText;
+      }
       job.lastChangedAt = now;
     }
 
@@ -4299,7 +4308,10 @@ pub(super) fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> 
       const looksIncomplete =
         (job.lastText.length < 24 && !/[。！？.!?]$/.test(job.lastText))
         || /(?:[:：\-—*•]|^(?:#{1,6}\s+|\d+[.、]\s*)[^\n。！？.!?]{1,28})$/.test(lastLine);
-      const neededStableMs = isAsyncAgent
+      const hintsContinuation = /(下一条|单独发|马上发|随后发|接着发|第一条|第二条|分两条|两条消息|链接如下)/.test(job.lastText.slice(-120));
+      const neededStableMs = hintsContinuation
+        ? 20000
+        : isAsyncAgent
         ? (looksIncomplete ? 9000 : (job.lastText.length < 40 ? 6000 : 4500))
         : (looksIncomplete ? 3600 : (job.lastText.length < 24 ? 1800 : 1400));
       const quietFallbackMs = Math.max(neededStableMs + 1500, isAsyncAgent ? 7500 : 4200);

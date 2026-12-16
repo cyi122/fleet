@@ -73,7 +73,7 @@ impl ProviderId {
   }
 
   pub fn is_builtin(&self) -> bool {
-    matches!(self.as_str(), "muse" | "hark" | "cue" | "xiaodou" | "dot" | "instinct" | "grok")
+    matches!(self.as_str(), "muse" | "hark" | "cue" | "xiaodou" | "dot" | "instinct" | "grok" | "chatgpt" | "claude" | "gemini" | "deepseek" | "kimi" | "qwen" | "codex")
   }
 
   pub fn is_custom(&self) -> bool {
@@ -190,13 +190,55 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
         "idmsa.apple.com".to_string(),
       ],
     },
+    builtin_web_provider(
+      "chatgpt",
+      "ChatGPT",
+      "https://chatgpt.com/",
+      &["chatgpt.com", "openai.com", "auth.openai.com", "accounts.google.com", "appleid.apple.com", "idmsa.apple.com"],
+    ),
+    builtin_web_provider(
+      "claude",
+      "Claude",
+      "https://claude.ai/",
+      &["claude.ai", "anthropic.com", "accounts.google.com", "appleid.apple.com", "idmsa.apple.com"],
+    ),
+    builtin_web_provider(
+      "gemini",
+      "Gemini",
+      "https://gemini.google.com/",
+      &["gemini.google.com", "google.com", "accounts.google.com"],
+    ),
+    builtin_web_provider(
+      "deepseek",
+      "DeepSeek",
+      "https://chat.deepseek.com/",
+      &["deepseek.com", "chat.deepseek.com"],
+    ),
+    builtin_web_provider(
+      "kimi",
+      "Kimi",
+      "https://kimi.moonshot.cn/",
+      &["kimi.moonshot.cn", "moonshot.cn", "kimi.com"],
+    ),
+    builtin_web_provider(
+      "qwen",
+      "通义千问",
+      "https://www.qianwen.com/",
+      &["qianwen.com", "tongyi.aliyun.com", "aliyun.com"],
+    ),
+    builtin_web_provider(
+      "codex",
+      "Codex",
+      "https://chatgpt.com/codex",
+      &["chatgpt.com", "openai.com", "auth.openai.com", "accounts.google.com", "appleid.apple.com", "idmsa.apple.com", "github.com"],
+    ),
     builtin_web_provider("instinct", "Instinct", "https://app.instinct.com/", &["instinct.com"]),
     builtin_web_provider(
       "grok",
       "Grok Bot",
-      "https://x.com/i/chat",
+      "https://grok.com/",
       &[
-        "x.com", "twitter.com", "grok.com", "x.ai", "cursor.com", "accounts.google.com",
+        "x.com", "twitter.com", "grok.com", "x.ai", "accounts.x.ai", "cursor.com", "accounts.google.com",
         "appleid.apple.com", "idmsa.apple.com", "github.com",
       ],
     ),
