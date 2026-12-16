@@ -210,6 +210,66 @@ pub async fn fetch_openai_models(base_url: &str, api_key: &str) -> Result<Vec<St
   Ok(models)
 }
 
+
+pub async fn test_openai_connection(
+  base_url: &str,
+  api_key: &str,
+  model: &str,
+) -> Result<String, String> {
+  if model.trim().is_empty() {
+    return Err("模型名称不能为空".to_string());
+  }
+  let endpoint = build_openai_endpoint(base_url);
+  if endpoint.trim().is_empty() || endpoint == "/chat/completions" {
+    return Err("API Base URL 不能为空".to_string());
+  }
+  let client = crate::platform::new_reqwest_client_builder()
+    .connect_timeout(Duration::from_secs(10))
+    .timeout(Duration::from_secs(30))
+    .build()
+    .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
+  let body = serde_json::json!({
+    "model": model.trim(),
+    "messages": [{"role": "user", "content": "只回一个字：好"}],
+    "max_tokens": 16
+  });
+  let mut req = client.post(&endpoint).json(&body);
+  if !api_key.trim().is_empty() {
+    req = req.bearer_auth(api_key.trim());
+  }
+  let resp = req
+    .send()
+    .await
+    .map_err(|e| format!("连接失败: {e}"))?;
+  let status = resp.status();
+  let raw = resp
+    .text()
+    .await
+    .map_err(|e| format!("读取响应失败: {e}"))?;
+  if !status.is_success() {
+    return Err(format!(
+      "HTTP {}: {}",
+      status.as_u16(),
+      raw.chars().take(180).collect::<String>().trim()
+    ));
+  }
+  let parsed: Value =
+    serde_json::from_str(&raw).map_err(|e| format!("解析响应 JSON 失败: {e}"))?;
+  let text = parsed
+    .get("choices")
+    .and_then(|v| v.get(0))
+    .and_then(|c| c.get("message"))
+    .and_then(|m| m.get("content"))
+    .and_then(|v| v.as_str())
+    .unwrap_or("")
+    .trim()
+    .to_string();
+  if text.is_empty() {
+    return Err("接口已响应但没有返回内容".to_string());
+  }
+  Ok(text)
+}
+
 #[cfg_attr(not(desktop), allow(dead_code))]
 pub fn build_openai_endpoint(base_url: &str) -> String {
   let clean = base_url.trim().trim_end_matches('/');

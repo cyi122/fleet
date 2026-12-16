@@ -2603,6 +2603,20 @@ async fn fetch_openai_models(
   group_transport::fetch_openai_models(&base_url, &api_key).await
 }
 
+
+#[tauri::command]
+async fn test_openai_connection(
+  webview: tauri::Webview,
+  base_url: String,
+  api_key: String,
+  model: String,
+) -> Result<String, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以测试连接".to_string());
+  }
+  group_transport::test_openai_connection(&base_url, &api_key, &model).await
+}
+
 #[tauri::command]
 async fn check_desktop_control_permissions(
   webview: tauri::Webview,
@@ -3210,6 +3224,7 @@ pub fn run() {
       upsert_external_agent,
       delete_external_agent,
       fetch_openai_models,
+      test_openai_connection,
       check_desktop_control_permissions,
       open_desktop_permission_settings,
       update_computer_use_settings,

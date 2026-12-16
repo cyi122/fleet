@@ -4166,7 +4166,11 @@ async fn process_muse_event_line(
         if muse_turn_still_working(payload, state) {
           state.settle_deadline = None;
         } else {
-          let wait_ms = if is_muse_idle_activity(&state.last_activity_code) || state.chat_stream_ended {
+          let wait_ms = if state.reply_text.contains("<message_break")
+            || state.reply_text.contains("[[hatch_widget:")
+          {
+            9000
+          } else if is_muse_idle_activity(&state.last_activity_code) || state.chat_stream_ended {
             2500
           } else {
             4500
@@ -4227,7 +4231,11 @@ async fn process_muse_event_line(
         if muse_turn_still_working(payload, state) {
           state.settle_deadline = None;
         } else {
-          let wait_ms = if is_muse_idle_activity(&state.last_activity_code) || state.chat_stream_ended {
+          let wait_ms = if state.reply_text.contains("<message_break")
+            || state.reply_text.contains("[[hatch_widget:")
+          {
+            9000
+          } else if is_muse_idle_activity(&state.last_activity_code) || state.chat_stream_ended {
             2500
           } else {
             4500
@@ -4863,7 +4871,9 @@ async fn stream_muse_reply(
       state.media.len()
     );
     ProtocolOutcome::Ok(ProtocolReply {
-      text: state.reply_text,
+      text: state
+        .reply_text
+        .replace("<message_break/>", "\n\n"),
       media: state.media,
       thread_url: None,
     })

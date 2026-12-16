@@ -329,6 +329,8 @@ type ModalMode =
       enableComputerUseDraft: boolean;
       fetchedModels: string[];
       fetchingModels?: boolean;
+      testingConn?: boolean;
+      testResult?: string;
       error?: string;
       saving?: boolean;
     }
@@ -1465,7 +1467,7 @@ const BRAIN_MODEL_PRESETS: Array<{
 }> = [
   {
     presetId: "magpie",
-    label: "Magpie 本地",
+    label: "Magpie 本地·本地免费",
     name: "内置大脑",
     baseUrl: "http://127.0.0.1:3425/v1",
     model: "claude-sonnet-4",
@@ -1473,7 +1475,7 @@ const BRAIN_MODEL_PRESETS: Array<{
   },
   {
     presetId: "openai",
-    label: "OpenAI",
+    label: "OpenAI·付费",
     name: "内置大脑",
     baseUrl: "https://api.openai.com/v1",
     model: "gpt-5",
@@ -1481,7 +1483,7 @@ const BRAIN_MODEL_PRESETS: Array<{
   },
   {
     presetId: "openrouter",
-    label: "OpenRouter",
+    label: "OpenRouter·付费",
     name: "内置大脑",
     baseUrl: "https://openrouter.ai/api/v1",
     model: "anthropic/claude-sonnet-4.5",
@@ -1489,7 +1491,7 @@ const BRAIN_MODEL_PRESETS: Array<{
   },
   {
     presetId: "gemini",
-    label: "Gemini 兼容",
+    label: "Gemini 兼容·免费额度",
     name: "内置大脑",
     baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
     model: "gemini-flash-latest",
@@ -1497,7 +1499,7 @@ const BRAIN_MODEL_PRESETS: Array<{
   },
   {
     presetId: "deepseek",
-    label: "DeepSeek",
+    label: "DeepSeek·付费低价",
     name: "内置大脑",
     baseUrl: "https://api.deepseek.com/v1",
     model: "deepseek-chat",
@@ -1505,7 +1507,7 @@ const BRAIN_MODEL_PRESETS: Array<{
   },
   {
     presetId: "claude",
-    label: "Claude 兼容",
+    label: "Claude 兼容·付费",
     name: "内置大脑",
     baseUrl: "https://api.anthropic.com/v1",
     model: "claude-sonnet-4-5",
@@ -1513,7 +1515,7 @@ const BRAIN_MODEL_PRESETS: Array<{
   },
   {
     presetId: "groq",
-    label: "Groq",
+    label: "Groq·免费",
     name: "内置大脑",
     baseUrl: "https://api.groq.com/openai/v1",
     model: "openai/gpt-oss-120b",
@@ -1521,7 +1523,7 @@ const BRAIN_MODEL_PRESETS: Array<{
   },
   {
     presetId: "modelscope",
-    label: "魔塔 ModelScope",
+    label: "魔塔 ModelScope·免费魔粒",
     name: "内置大脑",
     baseUrl: "https://api-inference.modelscope.cn/v1",
     model: "Qwen/Qwen3.5-35B-A3B",
@@ -1529,7 +1531,7 @@ const BRAIN_MODEL_PRESETS: Array<{
   },
   {
     presetId: "dashscope",
-    label: "通义千问",
+    label: "通义千问·免费额度",
     name: "内置大脑",
     baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
     model: "qwen-plus",
@@ -1537,7 +1539,7 @@ const BRAIN_MODEL_PRESETS: Array<{
   },
   {
     presetId: "kimi",
-    label: "Kimi 月之暗面",
+    label: "Kimi 月之暗面·付费",
     name: "内置大脑",
     baseUrl: "https://api.moonshot.cn/v1",
     model: "kimi-k2-0711-preview",
@@ -1545,15 +1547,15 @@ const BRAIN_MODEL_PRESETS: Array<{
   },
   {
     presetId: "glm",
-    label: "智谱 GLM",
+    label: "智谱 GLM·免费",
     name: "内置大脑",
     baseUrl: "https://open.bigmodel.cn/api/paas/v4",
-    model: "glm-4.5",
+    model: "glm-4-flash",
     supportsVision: false,
   },
   {
     presetId: "ollama",
-    label: "Ollama 本地",
+    label: "Ollama 本地·本地免费",
     name: "内置大脑",
     baseUrl: "http://127.0.0.1:11434/v1",
     model: "qwen2.5vl:7b",
@@ -1574,7 +1576,7 @@ const EXTERNAL_AGENT_PRESETS: Array<{
 }> = [
   {
     presetId: "openai",
-    label: "OpenAI",
+    label: "OpenAI·付费",
     kind: "openai_api",
     name: "GPT",
     baseUrl: "https://api.openai.com/v1",
@@ -1585,7 +1587,7 @@ const EXTERNAL_AGENT_PRESETS: Array<{
   },
   {
     presetId: "deepseek",
-    label: "DeepSeek",
+    label: "DeepSeek·付费低价",
     kind: "openai_api",
     name: "DeepSeek",
     baseUrl: "https://api.deepseek.com/v1",
@@ -1596,7 +1598,7 @@ const EXTERNAL_AGENT_PRESETS: Array<{
   },
   {
     presetId: "openrouter",
-    label: "OpenRouter",
+    label: "OpenRouter·付费",
     kind: "openai_api",
     name: "OpenRouter-Claude",
     baseUrl: "https://openrouter.ai/api/v1",
@@ -1607,7 +1609,7 @@ const EXTERNAL_AGENT_PRESETS: Array<{
   },
   {
     presetId: "gemini",
-    label: "Gemini 兼容",
+    label: "Gemini 兼容·免费额度",
     kind: "openai_api",
     name: "Gemini",
     baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
@@ -1618,7 +1620,7 @@ const EXTERNAL_AGENT_PRESETS: Array<{
   },
   {
     presetId: "claude",
-    label: "Claude 兼容",
+    label: "Claude 兼容·付费",
     kind: "openai_api",
     name: "Claude",
     baseUrl: "https://api.anthropic.com/v1",
@@ -1629,7 +1631,7 @@ const EXTERNAL_AGENT_PRESETS: Array<{
   },
   {
     presetId: "groq",
-    label: "Groq",
+    label: "Groq·免费",
     kind: "openai_api",
     name: "Groq",
     baseUrl: "https://api.groq.com/openai/v1",
@@ -1640,7 +1642,7 @@ const EXTERNAL_AGENT_PRESETS: Array<{
   },
   {
     presetId: "modelscope",
-    label: "魔塔 ModelScope",
+    label: "魔塔 ModelScope·免费魔粒",
     kind: "openai_api",
     name: "魔塔",
     baseUrl: "https://api-inference.modelscope.cn/v1",
@@ -1651,7 +1653,7 @@ const EXTERNAL_AGENT_PRESETS: Array<{
   },
   {
     presetId: "dashscope",
-    label: "通义千问",
+    label: "通义千问·免费额度",
     kind: "openai_api",
     name: "通义",
     baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
@@ -1662,7 +1664,7 @@ const EXTERNAL_AGENT_PRESETS: Array<{
   },
   {
     presetId: "kimi",
-    label: "Kimi 月之暗面",
+    label: "Kimi 月之暗面·付费",
     kind: "openai_api",
     name: "Kimi",
     baseUrl: "https://api.moonshot.cn/v1",
@@ -1673,18 +1675,18 @@ const EXTERNAL_AGENT_PRESETS: Array<{
   },
   {
     presetId: "glm",
-    label: "智谱 GLM",
+    label: "智谱 GLM·免费",
     kind: "openai_api",
     name: "GLM",
     baseUrl: "https://open.bigmodel.cn/api/paas/v4",
-    model: "glm-4.5",
+    model: "glm-4-flash",
     command: "",
     args: "",
     supportsVision: false,
   },
   {
     presetId: "siliconflow",
-    label: "硅基流动",
+    label: "硅基流动·免费小模型",
     kind: "openai_api",
     name: "硅基流动",
     baseUrl: "https://api.siliconflow.cn/v1",
@@ -1695,7 +1697,7 @@ const EXTERNAL_AGENT_PRESETS: Array<{
   },
   {
     presetId: "xai",
-    label: "xAI Grok",
+    label: "xAI Grok·付费",
     kind: "openai_api",
     name: "Grok",
     baseUrl: "https://api.x.ai/v1",
@@ -1706,7 +1708,7 @@ const EXTERNAL_AGENT_PRESETS: Array<{
   },
   {
     presetId: "mistral",
-    label: "Mistral",
+    label: "Mistral·免费额度",
     kind: "openai_api",
     name: "Mistral",
     baseUrl: "https://api.mistral.ai/v1",
@@ -1717,7 +1719,7 @@ const EXTERNAL_AGENT_PRESETS: Array<{
   },
   {
     presetId: "volcengine",
-    label: "火山方舟",
+    label: "火山方舟·免费额度",
     kind: "openai_api",
     name: "火山方舟",
     baseUrl: "https://ark.cn-beijing.volces.com/api/v3",
@@ -1728,7 +1730,7 @@ const EXTERNAL_AGENT_PRESETS: Array<{
   },
   {
     presetId: "minimax",
-    label: "MiniMax",
+    label: "MiniMax·额度以官网为准",
     kind: "openai_api",
     name: "MiniMax",
     baseUrl: "https://api.minimaxi.com/v1",
@@ -1739,7 +1741,7 @@ const EXTERNAL_AGENT_PRESETS: Array<{
   },
   {
     presetId: "nvidia",
-    label: "NVIDIA NIM",
+    label: "NVIDIA NIM·免费额度",
     kind: "openai_api",
     name: "NVIDIA",
     baseUrl: "https://integrate.api.nvidia.com/v1",
@@ -1750,7 +1752,7 @@ const EXTERNAL_AGENT_PRESETS: Array<{
   },
   {
     presetId: "lmstudio",
-    label: "LM Studio 本地",
+    label: "LM Studio 本地·本地免费",
     kind: "openai_api",
     name: "LMStudio",
     baseUrl: "http://127.0.0.1:1234/v1",
@@ -1761,7 +1763,7 @@ const EXTERNAL_AGENT_PRESETS: Array<{
   },
   {
     presetId: "ollama",
-    label: "Ollama 本地",
+    label: "Ollama 本地·本地免费",
     kind: "openai_api",
     name: "Ollama-Qwen",
     baseUrl: "http://127.0.0.1:11434/v1",
@@ -1772,7 +1774,7 @@ const EXTERNAL_AGENT_PRESETS: Array<{
   },
   {
     presetId: "claude_cli",
-    label: "Claude CLI",
+    label: "Claude CLI·本地",
     kind: "local_cli",
     name: "Claude-Code",
     baseUrl: "",
@@ -1783,7 +1785,7 @@ const EXTERNAL_AGENT_PRESETS: Array<{
   },
   {
     presetId: "codex_cli",
-    label: "Codex CLI",
+    label: "Codex CLI·本地",
     kind: "local_cli",
     name: "Codex-CLI",
     baseUrl: "",
@@ -2933,6 +2935,68 @@ function showInlineNotice(text: string): void {
   snapshot = { ...snapshot, notice: text };
   rerenderPreservingScroll();
 }
+
+function friendlyApiError(raw: string): string {
+  const text = String(raw ?? "");
+  let hint = "";
+  if (/429|余额不足|无可用资源包|insufficient|quota|rate.?limit|限流/i.test(text)) {
+    hint = t("可能是付费模型或免费额度已用完：换成免费档模型名（如智谱 glm-4-flash），或到服务商控制台查额度。");
+  } else if (/\b401\b|\b403\b|unauthorized|forbidden|invalid.*key|api.?key.*invalid|鉴权/i.test(text)) {
+    hint = t("API Key 可能无效或已过期：到成员编辑里检查 Key 是否填对、是否带空格。");
+  } else if (/timeout|timed out|超时|deadline/i.test(text)) {
+    hint = t("通道响应太慢：可稍后重试，或换一位成员/国内通道再试。");
+  } else if (/\b404\b|model.*not found|模型.*不存在/i.test(text)) {
+    hint = t("模型名可能不对：检查模型名称拼写，或点「拉取模型」从列表里选。");
+  }
+  return hint ? `${hint}（${tBackend(text)}）` : tBackend(text);
+}
+
+const ICON_MIC = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>`;
+
+function startVoiceInput(inputId: string): void {
+  const w = window as unknown as Record<string, unknown>;
+  const Ctor = (w.SpeechRecognition ?? w.webkitSpeechRecognition) as
+    | (new () => {
+        lang: string;
+        interimResults: boolean;
+        continuous: boolean;
+        onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+        onerror: (() => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+      })
+    | undefined;
+  if (!Ctor) {
+    showInlineNotice(t("当前环境不支持语音识别，可用系统键盘听写（键盘上的麦克风键）"));
+    return;
+  }
+  try {
+    const rec = new Ctor();
+    rec.lang = "zh-CN";
+    rec.interimResults = false;
+    rec.continuous = false;
+    showInlineNotice(t("正在听，请说话…"));
+    rec.onresult = (ev) => {
+      const text = ev.results?.[0]?.[0]?.transcript?.trim();
+      const input = document.querySelector<HTMLTextAreaElement>(`#${inputId}`);
+      if (text && input) {
+        input.value = input.value ? `${input.value}${text}` : text;
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        input.focus();
+      }
+    };
+    rec.onerror = () => showInlineNotice(t("语音识别失败，可用系统键盘听写（键盘上的麦克风键）"));
+    rec.start();
+  } catch {
+    showInlineNotice(t("当前环境不支持语音识别，可用系统键盘听写（键盘上的麦克风键）"));
+  }
+}
+
+document.addEventListener("click", (ev) => {
+  const target = ev.target as HTMLElement | null;
+  if (target?.closest("#group-voice-btn")) startVoiceInput("group-chat-input");
+  else if (target?.closest("#direct-voice-btn")) startVoiceInput("cue-direct-input");
+});
 
 function scheduleDesktopNoticeDismiss(text: string): void {
   clearDesktopNoticeTimer();
@@ -6934,7 +6998,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           : `
           <div class="sync-section">
             <div class="sync-section-title">${tHtml("导出加密备份（.maam）")}</div>
-            <div class="modal-hint">${tHtml("AES-256-GCM 端到端加密包含所有账号、时区、群聊与 Cookie 登录态（代理配置按上方开关决定）。")}</div>
+            <div class="modal-hint">${tHtml("AES-256-GCM 端到端加密包含所有账号、时区、群聊与 Cookie 登录态（代理配置按上方开关决定）。升级或覆盖安装前请先导出备份，覆盖安装可能丢失本地数据。")}</div>
             <div class="sync-inline-row">
               <input id="sync-file-export-pass" class="modal-input" type="password" maxlength="128" placeholder="${tHtml("设置加密口令（至少 4 位）")}" value="${escapeHtml(modal.fileExportPassDraft)}" autocomplete="off" ${busyAny ? "disabled" : ""} />
               <button id="sync-file-export-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${modal.fileExportBusy ? t("导出中...") : t("导出备份")}</button>
@@ -8480,8 +8544,10 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             ${fieldsHtml}
             <div class="skill-editor-actions">
               ${eModal.editingId ? `<button id="ext-agent-cancel-edit-btn" class="mini-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("取消编辑")}</button>` : ""}
+              ${eModal.formKind === "openai_api" ? `<button id="ext-agent-test-btn" class="mini-btn" type="button" ${saving || eModal.testingConn ? "disabled" : ""}>${eModal.testingConn ? t("测试中…") : t("测试连接")}</button>` : ""}
               <button id="ext-agent-save-btn" class="mini-btn primary-text" type="button" ${saving ? "disabled" : ""}>${saving ? t("保存中...") : eModal.editingId ? t("更新成员") : t("+ 保存成员")}</button>
             </div>
+            ${eModal.testResult ? `<div class="modal-hint" role="status">${escapeHtml(eModal.testResult)}</div>` : ""}
           </div>
           ${eModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(eModal.error))}</div>` : ""}
           <div class="modal-footer">
@@ -10986,7 +11052,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
               const errHtml =
                 msg.status === "error" || msg.status === "needs_auth"
                   ? `<div class="group-error-box">
-                      ${msg.error ? `<span>${escapeHtml(tBackend(msg.error))}</span>` : ""}
+                      ${msg.error ? `<span>${escapeHtml(friendlyApiError(msg.error))}</span>` : ""}
                       <div class="direct-error-inline-actions">
                         <button class="btn mini-test-btn" data-direct-retry-msg-id="${escapeHtml(msg.id)}" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("重试")}</button>
                         ${cfg.canSwitchWebView ? `<button class="btn mini-test-btn direct-switch-webview-btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("切回网页端处理")}</button>` : ""}
@@ -11154,6 +11220,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
             >${escapeHtml(draftVal)}</textarea>
             <span id="direct-char-count" class="composer-char-count">${escapeHtml(charCountLabel(draftVal))}</span>
           </div>
+          <button id="direct-voice-btn" class="btn direct-attach-btn" type="button" title="${tHtml("语音输入")}" aria-label="${tHtml("语音输入")}">${ICON_MIC}</button>
           ${
             hasBusyMsg
               ? `<button id="cue-direct-stop-btn" class="btn danger-outline group-send-btn" type="button" data-stop-msg-id="${escapeHtml(allMessages.slice().reverse().find((m) => m.status === "sending" || m.status === "streaming" || m.status === "queued")?.id ?? "")}">${tHtml("停止")}</button>`
@@ -12154,6 +12221,7 @@ function renderInlineMarkdown(text: string, memberAliases: string[]): string {
 
 function renderMarkdownBlocks(segment: string, memberAliases: string[]): string {
   segment = segment.replace(/\[\[hatch_widget:[^\]]+\]\]/g, "");
+  segment = segment.replace(/<message_break\s*\/>/g, "\n\n");
   const lines = segment.split("\n");
   const out: string[] = [];
   let i = 0;
@@ -12697,7 +12765,7 @@ function renderGroupMessagesHtml(
                 : msg.status === "error" && msg.error
                   ? `
                     <div class="group-error-box">
-                      <span>${escapeHtml(tBackend(msg.error))}</span>
+                      <span>${escapeHtml(friendlyApiError(msg.error))}</span>
                       <div class="group-error-ops">
                         ${!unconfirmed ? `<button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("重试")}</button>` : ""}
                         ${canSyncReply ? `<button class="mini-btn" data-sync-msg-id="${escapeHtml(msg.id)}" type="button" ${isSyncing ? "disabled" : ""}>${isSyncing ? t("同步中…") : t("同步回复")}</button>` : ""}
@@ -13240,6 +13308,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
               >${escapeHtml(draftVal)}</textarea>
               <span id="group-char-count" class="composer-char-count">${escapeHtml(charCountLabel(draftVal))}</span>
             </div>
+            <button id="group-voice-btn" class="btn direct-attach-btn" type="button" title="${tHtml("语音输入")}" aria-label="${tHtml("语音输入")}">${ICON_MIC}</button>
             <button id="group-send-btn" class="btn primary group-send-btn" type="button" ${groupSending ? "disabled" : ""}>${groupSending ? t("发送中…") : t("发送")}</button>
           </div>
         </div>
@@ -20785,6 +20854,32 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (modal === cur) cur.error = String(err);
     } finally {
       cur.fetchingModels = false;
+      if (modal === cur) rerenderPreservingScroll();
+    }
+  });
+
+  document.querySelector("#ext-agent-test-btn")?.addEventListener("click", async () => {
+    const cur = modal;
+    if (cur.kind !== "external-agents" || cur.saving || cur.testingConn) return;
+    if (!cur.baseUrlDraft.trim() || !cur.modelDraft.trim()) {
+      cur.testResult = t("先填 Base URL 和模型名称再测试");
+      rerenderPreservingScroll();
+      return;
+    }
+    cur.testingConn = true;
+    cur.testResult = undefined;
+    rerenderPreservingScroll();
+    try {
+      const reply = await invoke<string>("test_openai_connection", {
+        baseUrl: cur.baseUrlDraft.trim(),
+        apiKey: cur.apiKeyDraft.trim(),
+        model: cur.modelDraft.trim(),
+      });
+      if (modal === cur) cur.testResult = t("✓ 连接成功，模型已回复：{0}", reply.slice(0, 40));
+    } catch (err) {
+      if (modal === cur) cur.testResult = t("✗ 连接失败：{0}", friendlyApiError(String(err)));
+    } finally {
+      cur.testingConn = false;
       if (modal === cur) rerenderPreservingScroll();
     }
   });
