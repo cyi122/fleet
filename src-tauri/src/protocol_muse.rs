@@ -3689,6 +3689,42 @@ fn muse_turn_still_working(payload: &Value, state: &MuseStreamState) -> bool {
     || is_muse_waiting_activity(&state.last_activity_code)
 }
 
+/// Muse splits one reply into several bubbles server-side; the client never
+/// sees the <message_break/> token, so a bubble that promises a follow-up
+/// ("下一条就是" / "链接单独发") must keep the stream open much longer,
+/// otherwise the next bubble (often a bare link) arrives after we returned.
+fn muse_reply_hints_continuation(text: &str) -> bool {
+  if text.contains("<message_break") || text.contains("[[hatch_widget:") {
+    return true;
+  }
+  let tail: String = text.chars().rev().take(120).collect::<String>().chars().rev().collect();
+  [
+    "下一条", "单独发", "马上发", "随后发", "接着发", "链接如下", "如下：", "如下:",
+    "发给你", "发您", "next message", "separate message",
+  ]
+  .iter()
+  .any(|hint| tail.contains(hint))
+}
+
+fn muse_settle_wait_ms(state: &MuseStreamState) -> u64 {
+  if muse_reply_hints_continuation(&state.reply_text) {
+    20000
+  } else if is_muse_idle_activity(&state.last_activity_code) || state.chat_stream_ended {
+    2500
+  } else {
+    6000
+  }
+}
+
+fn muse_extend_settle_deadline(state: &mut MuseStreamState) {
+  let candidate =
+    tokio::time::Instant::now() + Duration::from_millis(muse_settle_wait_ms(state));
+  state.settle_deadline = Some(match state.settle_deadline {
+    Some(existing) if existing > candidate => existing,
+    _ => candidate,
+  });
+}
+
 pub struct MuseInlineAutoApprove<'a> {
   pub enabled: &'a std::sync::atomic::AtomicBool,
   pub max_rounds: usize,
@@ -3984,7 +4020,7 @@ async fn process_muse_event_line(
           }
           return None;
         }
-        state.settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(2500));
+        muse_extend_settle_deadline(state);
       }
       None
     }
@@ -4059,86 +4095,114 @@ async fn process_muse_event_line(
         return None;
       }
 
-      let mut extra_links: Vec<String> = Vec::new();
+      // Append every assistant bubble of this turn that we have not seen yet.
+      // The old code only looked at the LAST transcript message and ignored
+      // display_text, so a follow-up bubble carrying only a link was lost.
+      let msg_id_owned = muse_event_message_id(&ev, payload).map(ToString::to_string);
+      let mut appended = false;
       if let Some(ref msgs) = msgs_slice_owned {
-        for m in msgs.iter().rev() {
-          if m.get("role").and_then(|r| r.as_str()) == Some("assistant") {
-            if let Some(parts) = m.get("content").and_then(|c| c.as_array()) {
-              for p in parts {
-                if let Some(url) = p
-                  .get("url")
-                  .or_else(|| p.get("href"))
+        let start_idx = msgs
+          .iter()
+          .rposition(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
+          .map(|idx| idx + 1)
+          .unwrap_or(0);
+        for m in &msgs[start_idx..] {
+          if m.get("role").and_then(|r| r.as_str()) != Some("assistant") {
+            continue;
+          }
+          let mid = m
+            .get("message_id")
+            .or_else(|| m.get("id"))
+            .or_else(|| m.get("node_id"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToString::to_string);
+          if let Some(ref id) = mid {
+            if state.appended_msg_ids.contains(id) {
+              continue;
+            }
+          } else if state.cur_msg_has_text {
+            // No id to dedupe against and this bubble already streamed in.
+            continue;
+          }
+          let mut bubble = String::new();
+          if let Some(parts) = m.get("content").and_then(|c| c.as_array()) {
+            for part in parts {
+              if let Some(t) = part
+                .get("text")
+                .or_else(|| part.get("display_text"))
+                .and_then(|v| v.as_str())
+              {
+                bubble.push_str(t);
+              }
+              if let Some(url) = part
+                .get("url")
+                .or_else(|| part.get("href"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|v| v.starts_with("http://") || v.starts_with("https://"))
+              {
+                let ptype = part
+                  .get("type")
                   .and_then(|v| v.as_str())
-                  .map(str::trim)
-                  .filter(|s| !s.is_empty())
+                  .unwrap_or("")
+                  .to_ascii_lowercase();
+                if ptype != "image"
+                  && ptype != "video"
+                  && part.get("image_url").is_none()
+                  && !is_muse_daemon_ref_str(url)
+                  && !bubble.contains(url)
                 {
-                  let ptype = p
-                    .get("type")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                  let is_non_link_media = ptype == "image"
-                    || ptype == "video"
-                    || p.get("image_url").is_some()
-                    || is_muse_daemon_ref_str(url);
-                  if !is_non_link_media
-                    && (url.starts_with("http://") || url.starts_with("https://"))
-                    && !state.reply_text.contains(url)
-                    && !msg_text.contains(url)
-                  {
-                    let label = p
-                      .get("title")
-                      .or_else(|| p.get("label"))
-                      .or_else(|| p.get("name"))
-                      .or_else(|| p.get("text"))
-                      .and_then(|v| v.as_str())
-                      .map(|s| s.replace(['[', ']'], "").trim().to_string())
-                      .filter(|s| !s.is_empty() && s != url);
-                    let md = match label {
-                      Some(l) => format!("[{l}]({url})"),
-                      None => url.to_string(),
-                    };
-                    if !extra_links.contains(&md) {
-                      extra_links.push(md);
-                    }
+                  if !bubble.trim().is_empty() && !bubble.ends_with('\n') {
+                    bubble.push('\n');
                   }
+                  bubble.push_str(url);
                 }
               }
             }
-            break;
+          } else if let Some(t) = m.get("content").and_then(|c| c.as_str()) {
+            bubble.push_str(t);
+          }
+          if bubble.trim().is_empty() {
+            if let Some(dt) = m
+              .get("display_text")
+              .or_else(|| m.get("displayText"))
+              .and_then(|v| v.as_str())
+            {
+              bubble.push_str(dt);
+            }
+          }
+          if append_muse_bubble_text(state, mid.as_deref(), &bubble, progress_tx) {
+            appended = true;
           }
         }
       }
-      let msg_id_owned = muse_event_message_id(&ev, payload).map(ToString::to_string);
-      let mut appended = false;
-      if !state.cur_msg_has_text && !msg_text.trim().is_empty() && msg_text.trim() != state.reply_text.trim() {
-        if !state.reply_text.trim().is_empty() {
-          state.reply_text.push_str("\n\n");
-        }
-        state.reply_text.push_str(&msg_text);
-        if let Some(ref mid) = msg_id_owned {
-          state.appended_msg_ids.insert(mid.clone());
-        }
-        appended = true;
-      } else if state.cur_msg_has_text {
-        if let Some(ref mid) = msg_id_owned {
-          state.appended_msg_ids.insert(mid.clone());
+      // display_text / content on the event itself (link-only bubbles often
+      // arrive this way with no delta.text_append and no transcript).
+      for dt_val in [
+        ev.get("display_text"),
+        payload.get("display_text"),
+        payload.get("content"),
+      ] {
+        if let Some(dt) = dt_val.and_then(|v| v.as_str()) {
+          if append_muse_bubble_text(state, msg_id_owned.as_deref(), dt, progress_tx) {
+            appended = true;
+          }
         }
       }
-      if !extra_links.is_empty() {
-        if !state.reply_text.trim().is_empty() {
-          state.reply_text.push_str("\n\n");
+      if !state.cur_msg_has_text && !msg_text.trim().is_empty() {
+        if append_muse_bubble_text(state, msg_id_owned.as_deref(), &msg_text, progress_tx) {
+          appended = true;
         }
-        state.reply_text.push_str(&extra_links.join("\n"));
-        appended = true;
+      }
+      if state.cur_msg_has_text {
+        if let Some(ref mid) = msg_id_owned {
+          state.appended_msg_ids.insert(mid.clone());
+        }
       }
       if appended {
         state.last_text_at = Instant::now();
-        if let Some(ref tx) = progress_tx {
-          let _ = tx.send(state.reply_text.clone());
-          state.last_emit_at = Instant::now();
-          state.last_emit_len = state.reply_text.len();
-        }
       }
       state.saw_message_done = true;
       state.root_completed_bubbles = state.root_completed_bubbles.saturating_add(1);
@@ -4166,16 +4230,7 @@ async fn process_muse_event_line(
         if muse_turn_still_working(payload, state) {
           state.settle_deadline = None;
         } else {
-          let wait_ms = if state.reply_text.contains("<message_break")
-            || state.reply_text.contains("[[hatch_widget:")
-          {
-            9000
-          } else if is_muse_idle_activity(&state.last_activity_code) || state.chat_stream_ended {
-            2500
-          } else {
-            4500
-          };
-          state.settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(wait_ms));
+          muse_extend_settle_deadline(state);
         }
       }
       eprintln!(
@@ -4231,16 +4286,7 @@ async fn process_muse_event_line(
         if muse_turn_still_working(payload, state) {
           state.settle_deadline = None;
         } else {
-          let wait_ms = if state.reply_text.contains("<message_break")
-            || state.reply_text.contains("[[hatch_widget:")
-          {
-            9000
-          } else if is_muse_idle_activity(&state.last_activity_code) || state.chat_stream_ended {
-            2500
-          } else {
-            4500
-          };
-          state.settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(wait_ms));
+          muse_extend_settle_deadline(state);
         }
       }
       eprintln!(
@@ -4747,7 +4793,7 @@ async fn stream_muse_reply(
             && state.settle_deadline.is_none()
             && (!state.reply_text.trim().is_empty() || !state.media.is_empty())
           {
-            state.settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(2500));
+            muse_extend_settle_deadline(state);
           }
         }
         conn.push_sub_bytes(&body);
@@ -4789,7 +4835,7 @@ async fn stream_muse_reply(
             && state.settle_deadline.is_none()
             && (!state.reply_text.trim().is_empty() || !state.media.is_empty())
           {
-            state.settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(2500));
+            muse_extend_settle_deadline(state);
           }
         }
         conn.push_sub_bytes(&data);
@@ -4815,7 +4861,7 @@ async fn stream_muse_reply(
             && state.settle_deadline.is_none()
             && (!state.reply_text.trim().is_empty() || !state.media.is_empty())
           {
-            state.settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(2500));
+            muse_extend_settle_deadline(state);
           }
         }
       }
@@ -5482,6 +5528,13 @@ mod tests {
       }
     });
     assert!(muse_message_done_has_pending_work(&running_tool));
+  }
+
+  #[test]
+  fn continuation_hint_keeps_stream_open_for_next_bubble() {
+    assert!(muse_reply_hints_continuation("董事长，链接单独发您测试，下一条就是。"));
+    assert!(muse_reply_hints_continuation("做好了<message_break/>"));
+    assert!(!muse_reply_hints_continuation("这是完整回复，没有后续。"));
   }
 
   #[test]

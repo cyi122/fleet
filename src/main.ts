@@ -2202,6 +2202,30 @@ systemDarkQuery.addEventListener("change", () => {
 });
 
 let snapshot: ManagerSnapshot | null = null;
+
+// All external links go through here: system browser via open_external_url,
+// and on failure the user sees why and gets the link copied as fallback
+// (previously several call sites swallowed errors with .catch(() => {})).
+async function openExternalUrlWithFallback(url: string): Promise<void> {
+  try {
+    await invoke("open_external_url", { url });
+  } catch (err) {
+    let copied = false;
+    try {
+      await navigator.clipboard.writeText(url);
+      copied = true;
+    } catch {
+      copied = false;
+    }
+    if (snapshot) {
+      snapshot.notice = copied
+        ? t("链接打开失败，已复制到剪贴板：{0}", url)
+        : t("链接打开失败：{0}（{1}）", url, String(err));
+      render();
+    }
+  }
+}
+
 let hoverPrewarmTimer: number | null = null;
 
 function clearHoverPrewarmTimer(): void {
@@ -14923,14 +14947,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     rerenderPreservingScroll();
   });
   document.querySelector("#phone-download-btn")?.addEventListener("click", () => {
-    void invoke("open_external_url", { url: "https://github.com/OpenMinis/iCTRL/releases" }).catch(() => {});
+    void openExternalUrlWithFallback("https://github.com/OpenMinis/iCTRL/releases");
   });
 
   document.querySelector("#settings-github-btn")?.addEventListener("click", () => {
-    void invoke("open_external_url", { url: "https://github.com/cyi122/multi-agent-account-manager" }).catch(() => {});
+    void openExternalUrlWithFallback("https://github.com/cyi122/multi-agent-account-manager");
   });
   document.querySelector("#github-home-btn")?.addEventListener("click", () => {
-    void invoke("open_external_url", { url: "https://github.com/cyi122/multi-agent-account-manager" }).catch(() => {});
+    void openExternalUrlWithFallback("https://github.com/cyi122/multi-agent-account-manager");
   });
   document.querySelector("#settings-api-guide-btn")?.addEventListener("click", () => {
     void setModal({ kind: "api-guide" });
@@ -14940,7 +14964,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     el.addEventListener("click", async () => {
       const url = el.dataset.apiGuideUrl;
       if (!url) return;
-      await invoke("open_external_url", { url }).catch(() => {});
+      await openExternalUrlWithFallback(url);
     });
   });
 
@@ -22343,7 +22367,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     btn.addEventListener("click", async () => {
       const url = btn.dataset.openExternal;
       if (!url) return;
-      await invoke("open_external_url", { url }).catch(() => {});
+      await openExternalUrlWithFallback(url);
     });
   });
 
@@ -22727,7 +22751,7 @@ async function bootstrap(): Promise<void> {
       const now = Date.now();
       if (lastExternalOpen.url === href && now - lastExternalOpen.at < 800) return;
       lastExternalOpen = { url: href, at: now };
-      void invoke("open_external_url", { url: href }).catch(() => {});
+      void openExternalUrlWithFallback(href);
     },
     true,
   );
