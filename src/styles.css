@@ -13882,9 +13882,9 @@ body.wx-col-resizing * {
 .api-guide-note { font-size: 12px; opacity: .65; }
 
 
-.group-controls-toggle{display:flex;align-items:center;justify-content:center;width:64px;height:24px;margin:0 auto;border:none;border-radius:999px;background:transparent;cursor:pointer;padding:0;-webkit-tap-highlight-color:transparent}
+.group-controls-toggle{display:flex;align-items:center;justify-content:center;width:44px;height:14px;margin:0 auto;border:none;border-radius:999px;background:transparent;cursor:pointer;padding:0;-webkit-tap-highlight-color:transparent}
 .group-controls-toggle:active{background:rgba(120,135,160,.12)}
-.group-controls-chevron{width:9px;height:9px;border-right:2px solid #9aa5b8;border-bottom:2px solid #9aa5b8;transform:rotate(-135deg) translate(-1px,-1px);transition:transform .32s cubic-bezier(.4,0,.2,1)}
+.group-controls-chevron{width:7px;height:7px;border-right:2px solid #9aa5b8;border-bottom:2px solid #9aa5b8;transform:rotate(-135deg) translate(-1px,-1px);transition:transform .32s cubic-bezier(.4,0,.2,1)}
 .group-controls-toggle.is-open .group-controls-chevron{transform:rotate(45deg) translate(-1px,-1px)}
 .group-controls-wrap{overflow:hidden;max-height:420px;opacity:1;transform:translateY(0);transition:max-height .38s cubic-bezier(.4,0,.2,1),opacity .28s ease,transform .38s cubic-bezier(.4,0,.2,1)}
 .group-controls-wrap.is-closed{max-height:0;opacity:0;transform:translateY(6px);pointer-events:none}

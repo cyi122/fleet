@@ -3743,6 +3743,7 @@ function buildDefaultChatPlatformFilterPills(state: ManagerSnapshot): ChatFilter
   }
   for (const prov of state.providers) {
     if (!prov.enabled) continue;
+    if (isUnsupportedProvider(prov)) continue;
     const accs = byProvider.get(prov.id) ?? [];
     if (prov.isCustom && accs.length === 0) continue;
     pills.push({
@@ -14159,8 +14160,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       setChatPlatformFilter(next);
       scrollOffsets["desktop:chats"] = 0;
       scrollOffsets["mobile:messages"] = 0;
-      render();
-      restoreScrollPosition();
+      document.querySelectorAll<HTMLElement>("[data-chat-filter]").forEach((el) => {
+        el.classList.toggle("active", el.dataset.chatFilter === next);
+      });
+      requestAnimationFrame(() => {
+        render();
+        restoreScrollPosition();
+      });
     });
   });
 
