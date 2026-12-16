@@ -15,6 +15,7 @@ workflows:
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
           source "$HOME/.cargo/env"
           rustup target add aarch64-apple-ios
+          rustup component add llvm-tools
       - name: 安装 iOS 构建依赖
         script: |
           for pkg in xcodegen libimobiledevice cocoapods go; do
