@@ -12153,6 +12153,7 @@ function renderInlineMarkdown(text: string, memberAliases: string[]): string {
 }
 
 function renderMarkdownBlocks(segment: string, memberAliases: string[]): string {
+  segment = segment.replace(/\[\[hatch_widget:[^\]]+\]\]/g, "");
   const lines = segment.split("\n");
   const out: string[] = [];
   let i = 0;
