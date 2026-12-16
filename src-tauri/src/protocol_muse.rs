@@ -3700,6 +3700,7 @@ fn muse_reply_hints_continuation(text: &str) -> bool {
   let tail: String = text.chars().rev().take(120).collect::<String>().chars().rev().collect();
   [
     "下一条", "单独发", "马上发", "随后发", "接着发", "链接如下", "如下：", "如下:",
+    "第一条", "第二条", "分两条", "两条消息",
     "发给你", "发您", "next message", "separate message",
   ]
   .iter()
