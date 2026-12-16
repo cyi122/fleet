@@ -50,8 +50,8 @@ workflows:
       - name: 初始化 Android 工程
         script: |
           source "$HOME/.cargo/env"
-          npx tauri android init --ci || true
-          node scripts/sync-android-resources.mjs || true
+          rm -rf src-tauri/gen/android
+          npx tauri android init --ci
       - name: 编译 APK
         script: |
           source "$HOME/.cargo/env"
