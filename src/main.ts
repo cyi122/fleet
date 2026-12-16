@@ -9776,7 +9776,13 @@ function renderPhoneTutorial(): string {
         <li><strong>${tHtml("开开发者模式")}</strong>：${tHtml("设置 › 隐私与安全性 › 开发者模式，打开后手机会重启。")}</li>
         <li><strong>${tHtml("装 LocalDevVPN")}</strong>：${tHtml("从 App Store 安装，打开点 Connect。它让手机上的 App 能连到手机自己的调试服务。")}</li>
         <li><strong>${tHtml("下载 iCTRL 两个包")}</strong>：${tHtml("点下方按钮去官方发布页，下载 iCTRL.ipa 和 iCTRLUITests-Runner.ipa（开源项目 OpenMinis/iCTRL）。")}</li>
-        <li><strong>${tHtml("签名安装")}</strong>：${tHtml("用你自己的证书给两个包签名后安装。付费开发者证书一年有效；免费 Apple ID 签的 7 天过期、最多同时装 3 个侧载 App，过期要刷新。")}</li>
+        <li><strong>${tHtml("签名安装（按你的情况选一条路线）")}</strong>：
+          <ul class="phone-tutorial-list">
+            <li><strong>${tHtml("路线一：免费 Apple ID + SideStore（没证书的人用这条）")}</strong>：${tHtml("电脑装 iLoader，数据线连手机，用免费 Apple ID 装 SideStore 并导入配对文件；再在 SideStore 里装这两个包（先装 Runner，再装 iCTRL）。免费签最多同时 3 个侧载 App，名额正好是 SideStore + iCTRL + Runner；7 天过期，过期前连着 LocalDevVPN 在 SideStore 里点刷新。舰队如果用付费证书签，不占这 3 个名额。")}</li>
+            <li><strong>${tHtml("路线二：付费证书")}</strong>：${tHtml("证书必须支持多个或通配 App ID，才能同时签舰队 + iCTRL + Runner，一年有效、不用每周刷新。只有单个显式 App ID 的证书（某些购买的证书就是这种）名额已被舰队占用，签不了这两个包，不要硬试，请走路线一，或换支持多 App ID 的证书。")}</li>
+            <li><strong>${tHtml("路线三：付费开发者账号 / Xcode")}</strong>：${tHtml("有开发者账号的可用自己的证书自签，或用 Xcode 编译安装，具体参考 iCTRL 官方仓库说明。")}</li>
+          </ul>
+        </li>
         <li><strong>${tHtml("挂载并启动")}</strong>：${tHtml("连着 LocalDevVPN 打开 iCTRL，开发者磁盘镜像显示已挂载后点「启动服务」。第一次挂载要联网下载镜像。")}</li>
         <li><strong>${tHtml("回舰队配对")}</strong>：${tHtml("回到本页点「配对」，手机会弹通知，长按通知点「允许」。配对一次即可。")}</li>
       </ol>

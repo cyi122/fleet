@@ -267,6 +267,21 @@
 3. **7 天续签与数据保留**：免费个人 Apple ID 签名有效期为 7 天，到期前使用同一工具和账号原位重签/续期即可保留本地账号与登录态（也可通过 SideStore 无线续签）。
 4. **权限说明**：使用扫码直传同步功能时，请按系统弹窗授予「相机」与「本地网络」权限。
 
+#### iOS 签名路线（按你的情况选一条）
+
+舰队 iOS 包是**未签名 IPA**，任何人下载后都要自己签名才能安装，本项目不提供签名服务、不收会员费：
+
+| 路线 | 适合谁 | 有效期与限制 |
+| --- | --- | --- |
+| 免费 Apple ID（SideStore / AltStore / Sideloadly） | 没有证书的大多数人 | 7 天过期需刷新；最多同时 3 个侧载 App（SideStore 本身占 1 个）；首次安装需电脑 + 数据线 |
+| 付费证书 | 已有证书的人 | 约一年有效，不用每周刷新；注意只有单个显式 App ID 的证书只能装一个 App，想同时装舰队和其它侧载 App 需多 App ID / 通配证书 |
+| 付费开发者账号 / Xcode | 开发者 | 用自己的证书自签或 Xcode 编译安装，一年有效 |
+
+- **覆盖升级前先导出备份**：在舰队「我 → 多端加密同步 → 加密备份文件」导出备份（口令自己保管），再覆盖安装新版；万一数据没保留，用备份导入恢复。API Key 可能不在备份内，请自己留存。
+- **操控手机（可选）**：舰队内「我 → 操控手机」有完整教程。需要另装开源 iCTRL 两个包（iOS 17.4+），签名路线同上表：免费 ID 用 SideStore（3 个名额正好 SideStore + iCTRL + Runner）；付费证书需多 App ID，单 App ID 证书签不了。
+
+> English: The iOS build is an **unsigned IPA** — everyone signs it themselves; this project offers no signing service and has no membership. Free Apple ID (SideStore/AltStore/Sideloadly): 7-day expiry, max 3 sideloaded apps, computer + cable for first install. Paid certificate: ~1 year, no weekly refresh; a single explicit App ID certificate can only hold one app. Paid developer account / Xcode: sign or build it yourself. **Export an encrypted backup in the app before overwrite-upgrading.** The optional phone-control feature needs the open-source iCTRL packages (iOS 17.4+); see the in-app tutorial under Me → Phone Control.
+
 ---
 
 ## 应用内更新与发版
