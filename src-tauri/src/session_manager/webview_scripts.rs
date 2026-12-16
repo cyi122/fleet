@@ -4313,7 +4313,7 @@ pub(super) fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> 
         ? 20000
         : isAsyncAgent
         ? (looksIncomplete ? 9000 : (job.lastText.length < 40 ? 6000 : 4500))
-        : (looksIncomplete ? 3600 : (job.lastText.length < 24 ? 1800 : 1400));
+        : (looksIncomplete ? 6000 : (job.lastText.length < 24 ? 6000 : 4000));
       const quietFallbackMs = Math.max(neededStableMs + 1500, isAsyncAgent ? 7500 : 4200);
       const noDomFallbackMs = Math.max(neededStableMs + 2000, isAsyncAgent ? 9000 : 4800);
       const hardStableCapMs = isAsyncAgent ? 30000 : 22000;
