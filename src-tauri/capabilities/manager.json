@@ -156,6 +156,10 @@
     "allow-upsert-mcp-server",
     "allow-delete-mcp-server",
     "allow-test-mcp-server",
-    "allow-pick-local-attachment-files"
+    "allow-pick-local-attachment-files",
+    "allow-phone-status",
+    "allow-phone-pair",
+    "allow-phone-unpair",
+    "allow-phone-call"
   ]
 }

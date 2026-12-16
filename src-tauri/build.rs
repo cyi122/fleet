@@ -149,6 +149,10 @@ const APP_COMMANDS: &[&str] = &[
   "delete_mcp_server",
   "test_mcp_server",
   "pick_local_attachment_files",
+  "phone_status",
+  "phone_pair",
+  "phone_unpair",
+  "phone_call",
 ];
 
 fn main() {

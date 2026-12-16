@@ -13912,3 +13912,7 @@ body.wx-col-resizing * {
 .quick-followup-row::-webkit-scrollbar { display: none; }
 .quick-followup-chip { flex: 0 0 auto; border: 1px solid rgba(127,127,127,.35); background: transparent; color: inherit; border-radius: 999px; padding: 5px 12px; font-size: 13px; cursor: pointer; }
 .quick-followup-chip:active { opacity: .6; }
+.phone-actions{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}
+.phone-shot{max-width:100%;border-radius:12px;margin:8px 0}
+.phone-result{white-space:pre-wrap;word-break:break-word;max-height:240px;overflow:auto;background:rgba(120,135,160,.12);border-radius:10px;padding:10px;font-size:12px}
+.phone-tutorial-list{margin:8px 0;padding-left:20px;line-height:1.7;font-size:14px}

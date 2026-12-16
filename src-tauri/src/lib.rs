@@ -8,6 +8,7 @@ mod im_channel;
 #[cfg(desktop)]
 mod mcp_bridge;
 mod note_agent;
+mod phone_control;
 mod platform;
 mod protocol_client;
 mod protocol_cue;
@@ -3255,6 +3256,10 @@ pub fn run() {
       delete_im_channel,
       start_wechat_ilink_qr_login,
       poll_wechat_ilink_qr_login,
+      phone_control::phone_status,
+      phone_control::phone_pair,
+      phone_control::phone_unpair,
+      phone_control::phone_call,
     ])
     .build(tauri::generate_context!())
     .expect("error while building tauri application")

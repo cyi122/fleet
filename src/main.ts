@@ -474,6 +474,16 @@ type ModalMode =
     }
   | { kind: "update" }
   | { kind: "api-guide" }
+  | {
+      kind: "phone-control";
+      statusText: string;
+      running?: boolean;
+      paired?: boolean;
+      busy?: boolean;
+      resultText?: string;
+      shotDataUrl?: string;
+      showTutorial?: boolean;
+    }
   | { kind: "cue-auth"; providerId?: ProviderId; uuid: string }
   | {
       kind: "custom-provider";
@@ -6535,6 +6545,35 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       </div>
     `;
   }
+  if (modal.kind === "phone-control") {
+    const busy = Boolean(modal.busy);
+    return `
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
+        <div class="modal-card">
+          <div class="modal-title">${tHtml("操控手机")}</div>
+          <div class="modal-hint">${escapeHtml(modal.statusText)}</div>
+          <div class="phone-actions">
+            <button id="phone-refresh-btn" class="btn" type="button" ${busy ? "disabled" : ""}>${tHtml("刷新状态")}</button>
+            <button id="phone-pair-btn" class="btn primary" type="button" ${busy ? "disabled" : ""}>${busy ? tHtml("等待允许…") : tHtml("配对")}</button>
+            ${modal.paired ? `<button id="phone-unpair-btn" class="btn" type="button" ${busy ? "disabled" : ""}>${tHtml("解除配对")}</button>` : ""}
+          </div>
+          <div class="phone-actions">
+            <button id="phone-read-btn" class="btn" type="button" ${busy ? "disabled" : ""}>${tHtml("读屏幕")}</button>
+            <button id="phone-shot-btn" class="btn" type="button" ${busy ? "disabled" : ""}>${tHtml("截图")}</button>
+            <button id="phone-home-btn" class="btn" type="button" ${busy ? "disabled" : ""}>${tHtml("回桌面")}</button>
+          </div>
+          ${modal.shotDataUrl ? `<img class="phone-shot" src="${modal.shotDataUrl}" alt="" />` : ""}
+          ${modal.resultText ? `<pre class="phone-result">${escapeHtml(modal.resultText)}</pre>` : ""}
+          <div class="modal-hint">${tHtml("本版先提供连接、配对和手动测试；成员自动操控后续版本再加，届时付款、删除、发消息前会先让你确认。")}</div>
+          <button id="phone-tutorial-toggle-btn" class="btn" type="button">${modal.showTutorial ? tHtml("收起教程") : tHtml("安装教程")}</button>
+          ${modal.showTutorial ? renderPhoneTutorial() : ""}
+          <div class="modal-footer">
+            <button id="modal-cancel-btn" class="btn primary" type="button">${tHtml("关闭")}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
   if (modal.kind === "sync") {
     const busyAny = Boolean(
       modal.lanShareBusy ||
@@ -9647,6 +9686,46 @@ function renderConflictsHtml(state: ManagerSnapshot): string {
     .join("");
 }
 
+// ---- 操控手机（iCTRL 本机客户端）----
+
+async function phoneCall(method: string, params: Record<string, unknown> = {}): Promise<unknown> {
+  return invokeWithTimeout("phone_call", { method, params }, 65_000);
+}
+
+function summarizePhoneResult(method: string, result: unknown): string {
+  if (method === "screenshot") {
+    const r = (result ?? {}) as Record<string, unknown>;
+    return `截图完成（${r.pixel_width ?? "?"}x${r.pixel_height ?? "?"}px，屏幕 ${r.point_width ?? "?"}x${r.point_height ?? "?"}pt）。图片不回喂文本成员，需要看文字请用 page_source 或 screen_text。`;
+  }
+  const text = JSON.stringify(result ?? null);
+  return text.length > 4000 ? text.slice(0, 4000) + "…（已截断）" : text;
+}
+
+function renderPhoneTutorial(): string {
+  return `
+    <div class="phone-tutorial">
+      <div class="sync-section-title">${tHtml("安装教程（一次装好，长期用）")}</div>
+      <ol class="phone-tutorial-list">
+        <li><strong>${tHtml("准备")}</strong>：${tHtml("iOS 17.4 或更高；一根数据线和一台电脑（第一次设置用，之后不用）。")}</li>
+        <li><strong>${tHtml("开开发者模式")}</strong>：${tHtml("设置 › 隐私与安全性 › 开发者模式，打开后手机会重启。")}</li>
+        <li><strong>${tHtml("装 LocalDevVPN")}</strong>：${tHtml("从 App Store 安装，打开点 Connect。它让手机上的 App 能连到手机自己的调试服务。")}</li>
+        <li><strong>${tHtml("下载 iCTRL 两个包")}</strong>：${tHtml("点下方按钮去官方发布页，下载 iCTRL.ipa 和 iCTRLUITests-Runner.ipa（开源项目 OpenMinis/iCTRL）。")}</li>
+        <li><strong>${tHtml("签名安装")}</strong>：${tHtml("用你自己的证书给两个包签名后安装。付费开发者证书一年有效；免费 Apple ID 签的 7 天过期、最多同时装 3 个侧载 App，过期要刷新。")}</li>
+        <li><strong>${tHtml("挂载并启动")}</strong>：${tHtml("连着 LocalDevVPN 打开 iCTRL，开发者磁盘镜像显示已挂载后点「启动服务」。第一次挂载要联网下载镜像。")}</li>
+        <li><strong>${tHtml("回舰队配对")}</strong>：${tHtml("回到本页点「配对」，手机会弹通知，长按通知点「允许」。配对一次即可。")}</li>
+      </ol>
+      <button id="phone-download-btn" class="btn" type="button">${tHtml("去下载 iCTRL（官方发布页）")}</button>
+      <div class="sync-section-title">${tHtml("使用须知")}</div>
+      <ul class="phone-tutorial-list">
+        <li>${tHtml("成员操作时屏幕会被占用，顶部显示 Automation Running；同时按住两个音量键可随时停止。")}</li>
+        <li>${tHtml("成员看到的屏幕文字/截图会随对话发给模型服务商；付款、删除、发消息前舰队会先弹窗让你确认，密码和验证码永远你自己输入。")}</li>
+        <li>${tHtml("iCTRL 的远程访问和近场发现保持关闭，舰队只连本机，不对外开放。")}</li>
+        <li>${tHtml("重启手机后要重新打开 iCTRL 挂载镜像并启动服务（iOS 17.4–26.3 每次重启都要；更新系统后也要）。")}</li>
+        <li>${tHtml("LocalDevVPN 只在挂载和刷新签名时需要，服务启动后可切回你平时用的 VPN。")}</li>
+      </ul>
+    </div>`;
+}
+
 function renderMobileQuickMenu(state: ManagerSnapshot): string {
   if (!mobileQuickMenuOpen) return "";
   const enabledProviders = state.providers.filter((p) => p.enabled);
@@ -10353,6 +10432,13 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             <span class="me-cell-main">
               <span class="me-cell-label">${tHtml("GitHub 项目主页")}</span>
               <span class="me-cell-sub">cyi122/multi-agent-account-manager</span>
+            </span>
+            <span class="me-cell-arrow">›</span>
+          </button>
+          <button id="phone-control-btn" class="me-cell" type="button">
+            <span class="me-cell-main">
+              <span class="me-cell-label">${tHtml("操控手机")}</span>
+              <span class="me-cell-sub">${tHtml("连接 iCTRL 后可读屏幕/截图（需装 iCTRL）")}</span>
             </span>
             <span class="me-cell-arrow">›</span>
           </button>
@@ -14693,6 +14779,75 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector("#api-guide-btn")?.addEventListener("click", () => {
     if (modal.kind !== "none") return;
     void setModal({ kind: "api-guide" });
+  });
+
+  const refreshPhoneStatus = async () => {
+    if (modal.kind !== "phone-control") return;
+    try {
+      const st = await invokeWithTimeout<{ running: boolean; paired: boolean; device_name?: string; detail: string }>("phone_status", {}, 20_000);
+      if (modal.kind === "phone-control") {
+        modal = { ...modal, statusText: st.detail, running: st.running, paired: st.paired };
+        rerenderPreservingScroll();
+      }
+    } catch (err) {
+      if (modal.kind === "phone-control") {
+        modal = { ...modal, statusText: String(err) };
+        rerenderPreservingScroll();
+      }
+    }
+  };
+  document.querySelector("#phone-control-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "none") return;
+    void setModal({ kind: "phone-control", statusText: "正在检测 iCTRL…" }).then(() => refreshPhoneStatus());
+  });
+  document.querySelector("#phone-refresh-btn")?.addEventListener("click", () => void refreshPhoneStatus());
+  document.querySelector("#phone-pair-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "phone-control") return;
+    modal = { ...modal, busy: true, statusText: "已发起配对：长按手机通知点「允许」…" };
+    rerenderPreservingScroll();
+    try {
+      await invokeWithTimeout("phone_pair", {}, 100_000);
+      if (modal.kind === "phone-control") modal = { ...modal, busy: false };
+      await refreshPhoneStatus();
+    } catch (err) {
+      if (modal.kind === "phone-control") {
+        modal = { ...modal, busy: false, statusText: String(err) };
+        rerenderPreservingScroll();
+      }
+    }
+  });
+  document.querySelector("#phone-unpair-btn")?.addEventListener("click", async () => {
+    await invoke("phone_unpair").catch(() => {});
+    await refreshPhoneStatus();
+  });
+  const phoneTest = async (method: string, params: Record<string, unknown> = {}) => {
+    if (modal.kind !== "phone-control") return;
+    modal = { ...modal, busy: true, resultText: "执行中…" };
+    rerenderPreservingScroll();
+    try {
+      const result = await phoneCall(method, params);
+      if (modal.kind !== "phone-control") return;
+      if (method === "screenshot") {
+        const r = (result ?? {}) as Record<string, unknown>;
+        modal = { ...modal, busy: false, shotDataUrl: `data:image/jpeg;base64,${String(r.data ?? "")}`, resultText: summarizePhoneResult(method, result) };
+      } else {
+        modal = { ...modal, busy: false, resultText: summarizePhoneResult(method, result) };
+      }
+    } catch (err) {
+      if (modal.kind === "phone-control") modal = { ...modal, busy: false, resultText: String(err) };
+    }
+    rerenderPreservingScroll();
+  };
+  document.querySelector("#phone-read-btn")?.addEventListener("click", () => void phoneTest("page_source"));
+  document.querySelector("#phone-shot-btn")?.addEventListener("click", () => void phoneTest("screenshot", { format: "jpeg", quality: 0.6 }));
+  document.querySelector("#phone-home-btn")?.addEventListener("click", () => void phoneTest("home"));
+  document.querySelector("#phone-tutorial-toggle-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "phone-control") return;
+    modal = { ...modal, showTutorial: !modal.showTutorial };
+    rerenderPreservingScroll();
+  });
+  document.querySelector("#phone-download-btn")?.addEventListener("click", () => {
+    void invoke("open_external_url", { url: "https://github.com/OpenMinis/iCTRL/releases" }).catch(() => {});
   });
 
   document.querySelector("#settings-github-btn")?.addEventListener("click", () => {
