@@ -1031,6 +1031,18 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
         return
       }
     }
+    // Meta link shim (l.meta.ai 等) 是外链中转页：在内置弹窗里只会白屏，
+    // 直接交给 Safari 跟随跳转到目标地址。
+    if let host = url.host?.lowercased(),
+       ["l.meta.ai", "l.facebook.com", "lm.facebook.com", "l.instagram.com"].contains(host),
+       navigationAction.request.httpMethod == "GET" {
+      if webView === popupWebView {
+        closePopupWebView()
+      }
+      UIApplication.shared.open(url, options: [:], completionHandler: nil)
+      decisionHandler(.cancel)
+      return
+    }
     if targetIsAllowed
       || (currentSpec.providerId == "muse" && AccountSessionCoordinator.shared.isGoogleAuthSupportHost(url)) {
       if webView === popupWebView, let host = url.host {
