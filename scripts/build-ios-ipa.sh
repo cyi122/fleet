@@ -22,8 +22,24 @@ if [ -f "$ROOT_DIR/src-tauri/icons/icon.png.b64" ]; then
   done
 fi
 
-if [ -d "$ROOT_DIR/src-tauri/icons/ios" ] && [ -d "$ROOT_DIR/src-tauri/gen/apple/Assets.xcassets/AppIcon.appiconset" ]; then
-  cp -f "$ROOT_DIR/src-tauri/icons/ios/"*.png "$ROOT_DIR/src-tauri/gen/apple/Assets.xcassets/AppIcon.appiconset/"
+# 按 AppIcon.appiconset/Contents.json 的文件名逐个覆盖生成（文件名对不上图标不会生效）
+ICONSET="$ROOT_DIR/src-tauri/gen/apple/Assets.xcassets/AppIcon.appiconset"
+if [ -f "$ROOT_DIR/src-tauri/icons/icon.png" ] && [ -f "$ICONSET/Contents.json" ]; then
+  python3 - "$ICONSET" "$ROOT_DIR/src-tauri/icons/icon.png" <<'PYEOF'
+import json, pathlib, subprocess, sys
+iconset = pathlib.Path(sys.argv[1]); src = sys.argv[2]
+data = json.loads((iconset / "Contents.json").read_text())
+for img in data.get("images", []):
+    fn = img.get("filename")
+    if not fn:
+        continue
+    size = float(img.get("size", "1024x1024").split("x")[0])
+    scale = float(img.get("scale", "1x").rstrip("x"))
+    px = int(round(size * scale))
+    subprocess.run(["sips", "-z", str(px), str(px), src, "--out", str(iconset / fn)],
+                   check=True, capture_output=True)
+    print("icon", fn, px)
+PYEOF
 fi
 
 cargo build --manifest-path src-tauri/Cargo.toml --target aarch64-apple-ios --release --lib --features tauri/custom-protocol
