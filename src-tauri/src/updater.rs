@@ -369,6 +369,420 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
   )
 }
 
+#[cfg(desktop)]
+fn emit_progress(
+  app: &AppHandle,
+  stage: &str,
+  downloaded: u64,
+  total: Option<u64>,
+  percent: Option<u8>,
+  message: &str,
+) {
+  let _ = app.emit(
+    "update-progress",
+    UpdateProgressEvent {
+      stage: stage.to_string(),
+      downloaded,
+      total,
+      percent,
+      message: message.to_string(),
+    },
+  );
+}
+
+#[cfg(desktop)]
+async fn download_to_updates_cache(
+  app: &AppHandle,
+  url: &str,
+  expected_sha256: Option<&str>,
+  filename: &str,
+  user_agent: &str,
+) -> Result<(std::path::PathBuf, u64), String> {
+  use sha2::{Digest, Sha256};
+  use std::io::Write;
+  use tauri::Manager;
+
+  let cache_root = app
+    .path()
+    .app_cache_dir()
+    .map_err(|e| format!("获取缓存目录失败: {e}"))?;
+  let updates_dir = cache_root.join("updates");
+  std::fs::create_dir_all(&updates_dir).map_err(|e| format!("创建更新目录失败: {e}"))?;
+
+  let dest_path = updates_dir.join(filename);
+  let expected_hex = extract_sha256_digest(expected_sha256);
+
+  if let Some(ref want) = expected_hex {
+    if dest_path.is_file() {
+      if let Ok(actual) = compute_file_sha256_hex(&dest_path) {
+        if actual == *want {
+          let len = std::fs::metadata(&dest_path).map(|m| m.len()).unwrap_or(0);
+          return Ok((dest_path, len));
+        }
+      }
+    }
+  }
+
+  let part_path = updates_dir.join(format!("{filename}.part"));
+  let _ = std::fs::remove_file(&part_path);
+
+  emit_progress(app, "downloading", 0, None, Some(0), "正在连接下载服务器...");
+
+  let client = build_http_client(user_agent, 600)?;
+  let mut resp = client
+    .get(url)
+    .send()
+    .await
+    .map_err(|e| format!("下载更新包失败: {e}"))?;
+
+  if resp.url().scheme() != "https" {
+    return Err("下载响应重定向到了非 HTTPS 地址".to_string());
+  }
+  if !resp.status().is_success() {
+    return Err(format!("下载更新包失败（HTTP {}）", resp.status().as_u16()));
+  }
+
+  let total = resp.content_length().filter(|&n| n > 0);
+  let mut file =
+    std::fs::File::create(&part_path).map_err(|e| format!("创建临时更新文件失败: {e}"))?;
+  let mut hasher = Sha256::new();
+  let mut downloaded: u64 = 0;
+  let mut last_emit = std::time::Instant::now();
+  let mut last_percent: Option<u8> = None;
+
+  while let Some(chunk) = resp
+    .chunk()
+    .await
+    .map_err(|e| {
+      let _ = std::fs::remove_file(&part_path);
+      format!("读取下载数据失败: {e}")
+    })?
+  {
+    file.write_all(&chunk).map_err(|e| {
+      let _ = std::fs::remove_file(&part_path);
+      format!("写入临时更新文件失败: {e}")
+    })?;
+    hasher.update(&chunk);
+    downloaded = downloaded.saturating_add(chunk.len() as u64);
+
+    let pct = total.map(|t| ((downloaded.saturating_mul(100)) / t).min(100) as u8);
+    if last_emit.elapsed() >= std::time::Duration::from_millis(150) || (pct.is_some() && pct != last_percent) {
+      last_emit = std::time::Instant::now();
+      last_percent = pct;
+      emit_progress(app, "downloading", downloaded, total, pct, "正在下载更新包...");
+    }
+  }
+
+  file.flush().map_err(|e| format!("刷新缓存失败: {e}"))?;
+  drop(file);
+
+  emit_progress(
+    app,
+    "verifying",
+    downloaded,
+    total.or(Some(downloaded)),
+    Some(100),
+    "正在校验更新包完整性...",
+  );
+
+  let actual_hex = format!("{:x}", hasher.finalize());
+  if let Some(want) = expected_hex {
+    if actual_hex != want {
+      let _ = std::fs::remove_file(&part_path);
+      return Err("更新包 SHA-256 校验失败，请重试".to_string());
+    }
+  }
+
+  if dest_path.exists() {
+    let _ = std::fs::remove_file(&dest_path);
+  }
+  std::fs::rename(&part_path, &dest_path).map_err(|e| {
+    let _ = std::fs::remove_file(&part_path);
+    format!("保存更新包失败: {e}")
+  })?;
+
+  if let Ok(entries) = std::fs::read_dir(&updates_dir) {
+    for entry in entries.flatten() {
+      let p = entry.path();
+      if p != dest_path {
+        if p.is_dir() {
+          let _ = std::fs::remove_dir_all(&p);
+        } else {
+          let _ = std::fs::remove_file(&p);
+        }
+      }
+    }
+  }
+
+  Ok((dest_path, downloaded))
+}
+
+#[cfg(desktop)]
+fn compute_file_sha256_hex(path: &std::path::Path) -> Result<String, std::io::Error> {
+  use sha2::{Digest, Sha256};
+  use std::io::Read;
+
+  let mut file = std::fs::File::open(path)?;
+  let mut hasher = Sha256::new();
+  let mut buf = [0u8; 16 * 1024];
+  loop {
+    let n = file.read(&mut buf)?;
+    if n == 0 {
+      break;
+    }
+    hasher.update(&buf[..n]);
+  }
+  Ok(format!("{:x}", hasher.finalize()))
+}
+
+#[cfg(target_os = "macos")]
+fn find_current_app_bundle() -> Option<std::path::PathBuf> {
+  let exe = std::env::current_exe().ok()?;
+  let mut cur = exe.as_path();
+  while let Some(parent) = cur.parent() {
+    if parent
+      .extension()
+      .and_then(|s| s.to_str())
+      .map(|ext| ext.eq_ignore_ascii_case("app"))
+      .unwrap_or(false)
+    {
+      return Some(parent.to_path_buf());
+    }
+    cur = parent;
+  }
+  None
+}
+
+#[cfg(target_os = "macos")]
+fn has_write_permission(dir: &std::path::Path) -> bool {
+  let probe = dir.join(format!(".maam-write-probe-{}", std::process::id()));
+  match std::fs::OpenOptions::new()
+    .write(true)
+    .create_new(true)
+    .open(&probe)
+  {
+    Ok(_) => {
+      let _ = std::fs::remove_file(&probe);
+      true
+    }
+    Err(_) => false,
+  }
+}
+
+#[cfg(target_os = "macos")]
+async fn install_macos_update(
+  app: &AppHandle,
+  dest_path: &std::path::Path,
+  downloaded: u64,
+) -> Result<InstallUpdateOutcome, String> {
+  let lower_name = dest_path
+    .file_name()
+    .and_then(|n| n.to_str())
+    .unwrap_or("")
+    .to_ascii_lowercase();
+
+  if lower_name.ends_with(".dmg") {
+    open::that_detached(dest_path).map_err(|e| format!("打开 DMG 安装包失败: {e}"))?;
+    let msg = "已打开 DMG 镜像，请将应用拖入 Applications 完成覆盖安装";
+    emit_progress(app, "ready", downloaded, Some(downloaded), Some(100), msg);
+    return Ok(InstallUpdateOutcome {
+      status: "installer_launched".to_string(),
+      message: msg.to_string(),
+    });
+  }
+
+  emit_progress(
+    app,
+    "installing",
+    downloaded,
+    Some(downloaded),
+    Some(100),
+    "正在解压新版本应用...",
+  );
+
+  let parent_dir = dest_path
+    .parent()
+    .ok_or_else(|| "更新包路径异常".to_string())?
+    .to_path_buf();
+  let extract_dir = parent_dir.join(format!(
+    "extract-{}",
+    std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .map(|d| d.as_secs())
+      .unwrap_or(0)
+  ));
+  let archive_path = dest_path.to_path_buf();
+  let extract_dir_for_task = extract_dir.clone();
+
+  let extracted_app = tokio::task::spawn_blocking(move || -> Result<std::path::PathBuf, String> {
+    if extract_dir_for_task.exists() {
+      let _ = std::fs::remove_dir_all(&extract_dir_for_task);
+    }
+    std::fs::create_dir_all(&extract_dir_for_task)
+      .map_err(|e| format!("创建解压目录失败: {e}"))?;
+
+    let status = std::process::Command::new("/usr/bin/tar")
+      .arg("-xzf")
+      .arg(&archive_path)
+      .arg("-C")
+      .arg(&extract_dir_for_task)
+      .status()
+      .map_err(|e| format!("调用 tar 解压失败: {e}"))?;
+
+    if !status.success() {
+      return Err("解压更新压缩包失败".to_string());
+    }
+
+    let mut found_app = None;
+    for entry in std::fs::read_dir(&extract_dir_for_task)
+      .map_err(|e| format!("扫描解压目录失败: {e}"))?
+      .flatten()
+    {
+      let p = entry.path();
+      if p.is_dir()
+        && p
+          .extension()
+          .and_then(|s| s.to_str())
+          .map(|ext| ext.eq_ignore_ascii_case("app"))
+          .unwrap_or(false)
+      {
+        found_app = Some(p);
+        break;
+      }
+    }
+
+    let app_bundle = found_app.ok_or_else(|| "更新包中未找到 .app 应用目录".to_string())?;
+    let _ = std::process::Command::new("/usr/bin/xattr")
+      .args(["-dr", "com.apple.quarantine"])
+      .arg(&app_bundle)
+      .status();
+    Ok(app_bundle)
+  })
+  .await
+  .map_err(|e| format!("解压任务中断: {e}"))??;
+
+  let Some(current_app) = find_current_app_bundle() else {
+    open::that_detached(&extract_dir).map_err(|e| format!("打开新版本目录失败: {e}"))?;
+    let msg = "当前处于开发运行模式，已解压新版本到目录，请手动替换";
+    emit_progress(app, "ready", downloaded, Some(downloaded), Some(100), msg);
+    return Ok(InstallUpdateOutcome {
+      status: "installer_launched".to_string(),
+      message: msg.to_string(),
+    });
+  };
+
+  let app_parent = current_app
+    .parent()
+    .ok_or_else(|| "无法定位当前应用所在目录".to_string())?;
+  if !has_write_permission(app_parent) {
+    open::that_detached(&extract_dir).map_err(|e| format!("打开新版本目录失败: {e}"))?;
+    let msg = "当前应用目录无写入权限，已打开新版本所在目录，请手动拖入替换";
+    emit_progress(app, "ready", downloaded, Some(downloaded), Some(100), msg);
+    return Ok(InstallUpdateOutcome {
+      status: "installer_launched".to_string(),
+      message: msg.to_string(),
+    });
+  }
+
+  let swap_script = r#"pid="$1"
+src_app="$2"
+dst_app="$3"
+extract_dir="$4"
+i=0
+while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 100 ]; do
+  sleep 0.1
+  i=$((i + 1))
+done
+backup="${dst_app}.maam-backup.$$"
+rm -rf "$backup" 2>/dev/null || true
+if [ -e "$dst_app" ]; then
+  mv "$dst_app" "$backup" || exit 1
+fi
+if mv "$src_app" "$dst_app"; then
+  rm -rf "$backup" "$extract_dir" 2>/dev/null || true
+  /usr/bin/xattr -dr com.apple.quarantine "$dst_app" 2>/dev/null || true
+  /usr/bin/open -n "$dst_app"
+else
+  if [ -e "$backup" ] && [ ! -e "$dst_app" ]; then
+    mv "$backup" "$dst_app" 2>/dev/null || true
+  fi
+  exit 1
+fi"#;
+
+  std::process::Command::new("/bin/sh")
+    .arg("-c")
+    .arg(swap_script)
+    .arg("_")
+    .arg(std::process::id().to_string())
+    .arg(&extracted_app)
+    .arg(&current_app)
+    .arg(&extract_dir)
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null())
+    .spawn()
+    .map_err(|e| format!("启动覆盖更新进程失败: {e}"))?;
+
+  let msg = "更新已就绪，正在重启应用...";
+  emit_progress(app, "ready", downloaded, Some(downloaded), Some(100), msg);
+
+  let app_clone = app.clone();
+  tauri::async_runtime::spawn(async move {
+    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    app_clone.exit(0);
+  });
+
+  Ok(InstallUpdateOutcome {
+    status: "restarting".to_string(),
+    message: msg.to_string(),
+  })
+}
+
+#[cfg(windows)]
+async fn install_windows_update(
+  app: &AppHandle,
+  dest_path: &std::path::Path,
+  downloaded: u64,
+) -> Result<InstallUpdateOutcome, String> {
+  let lower_name = dest_path
+    .file_name()
+    .and_then(|n| n.to_str())
+    .unwrap_or("")
+    .to_ascii_lowercase();
+  if !lower_name.ends_with(".exe") {
+    return Err("不支持的 Windows 安装包格式".to_string());
+  }
+
+  emit_progress(
+    app,
+    "installing",
+    downloaded,
+    Some(downloaded),
+    Some(100),
+    "正在启动安装程序...",
+  );
+
+  std::process::Command::new(dest_path)
+    .args(["/P", "/UPDATE", "/R"])
+    .spawn()
+    .map_err(|e| format!("启动安装程序失败: {e}"))?;
+
+  let msg = "已启动安装程序，正在退出并完成替换...";
+  emit_progress(app, "ready", downloaded, Some(downloaded), Some(100), msg);
+
+  let app_clone = app.clone();
+  tauri::async_runtime::spawn(async move {
+    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    app_clone.exit(0);
+  });
+
+  Ok(InstallUpdateOutcome {
+    status: "restarting".to_string(),
+    message: msg.to_string(),
+  })
+}
+
+
 pub async fn download_and_install_update(
   app: &AppHandle,
   req: InstallUpdateRequest,
