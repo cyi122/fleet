@@ -1433,4 +1433,11 @@ export const english = {
   "{0} 项": "{0} items",
   "已保存筛选栏设置": "Filter bar preferences saved",
   "暂未支持": "Not yet supported",
+  "展开全文": "Expand",
+  "全部展开": "Expand all",
+  "全部收起": "Collapse all",
+  "显示全部成员": "Show all members",
+  "回到底部": "Back to bottom",
+  "只看「{0}」的回复": "Showing only {0}'s replies",
+  "再点取消筛选，显示全部成员": "Tap again to clear the filter and show all members",
 } as const;

@@ -3042,9 +3042,22 @@ impl SessionManager {
     };
 
     let uuid = account.uuid.clone();
-    let entry_url = bound_url
-      .filter(|u| Url::parse(u).is_ok_and(|parsed| parsed.scheme() == "https"))
-      .unwrap_or_else(|| spec.info.entry_url.clone());
+    let bound_url = bound_url
+      .filter(|u| Url::parse(u).is_ok_and(|parsed| parsed.scheme() == "https"));
+    let has_bound_thread = bound_url.is_some();
+    // No bound group thread yet: open the provider's new-chat page, not
+    // whatever conversation the site would restore into the entry URL.
+    let fresh_entry_url = match member_key.provider_id.as_str() {
+      "chatgpt" | "codex" => "https://chatgpt.com/".to_string(),
+      "claude" => "https://claude.ai/new".to_string(),
+      "gemini" => "https://gemini.google.com/app".to_string(),
+      "deepseek" => "https://chat.deepseek.com/".to_string(),
+      "kimi" => "https://kimi.moonshot.cn/".to_string(),
+      "qwen" => "https://www.qianwen.com/".to_string(),
+      "grok" => "https://grok.com/".to_string(),
+      _ => spec.info.entry_url.clone(),
+    };
+    let entry_url = bound_url.clone().unwrap_or_else(|| fresh_entry_url.clone());
     let init_script = {
       let tz = account
         .timezone
@@ -3065,10 +3078,15 @@ impl SessionManager {
       return None;
     }
 
-    // Unique view id per hidden turn: context sync bookkeeping treats
-    // each hidden page load as a fresh view (full context re-sync is
-    // safe; thread binding keeps the conversation continuous).
-    let view_instance_id = self.view_counter.fetch_add(1, Ordering::SeqCst);
+    // Bound group thread: stable view id so context delivery bookkeeping
+    // survives across turns and the commander/member only receives
+    // incremental context (the dedicated conversation already holds the
+    // rest). Unbound (fresh conversation): unique view forces full sync.
+    let view_instance_id = if has_bound_thread {
+      0
+    } else {
+      self.view_counter.fetch_add(1, Ordering::SeqCst)
+    };
     let Some((_, _, prompt_text, fingerprint, context_ids)) = self
       .build_turn_prompt_for_member(
         group_id,
@@ -3096,6 +3114,48 @@ impl SessionManager {
       // ChatGPT member into /dots.
       adapter.new_chat_url = None;
       adapter.new_chat_selectors.clear();
+    }
+
+    if !has_bound_thread {
+      // First group turn for this member: force a brand-new conversation
+      // and bind it as the group-dedicated thread. If we cannot confirm
+      // a fresh thread, fail instead of writing into the user's daily
+      // conversation (other users may run this AI as their main chat).
+      let prepare_js = build_prepare_fresh_thread_js(&adapter, Some(&fresh_entry_url));
+      let mut confirmed_fresh = false;
+      for _ in 0..14 {
+        match Self::eval_hidden_json(app, &uuid, &prepare_js).await {
+          Some((res, _)) => {
+            match res.get("state").and_then(|v| v.as_str()).unwrap_or("") {
+              "fresh" => {
+                confirmed_fresh = true;
+                break;
+              }
+              "clicked" | "navigated" => {
+                tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+              }
+              _ => {
+                tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+              }
+            }
+          }
+          None => {
+            tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+          }
+        }
+      }
+      if !confirmed_fresh {
+        fail(
+          Arc::clone(self),
+          app.clone(),
+          group_id.to_string(),
+          msg_id.to_string(),
+          GroupReplyStatus::Error,
+          "未能确认已开启新对话，为避免写进该账号日常对话已取消发送，请前往该账号页面手动新开对话后重试".to_string(),
+        )
+        .await;
+        return None;
+      }
     }
 
     if let Err(error) = self

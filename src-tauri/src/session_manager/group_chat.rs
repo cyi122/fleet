@@ -3879,6 +3879,10 @@ impl SessionManager {
     }
 
     let include_general_history = quoted_block.is_none() && (group.cross_member_context || stage_clean.is_some());
+    // Incremental only: history already delivered into this member's
+    // dedicated group conversation is never re-sent, commander included.
+    // (Stage turns used to bypass was_delivered and re-send the full
+    // digest every round, flooding the commander's dedicated chat.)
     let history_lines = if include_general_history {
       group.messages[..cutoff]
         .iter()
@@ -3887,7 +3891,7 @@ impl SessionManager {
           m.id != user_msg_id
             && m.id != msg_id
             && !mentioned_msg_ids.contains(&m.id)
-            && (stage_clean.is_some() || !was_delivered(m))
+            && !was_delivered(m)
             && m.status == GroupReplyStatus::Done
             && !m.content.trim().is_empty()
         })
@@ -3901,7 +3905,7 @@ impl SessionManager {
               Some((&m.id, format!("- 提问: {snip}")))
             }
           } else {
-            let snip = Self::sanitize_history_assistant_text_with_limit(&m.content, 400)?;
+            let snip = Self::sanitize_history_assistant_text_with_limit(&m.content, 300)?;
             let raw_speaker = m
               .sender
               .as_ref()
@@ -3911,7 +3915,7 @@ impl SessionManager {
             Some((&m.id, format!("- {label}: {snip}")))
           }
         })
-        .take(6)
+        .take(4)
         .collect::<Vec<_>>()
         .into_iter()
         .rev()
@@ -4001,7 +4005,7 @@ impl SessionManager {
         } else if is_hark {
           user_sections.push(format!("此前讨论参考：\n{history}"));
         } else {
-          user_sections.push(format!("[上文纪要]\n{history}"));
+          user_sections.push(format!("[增量纪要]\n{history}"));
         }
       }
     }

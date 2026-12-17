@@ -157,6 +157,14 @@ pub fn build_commander_synthesis_instruction(
   is_hark: bool,
 ) -> String {
   let goal_clip: String = user_goal.trim().chars().take(1000).collect();
+  // Incremental synthesis: only this round's new results are sent (the
+  // commander's dedicated conversation already holds prior rounds), and
+  // the total is budgeted so many workers cannot flood its context.
+  let per_result_budget = if results.is_empty() {
+    2800
+  } else {
+    (9000 / results.len()).clamp(900, 2800)
+  };
   let mut parts = Vec::with_capacity(results.len());
   for (slot, label, res) in results {
     let header = if is_hark {
@@ -171,7 +179,13 @@ pub fn build_commander_synthesis_instruction(
     };
     match res {
       Ok(txt) => {
-        let body: String = txt.trim().chars().take(2800).collect();
+        let trimmed = txt.trim();
+        let body: String = trimmed.chars().take(per_result_budget).collect();
+        let body = if trimmed.chars().count() > per_result_budget {
+          format!("{body}\n…（已截断，完整产出在群消息流）")
+        } else {
+          body
+        };
         parts.push(format!("{header}\n{body}"));
       }
       Err(err) => {
@@ -880,5 +894,22 @@ mod tests {
       out,
       "安排如下：\n@brave.heart.jie@gmail.com(Muse): 负责框架\n@小李：负责文档\n请@brave.heart.jie@gmail.com(Muse)注意保留 @API 和 user@A.com 原样。"
     );
+  }
+
+  #[test]
+  fn synthesis_prompt_budgets_many_worker_results() {
+    let results: Vec<(String, String, Result<String, String>)> = (0..6)
+      .map(|i| {
+        (
+          slot_label(i),
+          format!("成员{i}"),
+          Ok("长".repeat(5000)),
+        )
+      })
+      .collect();
+    let prompt = build_commander_synthesis_instruction(1, 2, "目标", &results, false);
+    assert!(prompt.chars().count() < 11000, "prompt too long: {}", prompt.chars().count());
+    assert!(prompt.contains("已截断"));
+    assert!(prompt.contains("@成员0 产出"));
   }
 }

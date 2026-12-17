@@ -9,7 +9,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE, 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 const XIAODOU_AID: &str = "1068172";
@@ -892,10 +892,6 @@ impl XiaodouSseAccumulator {
   }
 
   pub fn combined_text(&self) -> String {
-    if !self.full_texts.is_empty() {
-      // 多条完整消息（多气泡）按到达顺序拼接，不再后条覆盖前条。
-      return self.full_texts.join("\n\n").trim().to_string();
-    }
     let mut joined = String::new();
     for id in &self.block_order {
       let Some(block) = self.blocks.get(id) else {
@@ -910,7 +906,7 @@ impl XiaodouSseAccumulator {
         joined.push_str(&block.content);
       }
     }
-    joined.trim().to_string()
+    merge_full_and_block_texts(&self.full_texts, joined.trim())
   }
 
   pub fn push_event(&mut self, event_name: &str, raw_data: &str) -> bool {
@@ -1123,16 +1119,77 @@ impl XiaodouSseAccumulator {
   }
 }
 
+fn xiaodou_is_pure_link(text: &str) -> bool {
+  let t = text.trim();
+  (t.starts_with("https://") || t.starts_with("http://"))
+    && !t.chars().any(char::is_whitespace)
+}
+
+/// needle 是否已被 haystack 覆盖。纯链接只认整段相等：第一条里提到链接、
+/// 第二条单独发同一链接时，第二条不能被当成重复丢掉。
+fn xiaodou_text_covered_by(haystack: &str, needle: &str) -> bool {
+  let n = needle.trim();
+  if n.is_empty() {
+    return true;
+  }
+  if haystack.split("\n\n").any(|p| p.trim() == n) {
+    return true;
+  }
+  !xiaodou_is_pure_link(n) && haystack.contains(n)
+}
+
+/// FULL_MSG_NOTIFY 的完整气泡与 patch blocks 流式文本合并去重。
+/// 旧逻辑 full_texts 非空就忽略 blocks，第二气泡只走 blocks 时会被丢掉。
+fn merge_full_and_block_texts(full_texts: &[String], blocks_text: &str) -> String {
+  let parts: Vec<&str> = full_texts
+    .iter()
+    .map(|t| t.trim())
+    .filter(|t| !t.is_empty())
+    .collect();
+  let blocks = blocks_text.trim();
+  if parts.is_empty() {
+    return blocks.to_string();
+  }
+  if blocks.is_empty() {
+    return parts.join("\n\n");
+  }
+  // blocks 是累计文本时先剥掉已确认气泡的前缀，剩余即新气泡内容。
+  let mut rest = blocks;
+  for part in &parts {
+    let trimmed_rest = rest.trim_start_matches(['\n', ' ', '\t']);
+    if let Some(stripped) = trimmed_rest.strip_prefix(part) {
+      rest = stripped;
+    } else {
+      rest = trimmed_rest;
+      break;
+    }
+  }
+  let rest = rest.trim();
+  let mut out = parts.join("\n\n");
+  if rest.is_empty() || xiaodou_text_covered_by(&out, rest) {
+    return out;
+  }
+  for para in rest.split("\n\n") {
+    let para = para.trim();
+    if !para.is_empty() && !xiaodou_text_covered_by(&out, para) {
+      out.push_str("\n\n");
+      out.push_str(para);
+    }
+  }
+  out
+}
+
 fn find_assistant_replies_in_recent(
   messages: &[Value],
   question_id: Option<&str>,
   started_sec: i64,
 ) -> Option<(String, Vec<GroupMediaAttachment>)> {
-  // 本次提问之后的全部助手消息（多气泡逐条返回），按 create_time 排序去重拼接，
-  // 不再只取第一条。
-  let mut found: Vec<(i64, String)> = Vec::new();
+  // 本次提问之后的全部助手消息（多气泡逐条返回），按 create_time 排序去重拼接。
+  // 第二气泡的 reply_id 可能与第一条不同：只要落在本轮时间窗内就收，
+  // 不能只认 question_id。
+  let mut found: Vec<(i64, usize, String)> = Vec::new();
   let mut media: Vec<GroupMediaAttachment> = Vec::new();
-  for msg in messages {
+  for (idx, msg) in messages.iter().enumerate() {
     if msg.get("user_type").and_then(|v| v.as_i64()) != Some(2) {
       continue;
     }
@@ -1154,28 +1211,38 @@ fn find_assistant_replies_in_recent(
     if txt.is_empty() {
       continue;
     }
-    if found.iter().any(|(_, t)| t == &txt || t.contains(&txt)) {
+    if found
+      .iter()
+      .any(|(_, _, t)| t.split("\n\n").any(|para| para.trim() == txt))
+    {
       continue;
     }
-    if let Some(slot) = found.iter_mut().find(|(_, t)| txt.contains(t.as_str())) {
-      slot.1 = txt;
+    if !xiaodou_is_pure_link(&txt) && found.iter().any(|(_, _, t)| t.contains(&txt)) {
       continue;
     }
-    found.push((create_time, txt));
+    // 累计型条目（包含已收气泡全文）替换原条目，避免重复。
+    if let Some(slot) = found.iter_mut().find(|(_, _, t)| {
+      !xiaodou_is_pure_link(t) && txt.len() > t.len() && txt.contains(t.as_str())
+    }) {
+      slot.2 = txt;
+      continue;
+    }
+    found.push((create_time, idx, txt));
   }
   if found.is_empty() && media.is_empty() {
     return None;
   }
-  found.sort_by_key(|(t, _)| *t);
+  found.sort_by_key(|(t, idx, _)| (*t, *idx));
   let joined = found
     .into_iter()
-    .map(|(_, t)| t)
+    .map(|(_, _, t)| t)
     .collect::<Vec<_>>()
     .join("\n\n");
   Some((joined, media))
 }
 
 /// 把回拉到的完整文本与流式已抓文本合并：互含取长者，否则把缺失的段落追加。
+/// 纯链接段落只认整段相等去重，第一条提到链接不吞第二条单独链接。
 fn merge_reply_texts(streamed: &str, pulled: &str) -> String {
   let streamed = streamed.trim();
   let pulled = pulled.trim();
@@ -1185,28 +1252,29 @@ fn merge_reply_texts(streamed: &str, pulled: &str) -> String {
   if streamed.is_empty() || pulled.contains(streamed) {
     return pulled.to_string();
   }
+  // 流式把多气泡粘成一段时（分隔符丢失），回拉的分段版本更干净。
+  let pulled_paras: Vec<&str> = pulled
+    .split("\n\n")
+    .map(str::trim)
+    .filter(|para| !para.is_empty())
+    .collect();
+  if pulled_paras.iter().all(|para| streamed.contains(para))
+    && streamed.len() <= pulled.len() + 8
+  {
+    return pulled.to_string();
+  }
   if streamed.contains(pulled) {
     return streamed.to_string();
   }
   let mut out = streamed.to_string();
-  for part in pulled.split("\n\n") {
-    let part = part.trim();
-    if !part.is_empty() && !out.contains(part) {
+  for part in pulled_paras {
+    if !xiaodou_text_covered_by(&out, part) {
       out.push_str("\n\n");
       out.push_str(part);
     }
   }
   out
 }
-
-fn hints_multi_bubble(prompt: &str, reply_tail: &str) -> bool {
-  const HINTS: [&str; 10] = [
-    "分两条", "两条消息", "第二条", "单独发", "下一条", "马上发", "随后发", "接着发",
-    "第一条", "链接如下",
-  ];
-  HINTS.iter().any(|h| prompt.contains(h) || reply_tail.contains(h))
-}
-
 
 fn cookie_value(cookie_header: &str, key: &str) -> Option<String> {
   for part in cookie_header.split(';') {
@@ -1502,8 +1570,31 @@ pub async fn send_and_stream_reply(
     data_lines.clear();
   };
 
+  // SSE_REPLY_END 只结束第一条气泡，第二条的帧可能随后才到：finished 后
+  // 不立即断流，带超时继续 drain（静默 1.2s 或总计 6s 上限），
+  // 后续帧照常进 accumulator。错误结束则立即停。
+  let mut finished_at: Option<Instant> = None;
+  let mut last_growth_at: Option<Instant> = None;
+  let mut last_growth_sig: (usize, usize) = (0, 0);
   loop {
-    match resp.chunk().await {
+    let chunk_res = if let Some(fin) = finished_at {
+      let silence_deadline =
+        last_growth_at.unwrap_or(fin) + Duration::from_millis(1200);
+      let total_deadline = fin + Duration::from_secs(6);
+      let wait = silence_deadline
+        .min(total_deadline)
+        .saturating_duration_since(Instant::now());
+      if wait.is_zero() {
+        break;
+      }
+      match tokio::time::timeout(wait, resp.chunk()).await {
+        Ok(r) => r,
+        Err(_) => break,
+      }
+    } else {
+      resp.chunk().await
+    };
+    match chunk_res {
       Ok(Some(bytes)) => {
         for &b in bytes.iter() {
           if b == b'\n' {
@@ -1525,8 +1616,19 @@ pub async fn send_and_stream_reply(
             line_buf.clear();
           }
         }
-        if acc.finished {
-          break;
+        let sig = (acc.combined_text().len(), acc.media.len());
+        if sig != last_growth_sig {
+          last_growth_sig = sig;
+          if finished_at.is_some() {
+            last_growth_at = Some(Instant::now());
+          }
+        }
+        if acc.finished && finished_at.is_none() {
+          if acc.error_msg.is_some() {
+            break;
+          }
+          finished_at = Some(Instant::now());
+          last_growth_at = finished_at;
         }
       }
       Ok(None) => break,
@@ -1559,46 +1661,69 @@ pub async fn send_and_stream_reply(
 
   let mut final_text = acc.combined_text();
   let mut collected_media = acc.media;
-  // 流结束后回拉最近会话补齐多气泡：SSE_REPLY_END 只结束第一条，
-  // 第二条可能随后才落到会话里。普通单条只立即回拉一次（无等待）并去重合并，
-  // 不重复、不明显拖慢；带多条意图时多等几轮，给第二条落库时间。
+  // 流结束后无条件回拉最近会话补齐多气泡：不看 prompt/回复关键词猜
+  // 有没有第二条。连续两轮回拉无增长、且至少等够约 2.5s 才停；
+  // 有增长就重置稳定计数继续确认；总上限 12s（空回复 8s 后走兜底）。
   {
-    let tail_start = final_text.char_indices().rev().nth(120).map(|(i, _)| i).unwrap_or(0);
-    let multi = hints_multi_bubble(prompt, &final_text[tail_start..]);
-    let attempts = if multi || final_text.is_empty() { 4 } else { 1 };
-    for attempt in 0..attempts {
-      if attempt > 0 {
-        tokio::time::sleep(Duration::from_millis(900)).await;
-      }
-      if let ProtocolOutcome::Ok(snap) = pull_recent_conv(&client, cookie_header, 10).await {
-        if let Some((found_txt, found_media)) =
-          find_assistant_replies_in_recent(&snap.messages, acc.question_id.as_deref(), started_sec)
-        {
-          let merged = merge_reply_texts(&final_text, &found_txt);
-          let grew = merged != final_text;
-          final_text = merged;
-          for item in found_media {
-            if !collected_media.iter().any(|m| m.url == item.url) {
-              collected_media.push(item);
+    let pull_started = Instant::now();
+    let mut stable_rounds: u32 = 0;
+    loop {
+      let mut grew = false;
+      match pull_recent_conv(&client, cookie_header, 10).await {
+        ProtocolOutcome::Ok(snap) => {
+          if let Some((found_txt, found_media)) = find_assistant_replies_in_recent(
+            &snap.messages,
+            acc.question_id.as_deref(),
+            started_sec,
+          ) {
+            let merged = merge_reply_texts(&final_text, &found_txt);
+            grew = merged != final_text;
+            if grew {
+              final_text = merged;
+              if let Some(sender) = &progress_tx {
+                let _ = sender.send(final_text.clone());
+              }
+            }
+            for item in found_media {
+              if !collected_media.iter().any(|m| m.url == item.url) {
+                collected_media.push(item);
+                grew = true;
+              }
             }
           }
-          if !multi && !final_text.is_empty() {
-            break;
-          }
-          if multi && grew && attempt >= 1 {
-            // 第二条已补回，再多等一轮确认没有第三条后由循环上限收尾
-            continue;
-          }
-          if !final_text.is_empty() && attempt >= 2 && !grew {
-            break;
-          }
-        } else if !final_text.is_empty() && !multi {
-          break;
         }
-      } else if !final_text.is_empty() && !multi {
+        ProtocolOutcome::NeedsAuth(_) => break,
+        _ => {}
+      }
+      if grew {
+        stable_rounds = 0;
+      } else {
+        stable_rounds = stable_rounds.saturating_add(1);
+      }
+      let elapsed = pull_started.elapsed();
+      let cap = if final_text.is_empty() {
+        Duration::from_secs(8)
+      } else {
+        Duration::from_secs(12)
+      };
+      if elapsed >= cap {
         break;
       }
+      if stable_rounds >= 2
+        && elapsed >= Duration::from_millis(2500)
+        && !final_text.is_empty()
+      {
+        break;
+      }
+      tokio::time::sleep(Duration::from_millis(900)).await;
     }
+    eprintln!(
+      "[xiaodou] pullback stable_rounds={} elapsed_ms={} text_len={} media={}",
+      stable_rounds,
+      pull_started.elapsed().as_millis(),
+      final_text.len(),
+      collected_media.len()
+    );
   }
 
   for item in extract_markdown_media(&final_text) {
@@ -2476,6 +2601,115 @@ mod tests {
     assert_eq!(merge_reply_texts("第一条到了", &txt), "第一条到了\n\n第二条链接");
     assert_eq!(merge_reply_texts(&txt, "第一条到了"), txt);
     assert_eq!(merge_reply_texts("单条回复", "单条回复"), "单条回复");
+  }
+
+  #[test]
+  fn combined_text_merges_full_texts_with_block_only_second_bubble() {
+    // 第一气泡走 FULL_MSG_NOTIFY，第二气泡只走 patch blocks：
+    // 旧逻辑 full_texts 非空就忽略 blocks，第二条会被丢掉。
+    let mut acc = XiaodouSseAccumulator::new();
+    let first = json!({ "message": { "user_type": 2, "content": "{\"text\":\"第一条到了\"}" } });
+    assert!(acc.push_event("FULL_MSG_NOTIFY", &first.to_string()));
+    let second_chunk = json!({
+      "patch_op": [{
+        "patch_type": 1,
+        "patch_object": "b2",
+        "patch_value": {
+          "content_block": [{
+            "block_id": "b2",
+            "block_type": 10000,
+            "content": { "text_block": { "text": "https://example.com/only-blocks" } }
+          }]
+        }
+      }]
+    });
+    assert!(acc.push_event("CHUNK_DELTA", &second_chunk.to_string()));
+    assert_eq!(
+      acc.combined_text(),
+      "第一条到了\n\nhttps://example.com/only-blocks"
+    );
+  }
+
+  #[test]
+  fn merge_full_and_block_texts_dedupes_cumulative_blocks() {
+    // blocks 累计包含第一条+第二条（粘连无分隔）：剥前缀后只补第二条。
+    assert_eq!(
+      merge_full_and_block_texts(
+        &["第一条到了".to_string()],
+        "第一条到了https://example.com/x"
+      ),
+      "第一条到了\n\nhttps://example.com/x"
+    );
+    // blocks 只是第一条的流式残影：不重复。
+    assert_eq!(
+      merge_full_and_block_texts(&["收到！".to_string()], "收到"),
+      "收到！"
+    );
+    // 第一条提到链接、blocks 里是单独链接气泡：保留。
+    assert_eq!(
+      merge_full_and_block_texts(
+        &["链接是 https://example.com/x 单独发你".to_string()],
+        "https://example.com/x"
+      ),
+      "链接是 https://example.com/x 单独发你\n\nhttps://example.com/x"
+    );
+    // 无 full 时原样返回 blocks；无 blocks 时拼接 full。
+    assert_eq!(merge_full_and_block_texts(&[], "只有blocks"), "只有blocks");
+    assert_eq!(
+      merge_full_and_block_texts(
+        &["第一条".to_string(), "https://example.com/x".to_string()],
+        ""
+      ),
+      "第一条\n\nhttps://example.com/x"
+    );
+  }
+
+  #[test]
+  fn recent_pullback_keeps_different_reply_id_and_pure_link_bubble() {
+    // 第二气泡 reply_id 与 question_id 不同、且纯链接已被第一条提到：
+    // 两者都不能成为丢弃理由；旧回复（时间窗外）仍排除。
+    let msgs = vec![
+      json!({ "user_type": 2, "reply_id": "old", "create_time": 10, "content": "{\"text\":\"旧回复\"}" }),
+      json!({ "user_type": 2, "reply_id": "q1", "create_time": 100, "content": "{\"text\":\"链接是 https://example.com/x 单独发你\"}" }),
+      json!({ "user_type": 2, "reply_id": "q2-different", "create_time": 100, "content": "{\"text\":\"https://example.com/x\"}" }),
+    ];
+    let (txt, _) = find_assistant_replies_in_recent(&msgs, Some("q1"), 100).unwrap();
+    assert_eq!(
+      txt,
+      "链接是 https://example.com/x 单独发你\n\nhttps://example.com/x"
+    );
+    // 同一秒到达时保持原始顺序。
+    let msgs_same_sec = vec![
+      json!({ "user_type": 2, "reply_id": "q1", "create_time": 100, "content": "{\"text\":\"第一条\"}" }),
+      json!({ "user_type": 2, "reply_id": "q2", "create_time": 100, "content": "{\"text\":\"第二条\"}" }),
+    ];
+    let (txt, _) = find_assistant_replies_in_recent(&msgs_same_sec, Some("q1"), 100).unwrap();
+    assert_eq!(txt, "第一条\n\n第二条");
+  }
+
+  #[test]
+  fn merge_reply_texts_appends_missing_link_and_rebuilds_glued() {
+    // 回拉补回第二条纯链接（第一条已提到该链接也不能吞）。
+    assert_eq!(
+      merge_reply_texts(
+        "链接是 https://example.com/x 单独发你",
+        "链接是 https://example.com/x 单独发你\n\nhttps://example.com/x"
+      ),
+      "链接是 https://example.com/x 单独发你\n\nhttps://example.com/x"
+    );
+    // 流式粘连成一段时用回拉的分段版本。
+    assert_eq!(
+      merge_reply_texts(
+        "第一条到了 https://example.com/x",
+        "第一条到了\n\nhttps://example.com/x"
+      ),
+      "第一条到了\n\nhttps://example.com/x"
+    );
+    // 回拉滞后（只有第一条）不回退流式已收到的第二条。
+    assert_eq!(
+      merge_reply_texts("第一条到了\n\nhttps://example.com/x", "第一条到了"),
+      "第一条到了\n\nhttps://example.com/x"
+    );
   }
 
   #[test]

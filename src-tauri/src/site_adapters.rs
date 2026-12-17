@@ -205,12 +205,17 @@ pub fn builtin_site_adapters() -> Vec<SiteAdapterConfig> {
       ]),
       send_button_selectors: svec(&[
         "button[data-testid=\"send-button\"]",
+        "button[data-testid=\"composer-send-button\"]",
+        "button[data-testid*=\"send\" i]",
         "button[aria-label*=\"Send\" i]",
+        "button[aria-label*=\"发送\"]",
         "button[type=\"submit\"]",
       ]),
       stop_button_selectors: svec(&[
         "button[data-testid=\"stop-button\"]",
+        "button[data-testid*=\"stop\" i]",
         "button[aria-label*=\"Stop\" i]",
+        "button[aria-label*=\"停止\"]",
       ]),
       message_list_selectors: svec(&["main", "[role=\"main\"]"]),
       assistant_message_selectors: svec(&[

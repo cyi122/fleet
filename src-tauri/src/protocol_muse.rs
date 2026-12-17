@@ -3603,12 +3603,14 @@ fn history_entry_matches_id(entry: &Value, target: &str) -> bool {
   false
 }
 
-fn extract_current_turn_history_media_candidates(
-  hist_val: &Value,
+/// 本轮历史条目：从本次发送的 user 节点之后、到下一条 user 消息之前。
+/// 上一轮与下一轮的回复都不能并进本轮。
+fn current_turn_history_entries<'a>(
+  hist_val: &'a Value,
   sent_node_id: &str,
   seen_message_ids: &HashSet<String>,
   reply_text: &str,
-) -> Vec<MuseMediaCandidate> {
+) -> Vec<&'a Value> {
   let root = hist_val.get("data").unwrap_or(hist_val);
   let Some(entries) = root
     .get("chat_events")
@@ -3647,7 +3649,13 @@ fn extract_current_turn_history_media_candidates(
     return Vec::new();
   }
 
-  let tail = &entries[start_idx..];
+  let end_idx = entries[start_idx..]
+    .iter()
+    .position(|e| history_entry_role(e) == "user")
+    .map(|pos| start_idx + pos)
+    .unwrap_or(entries.len());
+  let tail = &entries[start_idx..end_idx];
+
   if matched_user_idx.is_none() && !seen_message_ids.is_empty() {
     let any_id_match = tail
       .iter()
@@ -3663,9 +3671,18 @@ fn extract_current_turn_history_media_candidates(
     }
   }
 
+  tail.iter().collect()
+}
+
+fn extract_current_turn_history_media_candidates(
+  hist_val: &Value,
+  sent_node_id: &str,
+  seen_message_ids: &HashSet<String>,
+  reply_text: &str,
+) -> Vec<MuseMediaCandidate> {
   let mut out = Vec::new();
   let mut seen: HashMap<String, usize> = HashMap::new();
-  for entry in tail {
+  for entry in current_turn_history_entries(hist_val, sent_node_id, seen_message_ids, reply_text) {
     if history_entry_role(entry) == "user" {
       continue;
     }
@@ -3689,12 +3706,392 @@ fn extract_current_turn_history_media_candidates(
   out
 }
 
+fn history_entry_message_id(entry: &Value) -> Option<String> {
+  let payload = entry.get("payload").unwrap_or(entry);
+  for container in [entry, payload] {
+    for key in ["message_id", "node_id", "id"] {
+      if let Some(s) = container
+        .get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+      {
+        return Some(s.to_string());
+      }
+    }
+  }
+  None
+}
+
+/// content parts 数组拼成一条气泡文本：text/display_text 部分 + 非媒体链接部分
+/// （纯链接气泡常以 url part 出现，不能丢）。
+fn muse_content_parts_text(parts: &[Value]) -> String {
+  let mut bubble = String::new();
+  for part in parts {
+    if let Some(t) = part
+      .get("text")
+      .or_else(|| part.get("display_text"))
+      .and_then(|v| v.as_str())
+    {
+      bubble.push_str(t);
+    }
+    if let Some(url) = part
+      .get("url")
+      .or_else(|| part.get("href"))
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .filter(|v| v.starts_with("http://") || v.starts_with("https://"))
+    {
+      let ptype = part
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+      if ptype != "image"
+        && ptype != "video"
+        && part.get("image_url").is_none()
+        && !is_muse_daemon_ref_str(url)
+        && !bubble.contains(url)
+      {
+        if !bubble.trim().is_empty() && !bubble.ends_with('\n') {
+          bubble.push('\n');
+        }
+        bubble.push_str(url);
+      }
+    }
+  }
+  bubble
+}
+
+fn muse_bubble_text_from_message_obj(m: &Value) -> String {
+  // display_text 是用户可见的渲染文本，优先于原始 content。
+  if let Some(dt) = m
+    .get("display_text")
+    .or_else(|| m.get("displayText"))
+    .and_then(|v| v.as_str())
+    .filter(|t| !t.trim().is_empty())
+  {
+    return dt.to_string();
+  }
+  if let Some(parts) = m.get("content").and_then(|c| c.as_array()) {
+    return muse_content_parts_text(parts);
+  }
+  if let Some(t) = m.get("content").and_then(|c| c.as_str()) {
+    return t.to_string();
+  }
+  String::new()
+}
+
+fn split_muse_message_breaks(text: &str) -> Vec<String> {
+  text
+    .replace("<message_break/>", "\u{2}")
+    .replace("<message_break />", "\u{2}")
+    .split('\u{2}')
+    .map(|s| s.to_string())
+    .collect()
+}
+
+/// 一条历史条目里的一条（或 transcript 里的多条）assistant 气泡。
+/// allow_content=false 时（角色未知）只认 display_text，避免把工具结果当回复。
+fn extract_history_entry_bubbles(
+  entry: &Value,
+  allow_content: bool,
+) -> Vec<(Option<String>, String)> {
+  let payload = entry.get("payload").unwrap_or(entry);
+  let entry_id = history_entry_message_id(entry);
+  for container in [payload, entry] {
+    if let Some(transcript) = parse_muse_transcript(container.get("transcript")) {
+      if let Some(msgs) = transcript.get("messages").and_then(|m| m.as_array()) {
+        let start_idx = msgs
+          .iter()
+          .rposition(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
+          .map(|idx| idx + 1)
+          .unwrap_or(0);
+        let bubbles: Vec<(Option<String>, String)> = msgs[start_idx..]
+          .iter()
+          .filter(|m| m.get("role").and_then(|r| r.as_str()) == Some("assistant"))
+          .map(|m| {
+            let mid = m
+              .get("message_id")
+              .or_else(|| m.get("id"))
+              .or_else(|| m.get("node_id"))
+              .and_then(|v| v.as_str())
+              .map(str::trim)
+              .filter(|v| !v.is_empty())
+              .map(ToString::to_string)
+              .or_else(|| entry_id.clone());
+            (mid, muse_bubble_text_from_message_obj(m))
+          })
+          .filter(|(_, t)| !t.trim().is_empty())
+          .collect();
+        if !bubbles.is_empty() {
+          return bubbles;
+        }
+      }
+      if let Some(dt) = transcript
+        .get("displayText")
+        .and_then(|v| v.as_str())
+        .filter(|t| !t.trim().is_empty())
+      {
+        return vec![(entry_id.clone(), dt.to_string())];
+      }
+    }
+  }
+  for container in [entry, payload] {
+    for key in ["display_text", "displayText"] {
+      if let Some(dt) = container
+        .get(key)
+        .and_then(|v| v.as_str())
+        .filter(|t| !t.trim().is_empty())
+      {
+        return vec![(entry_id.clone(), dt.to_string())];
+      }
+    }
+  }
+  if allow_content {
+    for container in [payload, entry] {
+      if let Some(parts) = container.get("content").and_then(|c| c.as_array()) {
+        let txt = muse_content_parts_text(parts);
+        if !txt.trim().is_empty() {
+          return vec![(entry_id.clone(), txt)];
+        }
+      }
+      if let Some(t) = container
+        .get("content")
+        .and_then(|c| c.as_str())
+        .filter(|t| !t.trim().is_empty())
+      {
+        return vec![(entry_id.clone(), t.to_string())];
+      }
+    }
+  }
+  Vec::new()
+}
+
+/// 本轮全部 assistant 气泡（历史顺序、去重、纯链接保留）。
+fn extract_current_turn_history_bubbles(
+  hist_val: &Value,
+  sent_node_id: &str,
+  seen_message_ids: &HashSet<String>,
+  reply_text: &str,
+) -> Vec<(Option<String>, String)> {
+  let mut out: Vec<(Option<String>, String)> = Vec::new();
+  let mut seen_id_text: HashSet<String> = HashSet::new();
+  let mut seen_no_id_texts: HashSet<String> = HashSet::new();
+  for entry in current_turn_history_entries(hist_val, sent_node_id, seen_message_ids, reply_text) {
+    let role = history_entry_role(entry);
+    if role == "user"
+      || role.contains("tool")
+      || role.contains("system")
+      || role.contains("subagent")
+    {
+      continue;
+    }
+    let payload = entry.get("payload").unwrap_or(entry);
+    if is_muse_subagent_event(entry, payload) {
+      continue;
+    }
+    let is_assistant =
+      role == "assistant" || role.contains("assistant") || role.ends_with("message_done");
+    if !is_assistant && !role.is_empty() {
+      continue;
+    }
+    for (id, raw) in extract_history_entry_bubbles(entry, is_assistant) {
+      for piece in split_muse_message_breaks(&raw) {
+        let text = piece.trim().to_string();
+        if text.is_empty() {
+          continue;
+        }
+        match &id {
+          Some(mid) => {
+            if !seen_id_text.insert(format!("{mid}\u{1}{text}")) {
+              continue;
+            }
+          }
+          None => {
+            if !seen_no_id_texts.insert(text.clone()) {
+              continue;
+            }
+          }
+        }
+        out.push((id.clone(), text));
+      }
+    }
+  }
+  out
+}
+
+fn muse_is_pure_link(text: &str) -> bool {
+  let t = text.trim();
+  (t.starts_with("https://") || t.starts_with("http://"))
+    && !t.chars().any(char::is_whitespace)
+}
+
+/// needle 是否已被 haystack 覆盖。纯链接只认整段相等：第一条里提到链接、
+/// 第二条单独发同一链接时，第二条不能被当成重复丢掉。
+fn muse_text_covered_by(haystack: &str, needle: &str) -> bool {
+  let n = needle.trim();
+  if n.is_empty() {
+    return true;
+  }
+  if haystack.split("\n\n").any(|p| p.trim() == n) {
+    return true;
+  }
+  !muse_is_pure_link(n) && haystack.contains(n)
+}
+
+/// 把历史回拉的本轮气泡合并进已流式文本。返回 (合并文本, 是否有增长)。
+/// 历史覆盖已流式内容时按历史顺序重建；历史滞后（气泡比流式少）时只补缺失，
+/// 不回退已收到的气泡。
+fn merge_muse_history_bubbles(
+  reply_text: &str,
+  bubbles: &[(Option<String>, String)],
+) -> (String, bool) {
+  let streamed = reply_text.trim();
+  let mut texts: Vec<&str> = bubbles
+    .iter()
+    .map(|(_, t)| t.trim())
+    .filter(|t| !t.is_empty())
+    .collect();
+  if texts.is_empty() {
+    return (reply_text.to_string(), false);
+  }
+  // 累计型条目（后条包含前条全文）会让前条重复出现：被更大的气泡整段
+  // 覆盖的气泡去掉；等长重复（不同 id 的相同气泡）保留。
+  let mut keep = vec![true; texts.len()];
+  for i in 0..texts.len() {
+    for j in 0..texts.len() {
+      if i != j && texts[j].len() > texts[i].len() && muse_text_covered_by(texts[j], texts[i]) {
+        keep[i] = false;
+        break;
+      }
+    }
+  }
+  texts = texts
+    .into_iter()
+    .zip(keep)
+    .filter(|(_, k)| *k)
+    .map(|(t, _)| t)
+    .collect();
+  let joined = texts.join("\n\n");
+  let streamed_covered = streamed.is_empty()
+    || streamed.split("\n\n").all(|p| {
+      let p = p.trim();
+      p.is_empty()
+        || texts.iter().any(|t| muse_text_covered_by(t, p))
+        || muse_text_covered_by(&joined, p)
+    });
+  // 流式把多气泡粘成一段时（分隔符丢失），历史顺序重建更干净。
+  let glued_streamed = texts.iter().all(|t| streamed.contains(t))
+    && streamed.len() <= joined.len() + 8;
+  let merged = if streamed_covered || glued_streamed {
+    if joined.len() >= streamed.len() || glued_streamed {
+      joined
+    } else {
+      streamed.to_string()
+    }
+  } else {
+    let mut out = streamed.to_string();
+    for t in &texts {
+      if !muse_text_covered_by(&out, t) {
+        if !out.is_empty() {
+          out.push_str("\n\n");
+        }
+        out.push_str(t);
+      }
+    }
+    out
+  };
+  let grew = merged.trim() != streamed;
+  (merged, grew)
+}
+
+fn apply_muse_history_bubbles(
+  state: &mut MuseStreamState,
+  bubbles: &[(Option<String>, String)],
+  progress_tx: &Option<tokio::sync::mpsc::UnboundedSender<String>>,
+) -> bool {
+  let (merged, grew) = merge_muse_history_bubbles(&state.reply_text, bubbles);
+  for (id, _) in bubbles {
+    if let Some(mid) = id {
+      state.appended_msg_ids.insert(mid.clone());
+      state.seen_message_ids.insert(mid.clone());
+    }
+  }
+  if grew {
+    state.reply_text = merged;
+    state.last_text_at = Instant::now();
+    state.need_paragraph_sep = true;
+    if let Some(tx) = progress_tx {
+      let _ = tx.send(state.reply_text.clone());
+      state.last_emit_at = Instant::now();
+      state.last_emit_len = state.reply_text.len();
+    }
+  }
+  grew
+}
+
+/// 回拉 /chat/history 本轮气泡 + 媒体候选。None = 历史不可用（HTTP/网络错误）。
+async fn pull_muse_history_turn(
+  conn: &mut MuseNoiseConn,
+  state: &MuseStreamState,
+) -> Option<(Vec<(Option<String>, String)>, Vec<MuseMediaCandidate>)> {
+  let history_path = muse_history_path(state.session_id.as_deref());
+  match conn
+    .unary_json(SERVICE_DAEMON, "GET", &history_path, &[], Duration::from_secs(8))
+    .await
+  {
+    Ok((st, val)) if (200..300).contains(&st) => {
+      let bubbles = extract_current_turn_history_bubbles(
+        &val,
+        &state.sent_node_id,
+        &state.seen_message_ids,
+        &state.reply_text,
+      );
+      let cands = extract_current_turn_history_media_candidates(
+        &val,
+        &state.sent_node_id,
+        &state.seen_message_ids,
+        &state.reply_text,
+      );
+      eprintln!(
+        "[muse-history] pull bubbles={} media_candidates={}",
+        bubbles.len(),
+        cands.len()
+      );
+      Some((bubbles, cands))
+    }
+    Ok((st, _)) => {
+      eprintln!("[muse-history] /chat/history HTTP {}", st);
+      None
+    }
+    Err(err) => {
+      eprintln!("[muse-history] /chat/history err: {}", err);
+      None
+    }
+  }
+}
+
+/// 返回前收尾：合并历史气泡文本（hist_media_cands 为 None 时现场回拉一次，
+/// Some 时用稳定性确认循环里最后一次回拉的媒体候选），再补媒体。
 async fn finalize_muse_reply_media(
   conn: &mut MuseNoiseConn,
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
   state: &mut MuseStreamState,
+  hist_media_cands: Option<Vec<MuseMediaCandidate>>,
 ) {
+  let hist_cands = match hist_media_cands {
+    Some(cands) => cands,
+    None => match pull_muse_history_turn(conn, state).await {
+      Some((bubbles, cands)) => {
+        apply_muse_history_bubbles(state, &bubbles, &None);
+        cands
+      }
+      None => Vec::new(),
+    },
+  };
+  state.reply_text = split_muse_message_breaks(&state.reply_text).join("\n\n");
   let mut text_cands = collect_markdown_relative_daemon_images(&state.reply_text);
   text_cands.extend(collect_muse_bracket_media_tags(&state.reply_text));
   if !text_cands.is_empty() {
@@ -3708,34 +4105,8 @@ async fn finalize_muse_reply_media(
       state.media.push(item);
     }
   }
-  let history_path = muse_history_path(state.session_id.as_deref());
-  match conn
-    .unary_json(SERVICE_DAEMON, "GET", &history_path, &[], Duration::from_secs(8))
-    .await
-  {
-    Ok((st, val)) if (200..300).contains(&st) => {
-      let hist_cands = extract_current_turn_history_media_candidates(
-        &val,
-        &state.sent_node_id,
-        &state.seen_message_ids,
-        &state.reply_text,
-      );
-      let cand_count = hist_cands.len();
-      if !hist_cands.is_empty() {
-        resolve_muse_media_candidates(conn, proxy_url, cookie_header, hist_cands, state).await;
-      }
-      eprintln!(
-        "[muse-media] /chat/history fallback candidates={} resolved_media={}",
-        cand_count,
-        state.media.len()
-      );
-    }
-    Ok((st, _)) => {
-      eprintln!("[muse-media] /chat/history fallback HTTP {}", st);
-    }
-    Err(err) => {
-      eprintln!("[muse-media] /chat/history fallback err: {}", err);
-    }
+  if !hist_cands.is_empty() {
+    resolve_muse_media_candidates(conn, proxy_url, cookie_header, hist_cands, state).await;
   }
   state.reply_text = strip_muse_sandbox_markdown_placeholders(&state.reply_text);
 }
@@ -3841,31 +4212,14 @@ fn muse_turn_still_working(payload: &Value, state: &MuseStreamState) -> bool {
     || is_muse_waiting_activity(&state.last_activity_code)
 }
 
-/// Muse splits one reply into several bubbles server-side; the client never
-/// sees the <message_break/> token, so a bubble that promises a follow-up
-/// ("下一条就是" / "链接单独发") must keep the stream open much longer,
-/// otherwise the next bubble (often a bare link) arrives after we returned.
-fn muse_reply_hints_continuation(text: &str) -> bool {
-  if text.contains("<message_break") || text.contains("[[hatch_widget:") {
-    return true;
-  }
-  let tail: String = text.chars().rev().take(120).collect::<String>().chars().rev().collect();
-  [
-    "下一条", "单独发", "马上发", "随后发", "接着发", "链接如下", "如下：", "如下:",
-    "第一条", "第二条", "分两条", "两条消息",
-    "发给你", "发您", "next message", "separate message",
-  ]
-  .iter()
-  .any(|hint| tail.contains(hint))
-}
-
+/// 无条件 settle：不看回复内容猜有没有下一条。第一气泡 message_done 后
+/// 等 stream 真结束/agent idle，再由历史回拉稳定性确认收尾（见
+/// stream_muse_reply 的 settle 处理），第二气泡靠机制补回，不靠关键词。
 fn muse_settle_wait_ms(state: &MuseStreamState) -> u64 {
-  if muse_reply_hints_continuation(&state.reply_text) {
-    20000
-  } else if is_muse_idle_activity(&state.last_activity_code) || state.chat_stream_ended {
+  if is_muse_idle_activity(&state.last_activity_code) || state.chat_stream_ended {
     2500
   } else {
-    6000
+    5000
   }
 }
 
@@ -4281,39 +4635,7 @@ async fn process_muse_event_line(
           }
           let mut bubble = String::new();
           if let Some(parts) = m.get("content").and_then(|c| c.as_array()) {
-            for part in parts {
-              if let Some(t) = part
-                .get("text")
-                .or_else(|| part.get("display_text"))
-                .and_then(|v| v.as_str())
-              {
-                bubble.push_str(t);
-              }
-              if let Some(url) = part
-                .get("url")
-                .or_else(|| part.get("href"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|v| v.starts_with("http://") || v.starts_with("https://"))
-              {
-                let ptype = part
-                  .get("type")
-                  .and_then(|v| v.as_str())
-                  .unwrap_or("")
-                  .to_ascii_lowercase();
-                if ptype != "image"
-                  && ptype != "video"
-                  && part.get("image_url").is_none()
-                  && !is_muse_daemon_ref_str(url)
-                  && !bubble.contains(url)
-                {
-                  if !bubble.trim().is_empty() && !bubble.ends_with('\n') {
-                    bubble.push('\n');
-                  }
-                  bubble.push_str(url);
-                }
-              }
-            }
+            bubble.push_str(&muse_content_parts_text(parts));
           } else if let Some(t) = m.get("content").and_then(|c| c.as_str()) {
             bubble.push_str(t);
           }
@@ -4625,7 +4947,7 @@ async fn drain_muse_queued_sub_lines(
       && state.settle_deadline.is_none()
       && (!state.reply_text.trim().is_empty() || !state.media.is_empty())
     {
-      state.settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(2500));
+      muse_extend_settle_deadline(state);
     }
   }
   None
@@ -4673,6 +4995,13 @@ async fn stream_muse_reply(
   };
   let mut chat_stream_err_status: Option<u64> = None;
   let mut chat_stream_err_body: Vec<u8> = Vec::new();
+  // 历史稳定性确认状态：settle 到期不直接返回，先回拉合并本轮气泡，
+  // 连续两轮无增长且 stream 已结束/agent idle（或长静默）才收尾。
+  let mut hist_first_pull_at: Option<Instant> = None;
+  let mut hist_stable_pulls: u32 = 0;
+  let mut hist_len_at_last_pull: usize = usize::MAX;
+  let mut hist_media_cands: Vec<MuseMediaCandidate> = Vec::new();
+  let mut hist_pulled_once = false;
 
   while tokio::time::Instant::now() < idle_deadline && tokio::time::Instant::now() < hard_deadline {
     if let Some(res) = drain_muse_queued_sub_lines(
@@ -4734,21 +5063,83 @@ async fn stream_muse_reply(
         {
           return res;
         }
-        if !state.reply_text.trim().is_empty() || !state.media.is_empty() {
-          finalize_muse_reply_media(conn, proxy_url, cookie_header, &mut state).await;
-          eprintln!(
-            "[muse-stream] exit reason=settle elapsed={}s text_len={} media={}",
-            started_at.elapsed().as_secs(),
-            state.reply_text.len(),
-            state.media.len()
-          );
-          return ProtocolOutcome::Ok(ProtocolReply {
-            text: state.reply_text,
-            media: state.media,
-            thread_url: None,
-          });
+        // drain 可能已收到下一气泡并清掉/延长 settle，那就继续读流，
+        // 不在本轮做历史确认。
+        if state
+          .settle_deadline
+          .is_some_and(|sd| tokio::time::Instant::now() >= sd)
+        {
+          if !state.reply_text.trim().is_empty() || !state.media.is_empty() {
+            if hist_first_pull_at.is_none() {
+              hist_first_pull_at = Some(Instant::now());
+            }
+            if state.reply_text.len() != hist_len_at_last_pull && hist_stable_pulls > 0 {
+              hist_stable_pulls = 0;
+            }
+            let mut grew = false;
+            if let Some((bubbles, cands)) = pull_muse_history_turn(conn, &state).await {
+              hist_pulled_once = true;
+              hist_media_cands = cands;
+              grew = apply_muse_history_bubbles(&mut state, &bubbles, &progress_tx);
+            }
+            hist_len_at_last_pull = state.reply_text.len();
+            if grew {
+              hist_stable_pulls = 0;
+            } else {
+              hist_stable_pulls = hist_stable_pulls.saturating_add(1);
+            }
+            let turn_quiet = (is_muse_idle_activity(&state.last_activity_code)
+              || state.chat_stream_ended)
+              && state.active_subagent_count == 0
+              && !is_muse_waiting_activity(&state.last_activity_code);
+            let long_quiet = state.last_meaningful_event_at.elapsed() >= Duration::from_secs(10)
+              && state.active_subagent_count == 0
+              && !is_muse_waiting_activity(&state.last_activity_code);
+            let confirm_elapsed = hist_first_pull_at
+              .map(|t| t.elapsed())
+              .unwrap_or_default();
+            let ready = hist_stable_pulls >= 2
+              && state.last_meaningful_event_at.elapsed() >= Duration::from_secs(4)
+              && (turn_quiet || long_quiet || confirm_elapsed >= Duration::from_secs(45));
+            if ready {
+              let cands = if hist_pulled_once {
+                Some(std::mem::take(&mut hist_media_cands))
+              } else {
+                None
+              };
+              finalize_muse_reply_media(conn, proxy_url, cookie_header, &mut state, cands).await;
+              eprintln!(
+                "[muse-stream] exit reason=settle_history_stable elapsed={}s bubbles={} text_len={} media={}",
+                started_at.elapsed().as_secs(),
+                state.root_completed_bubbles,
+                state.reply_text.len(),
+                state.media.len()
+              );
+              return ProtocolOutcome::Ok(ProtocolReply {
+                text: state.reply_text,
+                media: state.media,
+                thread_url: None,
+              });
+            }
+            eprintln!(
+              "[muse-stream] history confirm pending stable={} grew={} turn_quiet={} confirm_elapsed={}s",
+              hist_stable_pulls,
+              grew,
+              turn_quiet,
+              confirm_elapsed.as_secs()
+            );
+            // 未稳定：间隔后复查历史，期间继续读流；顶住 idle_deadline
+            // 不让确认窗口被截断（确认上限 45s，之后靠 loop_end 收尾）。
+            state.settle_deadline =
+              Some(tokio::time::Instant::now() + Duration::from_millis(2000));
+            if confirm_elapsed < Duration::from_secs(45) {
+              idle_deadline = idle_deadline
+                .max((tokio::time::Instant::now() + Duration::from_secs(10)).min(hard_deadline));
+            }
+          } else {
+            state.settle_deadline = None;
+          }
         }
-        state.settle_deadline = None;
       }
     }
 
@@ -4816,72 +5207,11 @@ async fn stream_muse_reply(
               && state.last_meaningful_event_at.elapsed() >= Duration::from_secs(12))
             || state.last_meaningful_event_at.elapsed() >= Duration::from_secs(60));
         if quiet_ready {
-          if let Some(approval) = conn.fetch_pending_approval(&ignored_approval_ids).await {
-            if let Some(res) = try_handle_muse_approval(
-              conn,
-              &mut state,
-              &mut ignored_approval_ids,
-              auto_approve,
-              &mut auto_rounds,
-              &mut idle_deadline,
-              hard_deadline,
-              approval,
-            )
-            .await
-            {
-              return res;
-            }
-            continue;
-          }
-          finalize_muse_reply_media(conn, proxy_url, cookie_header, &mut state).await;
-          eprintln!(
-            "[muse-stream] exit reason=quiet_timeout elapsed={}s bubbles={} text_len={} media={}",
-            started_at.elapsed().as_secs(),
-            state.root_completed_bubbles,
-            state.reply_text.len(),
-            state.media.len()
-          );
-          return ProtocolOutcome::Ok(ProtocolReply {
-            text: state.reply_text,
-            media: state.media,
-            thread_url: None,
-          });
-        }
-        if let Some(sd) = state.settle_deadline {
-          if tokio::time::Instant::now() >= sd {
-            if let Some(approval) = conn.fetch_pending_approval(&ignored_approval_ids).await {
-              if let Some(res) = try_handle_muse_approval(
-                conn,
-                &mut state,
-                &mut ignored_approval_ids,
-                auto_approve,
-                &mut auto_rounds,
-                &mut idle_deadline,
-                hard_deadline,
-                approval,
-              )
-              .await
-              {
-                return res;
-              }
-              continue;
-            }
-            if !state.reply_text.trim().is_empty() || !state.media.is_empty() {
-              finalize_muse_reply_media(conn, proxy_url, cookie_header, &mut state).await;
-              eprintln!(
-                "[muse-stream] exit reason=settle_after_timeout elapsed={}s text_len={} media={}",
-                started_at.elapsed().as_secs(),
-                state.reply_text.len(),
-                state.media.len()
-              );
-              return ProtocolOutcome::Ok(ProtocolReply {
-                text: state.reply_text,
-                media: state.media,
-                thread_url: None,
-              });
-            }
-            state.settle_deadline = None;
-          }
+          // 长静默只说明可以开始收尾确认，不能绕过历史回拉直接返回：
+          // 第二气泡可能已落历史但没进流。把 settle 提前到现在，
+          // 由循环顶部的稳定性确认统一收尾。
+          state.settle_deadline = Some(tokio::time::Instant::now());
+          continue;
         }
         if state.last_text_at.elapsed() >= Duration::from_secs(1)
           && last_probe_at.elapsed() >= Duration::from_millis(2000)
@@ -5063,7 +5393,7 @@ async fn stream_muse_reply(
   }
 
   if !state.reply_text.trim().is_empty() || !state.media.is_empty() {
-    finalize_muse_reply_media(conn, proxy_url, cookie_header, &mut state).await;
+    finalize_muse_reply_media(conn, proxy_url, cookie_header, &mut state, None).await;
     eprintln!(
       "[muse-stream] exit reason=loop_end elapsed={}s bubbles={} text_len={} media={}",
       started_at.elapsed().as_secs(),
@@ -5813,11 +6143,176 @@ mod tests {
     assert!(muse_message_done_has_pending_work(&running_tool));
   }
 
+  fn test_stream_state(reply_text: &str, activity: &str, stream_ended: bool) -> MuseStreamState {
+    MuseStreamState {
+      reply_text: reply_text.to_string(),
+      media: Vec::new(),
+      seen_media_keys: HashSet::new(),
+      sent_node_id: "n-test".to_string(),
+      seen_message_ids: HashSet::new(),
+      root_agent_id: Some("root".to_string()),
+      active_subagent_count: 0,
+      appended_msg_ids: HashSet::new(),
+      last_emit_at: Instant::now(),
+      last_emit_len: 0,
+      last_text_at: Instant::now(),
+      cur_msg_has_text: false,
+      need_paragraph_sep: false,
+      saw_message_done: true,
+      last_activity_code: activity.to_string(),
+      chat_stream_ended: stream_ended,
+      last_meaningful_event_at: Instant::now(),
+      settle_deadline: None,
+      root_completed_bubbles: 1,
+      last_status_sig: None,
+      had_progress_event: false,
+      session_id: None,
+    }
+  }
+
   #[test]
-  fn continuation_hint_keeps_stream_open_for_next_bubble() {
-    assert!(muse_reply_hints_continuation("董事长，链接单独发您测试，下一条就是。"));
-    assert!(muse_reply_hints_continuation("做好了<message_break/>"));
-    assert!(!muse_reply_hints_continuation("这是完整回复，没有后续。"));
+  fn settle_wait_is_unconditional_not_keyword_based() {
+    // 带「下一条/单独发」字样也不能靠关键词延长；普通回复同样走
+    // idle/stream-ended + 历史稳定性确认。
+    let hinted_idle = test_stream_state("链接单独发您，下一条就是。", "idle", false);
+    assert_eq!(muse_settle_wait_ms(&hinted_idle), 2500);
+    let plain_ended = test_stream_state("这是完整回复。", "responding", true);
+    assert_eq!(muse_settle_wait_ms(&plain_ended), 2500);
+    let plain_working = test_stream_state("这是完整回复。", "responding", false);
+    assert_eq!(muse_settle_wait_ms(&plain_working), 5000);
+    let hinted_working = test_stream_state("分两条发，第二条是链接。", "responding", false);
+    assert_eq!(muse_settle_wait_ms(&hinted_working), 5000);
+  }
+
+  #[test]
+  fn history_bubbles_merge_second_bubble_and_pure_link_in_order() {
+    let hist = serde_json::json!({
+      "chat_events": [
+        { "event": "message.user", "payload": { "node_id": "old-node", "content": "上一轮问题" } },
+        { "event": "message.assistant", "payload": { "message_id": "old-a", "display_text": "上一轮回复" } },
+        { "event": "message.user", "payload": { "node_id": "cur-node", "content": "分两条发" } },
+        { "event": "message.assistant", "payload": { "message_id": "a1", "display_text": "第一条到了，链接在下一条。" } },
+        { "event": "message.assistant", "payload": { "message_id": "a2", "display_text": "https://example.com/x" } },
+        { "event": "message.user", "payload": { "node_id": "next-node", "content": "下一轮问题" } },
+        { "event": "message.assistant", "payload": { "message_id": "next-a", "display_text": "下一轮回复" } }
+      ]
+    });
+    let bubbles = extract_current_turn_history_bubbles(&hist, "cur-node", &HashSet::new(), "第一条到了，链接在下一条。");
+    assert_eq!(
+      bubbles,
+      vec![
+        (Some("a1".to_string()), "第一条到了，链接在下一条。".to_string()),
+        (Some("a2".to_string()), "https://example.com/x".to_string()),
+      ]
+    );
+    let (merged, grew) = merge_muse_history_bubbles("第一条到了，链接在下一条。", &bubbles);
+    assert!(grew);
+    assert_eq!(merged, "第一条到了，链接在下一条。\n\nhttps://example.com/x");
+    // 已合并后再合并一轮：无增长、不重复（稳定性确认靠这个判定）。
+    let (again, grew_again) = merge_muse_history_bubbles(&merged, &bubbles);
+    assert!(!grew_again);
+    assert_eq!(again, merged);
+  }
+
+  #[test]
+  fn history_merge_keeps_link_bubble_even_if_first_mentions_link() {
+    let bubbles = vec![
+      (Some("a1".to_string()), "链接是 https://example.com/x 单独发你。".to_string()),
+      (Some("a2".to_string()), "https://example.com/x".to_string()),
+    ];
+    let (merged, grew) =
+      merge_muse_history_bubbles("链接是 https://example.com/x 单独发你。", &bubbles);
+    assert!(grew);
+    assert_eq!(
+      merged,
+      "链接是 https://example.com/x 单独发你。\n\nhttps://example.com/x"
+    );
+  }
+
+  #[test]
+  fn history_merge_dedupes_cumulative_and_keeps_legit_repeat() {
+    // 累计型历史：后条包含前条全文，不能重复第一条。
+    let cumulative = vec![
+      (Some("a1".to_string()), "第一条到了。".to_string()),
+      (Some("a2".to_string()), "第一条到了。\n\nhttps://example.com/x".to_string()),
+    ];
+    let (merged, grew) = merge_muse_history_bubbles("第一条到了。", &cumulative);
+    assert!(grew);
+    assert_eq!(merged, "第一条到了。\n\nhttps://example.com/x");
+
+    // 不同 id 的相同气泡是真重复发送，保留两条。
+    let repeat = vec![
+      (Some("a1".to_string()), "好的".to_string()),
+      (Some("a2".to_string()), "好的".to_string()),
+    ];
+    let (merged, grew) = merge_muse_history_bubbles("好的", &repeat);
+    assert!(grew);
+    assert_eq!(merged, "好的\n\n好的");
+  }
+
+  #[test]
+  fn history_merge_lagging_history_never_drops_streamed_bubble() {
+    // 历史只落了第一条、流式已收到两条：不能回退。
+    let lagging = vec![(Some("a1".to_string()), "第一条到了。".to_string())];
+    let streamed = "第一条到了。\n\nhttps://example.com/x";
+    let (merged, grew) = merge_muse_history_bubbles(streamed, &lagging);
+    assert!(!grew);
+    assert_eq!(merged, streamed);
+
+    // 流式有历史没有的段落（媒体占位等）：只补缺失气泡，顺序追加。
+    let bubbles = vec![
+      (Some("a1".to_string()), "第一条到了。".to_string()),
+      (Some("a2".to_string()), "https://example.com/x".to_string()),
+    ];
+    let (merged, grew) =
+      merge_muse_history_bubbles("第一条到了。\n\n[image:image/png workspace/a.png]", &bubbles);
+    assert!(grew);
+    assert_eq!(
+      merged,
+      "第一条到了。\n\n[image:image/png workspace/a.png]\n\nhttps://example.com/x"
+    );
+  }
+
+  #[test]
+  fn history_bubbles_from_content_parts_and_transcript() {
+    let hist = serde_json::json!({
+      "messages": [
+        { "role": "user", "node_id": "cur-node", "content": "分两条" },
+        { "role": "assistant", "message_id": "a1", "content": [{ "type": "text", "text": "第一条到了" }] },
+        { "role": "assistant", "message_id": "a2", "content": [{ "type": "link", "url": "https://example.com/only-link" }] },
+        { "role": "tool", "content": "工具输出不应并入" }
+      ]
+    });
+    let bubbles = extract_current_turn_history_bubbles(&hist, "cur-node", &HashSet::new(), "第一条到了");
+    assert_eq!(
+      bubbles,
+      vec![
+        (Some("a1".to_string()), "第一条到了".to_string()),
+        (Some("a2".to_string()), "https://example.com/only-link".to_string()),
+      ]
+    );
+
+    let hist_t = serde_json::json!({
+      "chat_events": [
+        { "event": "message.user", "payload": { "node_id": "cur-node", "content": "分两条" } },
+        { "event": "message.assistant", "payload": {
+          "message_id": "a2",
+          "transcript": { "messages": [
+            { "role": "user", "content": [{ "type": "text", "text": "分两条" }] },
+            { "role": "assistant", "message_id": "a1", "content": [{ "type": "text", "text": "第一条到了" }] },
+            { "role": "assistant", "message_id": "a2", "content": [{ "type": "text", "text": "https://example.com/t" }] }
+          ]}
+        }}
+      ]
+    });
+    let bubbles = extract_current_turn_history_bubbles(&hist_t, "cur-node", &HashSet::new(), "第一条到了");
+    assert_eq!(
+      bubbles,
+      vec![
+        (Some("a1".to_string()), "第一条到了".to_string()),
+        (Some("a2".to_string()), "https://example.com/t".to_string()),
+      ]
+    );
   }
 
   #[test]

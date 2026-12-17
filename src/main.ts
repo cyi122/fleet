@@ -3210,8 +3210,33 @@ let newTopicConfirmGroupId: string | null = null;
 type ChatScrollState = {
   scrollTop: number;
   atBottom: boolean;
+  // 滚动锚点：首个可见消息 id + 其顶边相对消息区视口顶边的偏移。
+  // 上方内容变高（流式回复/图片加载）时按锚点恢复，不按绝对 scrollTop 漂移。
+  anchorMsgId?: string;
+  anchorOffset?: number;
 };
 const chatScrollStates: Record<string, ChatScrollState> = {};
+
+// 群聊一行收纳 / 成员筛选状态，按 groupId 存；筛选与收纳互不影响。
+type GroupMsgViewState = {
+  filter: AccountKey | null;
+  expandAll: boolean;
+  expandedIds: Set<string>;
+  collapsedIds: Set<string>;
+};
+const groupMsgViewStates: Record<string, GroupMsgViewState> = {};
+function groupMsgViewState(groupId: string): GroupMsgViewState {
+  let vs = groupMsgViewStates[groupId];
+  if (!vs) {
+    vs = { filter: null, expandAll: false, expandedIds: new Set(), collapsedIds: new Set() };
+    groupMsgViewStates[groupId] = vs;
+  }
+  return vs;
+}
+function isGroupMsgExpanded(vs: GroupMsgViewState, msgId: string): boolean {
+  if (vs.collapsedIds.has(msgId)) return false;
+  return vs.expandAll || vs.expandedIds.has(msgId);
+}
 const forceChatScrollBottomKeys = new Set<string>();
 let groupSending = false;
 let imeComposing = false;
@@ -4380,7 +4405,6 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
         <div class="wx-chat-row ${active ? "active" : ""} ${switching ? "switching" : ""} ${pinned ? "pinned" : ""} ${presence.state === "limited" ? "is-limited" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}" ${canDragChatRow(pinned) ? `draggable="true"` : ""}>
           <div class="wx-chat-avatar ${isAlertSub ? "warn" : ""}">
             ${renderWxAvatarInner(acc, acc.alias)}
-            <span class="wx-micro-badge">${renderProviderLogo(prov, "wx-micro-logo")}</span>
             ${unread > 0 ? renderUnreadBadgeHtml(unread) : renderPresencePip(presence)}
           </div>
           <div class="wx-chat-body">
@@ -5805,13 +5829,13 @@ function renderWxAvatarInner(
   externalKind?: ExternalAgentKind
 ): string {
   if (acc?.avatarUrl) {
-    return `<img src="${escapeHtml(acc.avatarUrl)}" alt="" class="wx-avatar-img" draggable="false" />`;
+    return `<span class="wx-avatar-clip"><img src="${escapeHtml(acc.avatarUrl)}" alt="" class="wx-avatar-img" draggable="false" /></span>`;
   }
   const logo =
     (acc ? providerMemberLogo(acc.providerId) : undefined) ?? apiMemberLogo(fallbackName);
   if (logo) {
     const scaleAttr = logo.scale ? ` style="--logo-scale:${logo.scale}"` : "";
-    return `<img src="${escapeHtml(logo.src)}" alt="" class="wx-avatar-img is-logo" draggable="false"${scaleAttr} />`;
+    return `<span class="wx-avatar-clip"><img src="${escapeHtml(logo.src)}" alt="" class="wx-avatar-img is-logo" draggable="false"${scaleAttr} /></span>`;
   }
   const initial =
     Array.from((acc?.alias || fallbackName).trim()).find((ch) => /[\p{L}\p{N}]/u.test(ch))?.toUpperCase() ||
@@ -6196,6 +6220,44 @@ function renderQuotaDetailPanel(
   `;
 }
 
+const CHAT_AT_BOTTOM_PX = 96;
+
+function captureChatScrollState(msgEl: HTMLElement): ChatScrollState {
+  const atBottom =
+    msgEl.scrollHeight - msgEl.scrollTop - msgEl.clientHeight <= CHAT_AT_BOTTOM_PX;
+  let anchorMsgId: string | undefined;
+  let anchorOffset: number | undefined;
+  if (!atBottom) {
+    const box = msgEl.getBoundingClientRect();
+    for (const el of msgEl.querySelectorAll<HTMLElement>(".group-msg[data-msg-id]")) {
+      const r = el.getBoundingClientRect();
+      if (r.bottom > box.top + 1) {
+        anchorMsgId = el.dataset.msgId;
+        anchorOffset = r.top - box.top;
+        break;
+      }
+    }
+  }
+  return { scrollTop: msgEl.scrollTop, atBottom, anchorMsgId, anchorOffset };
+}
+
+function syncChatScrollBottomButton(msgEl: HTMLElement): void {
+  const key = msgEl.dataset.chatScrollKey;
+  if (!key) return;
+  const btn = msgEl.parentElement?.querySelector<HTMLElement>(
+    `[data-chat-scroll-bottom="${CSS.escape(key)}"]`
+  );
+  if (!btn) return;
+  const st = chatScrollStates[key];
+  const show = Boolean(
+    st &&
+      !st.atBottom &&
+      msgEl.scrollHeight - msgEl.clientHeight > CHAT_AT_BOTTOM_PX
+  );
+  btn.hidden = !show;
+  btn.classList.toggle("is-visible", show);
+}
+
 function setChatScrollTopProgrammatically(
   msgEl: HTMLElement,
   targetTop: number,
@@ -6206,11 +6268,29 @@ function setChatScrollTopProgrammatically(
   msgEl.scrollTop = targetTop;
   msgEl.dataset.progScrollExpected = String(msgEl.scrollTop);
   if (key && msgEl.clientHeight > 0) {
+    const prev = chatScrollStates[key];
     chatScrollStates[key] = {
       scrollTop: atBottom ? msgEl.scrollTop : targetTop,
       atBottom,
+      anchorMsgId: atBottom ? undefined : prev?.anchorMsgId,
+      anchorOffset: atBottom ? undefined : prev?.anchorOffset,
     };
   }
+  syncChatScrollBottomButton(msgEl);
+}
+
+// 按锚点恢复：把锚点消息放回记录时的视口偏移，上方内容变高也不漂移。
+function restoreChatScrollAnchor(msgEl: HTMLElement, saved: ChatScrollState): boolean {
+  if (!saved.anchorMsgId) return false;
+  const el = msgEl.querySelector<HTMLElement>(
+    `.group-msg[data-msg-id="${CSS.escape(saved.anchorMsgId)}"]`
+  );
+  if (!el) return false;
+  const box = msgEl.getBoundingClientRect();
+  const r = el.getBoundingClientRect();
+  const target = msgEl.scrollTop + (r.top - box.top) - (saved.anchorOffset ?? 0);
+  setChatScrollTopProgrammatically(msgEl, target, false);
+  return true;
 }
 
 function reconcileChatScrollAfterMediaLoad(imgEl: HTMLElement): void {
@@ -6223,7 +6303,9 @@ function reconcileChatScrollAfterMediaLoad(imgEl: HTMLElement): void {
   if (forceBottom || !saved || saved.atBottom) {
     setChatScrollTopProgrammatically(msgEl, msgEl.scrollHeight, true);
   } else if (msgEl.dataset.userScrolled !== "1") {
-    setChatScrollTopProgrammatically(msgEl, saved.scrollTop, false);
+    if (!restoreChatScrollAnchor(msgEl, saved)) {
+      setChatScrollTopProgrammatically(msgEl, saved.scrollTop, false);
+    }
   }
 }
 
@@ -6231,6 +6313,24 @@ function bindChatMessageScrollTracking(): void {
   document.querySelectorAll<HTMLElement>(".group-messages[data-chat-scroll-key]").forEach((msgEl) => {
     const key = msgEl.dataset.chatScrollKey;
     if (!key) return;
+    // 回到底部悬浮按钮（在消息区外层，局部 innerHTML 更新不会冲掉它）
+    const bottomBtn = msgEl.parentElement?.querySelector<HTMLButtonElement>(
+      `[data-chat-scroll-bottom="${CSS.escape(key)}"]`
+    );
+    if (bottomBtn && bottomBtn.dataset.bound !== "1") {
+      bottomBtn.dataset.bound = "1";
+      bottomBtn.addEventListener("click", () => {
+        forceChatScrollBottomKeys.delete(key);
+        chatScrollStates[key] = { scrollTop: msgEl.scrollHeight, atBottom: true };
+        delete msgEl.dataset.userInteracted;
+        delete msgEl.dataset.userScrolled;
+        msgEl.scrollTo({ top: msgEl.scrollHeight, behavior: "smooth" });
+        syncChatScrollBottomButton(msgEl);
+      });
+    }
+    syncChatScrollBottomButton(msgEl);
+    if (msgEl.dataset.scrollTrackingBound === "1") return;
+    msgEl.dataset.scrollTrackingBound = "1";
     const markUserIntent = () => {
       msgEl.dataset.userInteracted = "1";
     };
@@ -6252,14 +6352,12 @@ function bindChatMessageScrollTracking(): void {
         return;
       }
       msgEl.dataset.userScrolled = "1";
-      const atBottom = msgEl.scrollHeight - msgEl.scrollTop - msgEl.clientHeight <= 96;
-      chatScrollStates[key] = {
-        scrollTop: msgEl.scrollTop,
-        atBottom,
-      };
-      if (!atBottom) {
+      const next = captureChatScrollState(msgEl);
+      chatScrollStates[key] = next;
+      if (!next.atBottom) {
         forceChatScrollBottomKeys.delete(key);
       }
+      syncChatScrollBottomButton(msgEl);
     });
   });
 
@@ -6300,11 +6398,7 @@ function saveChatMessageScrollPositions(): void {
     if (chatScrollStates[key] && msgEl.dataset.userScrolled !== "1") {
       return;
     }
-    const atBottom = msgEl.scrollHeight - msgEl.scrollTop - msgEl.clientHeight <= 96;
-    chatScrollStates[key] = {
-      scrollTop: msgEl.scrollTop,
-      atBottom,
-    };
+    chatScrollStates[key] = captureChatScrollState(msgEl);
   });
 }
 
@@ -6331,9 +6425,10 @@ function restoreChatMessageScrollPositions(): void {
           }
         });
       }
-    } else {
+    } else if (!restoreChatScrollAnchor(msgEl, saved)) {
       setChatScrollTopProgrammatically(msgEl, saved.scrollTop, false);
     }
+    syncChatScrollBottomButton(msgEl);
   });
   if (pendingScrollMessageId) {
     const targetId = pendingScrollMessageId;
@@ -10478,7 +10573,6 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
             ${(() => {
               return renderWxAvatarInner(acc, acc.alias);
             })()}
-            <span class="wx-micro-badge">${renderProviderLogo(prov, "wx-micro-logo")}</span>
             ${unread > 0 ? renderUnreadBadgeHtml(unread) : renderPresencePip(presence)}
           </div>
           <div class="wx-chat-body">
@@ -11738,7 +11832,10 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
       }
       ${cfg.drawerHtml ?? ""}
       ${cueStageError ? `<div class="update-error-box cue-direct-err" role="alert">${escapeHtml(tBackend(cueStageError))}</div>` : ""}
-      <div class="group-messages" data-chat-scroll-key="direct:${escapeHtml(cfg.providerId)}:${escapeHtml(cfg.uuid)}">${renderHistory(page)}${msgsHtml}</div>
+      <div class="group-messages-wrap">
+        <div class="group-messages" data-chat-scroll-key="direct:${escapeHtml(cfg.providerId)}:${escapeHtml(cfg.uuid)}">${renderHistory(page)}${msgsHtml}</div>
+        <button class="chat-scroll-bottom-btn" data-chat-scroll-bottom="direct:${escapeHtml(cfg.providerId)}:${escapeHtml(cfg.uuid)}" type="button" hidden>${tHtml("回到底部")} ↓</button>
+      </div>
       <div class="group-composer cue-direct-composer">
         <input id="direct-file-input" type="file" multiple hidden />
         <div id="direct-slash-menu" class="group-mention-menu slash-menu" hidden></div>
@@ -13076,6 +13173,19 @@ function renderGroupMessagesHtml(
     const k = meta.alias.trim().toLowerCase();
     groupAliasCounts.set(k, (groupAliasCounts.get(k) ?? 0) + 1);
   }
+  const viewState = groupMsgViewState(activeGroup.id);
+  const filterKey =
+    viewState.filter &&
+    activeGroup.members.some((m) => sameAccountKey(m, viewState.filter!))
+      ? viewState.filter
+      : null;
+  // 指挥官回复全显示；其余成员已完成回复默认一行收纳。
+  const commanderKey =
+    (activeGroup.commander &&
+      activeGroup.members.find((m) => sameAccountKey(m, activeGroup.commander!))) ??
+    activeGroup.members.find((m) => m.providerId === "muse") ??
+    activeGroup.members[0] ??
+    null;
   let prevGroupMsgMs: number | null = null;
   return renderHistory(page) + (activeGroup.messages.length === 0
     ? `
@@ -13093,6 +13203,14 @@ function renderGroupMessagesHtml(
       `
       : page.messages
           .map((msg: GroupChatMessage) => {
+            // 成员筛选：只显示该成员回复 + 用户消息
+            if (
+              filterKey &&
+              msg.role !== "user" &&
+              !(msg.sender && sameAccountKey(msg.sender, filterKey))
+            ) {
+              return "";
+            }
             const showTimeDivider = shouldShowChatTimeDivider(prevGroupMsgMs, msg.createdAtMs);
             prevGroupMsgMs = msg.createdAtMs;
             const timeDividerHtml = showTimeDivider
@@ -13229,6 +13347,27 @@ function renderGroupMessagesHtml(
                         ? `<div class="group-msg-pending"><span class="fleet-typing-dots" aria-hidden="true"><i></i><i></i><i></i></span>${tHtml("正在输入回复内容…")}</div>`
                         : "";
 
+            // 一行收纳：非指挥官成员已完成回复默认只露一行纯文本预览；
+            // 流式/排队/错误/待授权/需登录、带媒体或笔记动作的一律全显示。
+            const plainText = displayGroupContent.replace(/\s+/g, " ").trim();
+            const isCommanderMsg = Boolean(
+              senderKey && commanderKey && sameAccountKey(senderKey, commanderKey)
+            );
+            const collapsible =
+              msg.status === "done" &&
+              !isCommanderMsg &&
+              mediaItems.length === 0 &&
+              !hasNoteActions &&
+              (plainText.length > 72 || displayGroupContent.includes("\n"));
+            const msgExpanded = !collapsible || isGroupMsgExpanded(viewState, msg.id);
+            const toggleExpandBtn = collapsible
+              ? `<button class="group-msg-expand-btn" data-group-msg-toggle-expand="${escapeHtml(msg.id)}" data-group-id="${escapeHtml(activeGroup.id)}" type="button" aria-expanded="${msgExpanded}">${msgExpanded ? tHtml("收起") : tHtml("展开全文")}</button>`
+              : "";
+            const displayBody =
+              collapsible && !msgExpanded
+                ? `<div class="group-msg-collapsed"><span class="group-msg-preview-line">${escapeHtml(plainText.replace(/^[#>\-*+\s]+/, "").slice(0, 180))}</span>${toggleExpandBtn}</div>`
+                : `${bodyContent}${toggleExpandBtn}`;
+
             const canSyncReply = Boolean(
               senderKey &&
                 !meta?.isExternal &&
@@ -13326,7 +13465,7 @@ function renderGroupMessagesHtml(
                     ${statusPill}
                   </div>
                   <div class="group-bubble assistant ${msg.status === "needs_auth" || msg.status === "waiting_approval" ? "needs-auth" : msg.status === "error" ? "has-error" : ""}">
-                    ${bodyContent}
+                    ${displayBody}
                     ${noteActionsHtml}
                     ${groupApprovalCard}
                     ${authCard}
@@ -13334,7 +13473,7 @@ function renderGroupMessagesHtml(
                       ${canContinueCommander ? `<button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}" data-continue-commander type="button">${tHtml("继续指挥")}</button>` : ""}
                       ${canSummarizeAgain ? `<button class="mini-btn" data-retry-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("重新汇总")}</button>` : ""}
                     </div>` : ""}
-                    ${pinHoverAction}
+                    ${collapsible && !msgExpanded ? "" : pinHoverAction}
                   </div>
                 </div>
               </div>
@@ -13486,6 +13625,34 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
           ? `@${resolveMemberMeta(state, selectedTargets[0]).alias}`
           : t("{0}(自动)", selectedAutoChannels[0].label)
         : t("已选 {0} 项", selectedTargets.length + selectedAutoChannels.length);
+  const groupViewState = groupMsgViewState(activeGroup.id);
+  const activeFilterEntry = groupViewState.filter
+    ? memberEntries.find((m) => sameAccountKey(m.key, groupViewState.filter!))
+    : undefined;
+  const groupFilterBarHtml = `
+    <div class="group-filter-bar">
+      ${
+        !isMobile
+          ? `<div class="group-filter-chips">${memberEntries
+              .map((m) => {
+                const isActive = Boolean(
+                  groupViewState.filter && sameAccountKey(m.key, groupViewState.filter)
+                );
+                return `<button class="group-filter-chip ${isActive ? "active" : ""}" data-group-filter-provider="${escapeHtml(m.key.providerId)}" data-group-filter-uuid="${escapeHtml(m.key.uuid)}" data-group-id="${escapeHtml(activeGroup.id)}" type="button" aria-pressed="${isActive}" title="${isActive ? tHtml("再点取消筛选，显示全部成员") : t("只看「{0}」的回复", escapeHtml(m.alias))}">${renderMemberAvatarNode(state, m.acc, m.alias, "mini", m.ext?.kind)}<span>${escapeHtml(m.alias)}</span></button>`;
+              })
+              .join("")}</div>`
+          : ""
+      }
+      <div class="group-filter-actions">
+        ${
+          activeFilterEntry
+            ? `<span class="group-filter-status">${tHtml("只看「{0}」的回复", escapeHtml(activeFilterEntry.alias))}</span><button class="group-filter-restore-btn" data-group-filter-clear="1" data-group-id="${escapeHtml(activeGroup.id)}" type="button">${tHtml("显示全部成员")}</button>`
+            : ""
+        }
+        <button class="group-filter-expand-btn" data-group-expand-all="1" data-group-id="${escapeHtml(activeGroup.id)}" type="button" aria-pressed="${groupViewState.expandAll}">${groupViewState.expandAll ? tHtml("全部收起") : tHtml("全部展开")}</button>
+      </div>
+    </div>
+  `;
   const desktopTargetChipsHtml = targetCategories
     .map((cat) => {
       const allCatSelected =
@@ -13608,7 +13775,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
       </div>
       <div class="fleet-member-strip">
         ${memberEntries.map((m) => `
-          <button class="fleet-member-strip-item ${m.loggedOut || m.isNeedsAuth ? "is-offline" : ""}" ${m.isExternal ? `data-open-ext-agent-id="${escapeHtml(m.key.uuid)}"` : `data-jump-provider="${escapeHtml(m.key.providerId)}" data-jump-uuid="${escapeHtml(m.key.uuid)}"`} type="button" title="${escapeHtml(m.alias)}">
+          <button class="fleet-member-strip-item ${m.loggedOut || m.isNeedsAuth ? "is-offline" : ""} ${groupViewState.filter && sameAccountKey(m.key, groupViewState.filter) ? "is-filter-active" : ""}" data-group-filter-provider="${escapeHtml(m.key.providerId)}" data-group-filter-uuid="${escapeHtml(m.key.uuid)}" data-group-id="${escapeHtml(activeGroup.id)}" type="button" aria-pressed="${Boolean(groupViewState.filter && sameAccountKey(m.key, groupViewState.filter))}" title="${groupViewState.filter && sameAccountKey(m.key, groupViewState.filter) ? tHtml("再点取消筛选，显示全部成员") : t("只看「{0}」的回复", escapeHtml(m.alias))}">
             <span class="fleet-member-strip-avatar">${renderMemberAvatarNode(state, m.acc, m.alias, "fleet-strip-avatar", m.ext?.kind)}<span class="fleet-online-dot ${m.loggedOut || m.isNeedsAuth ? "offline" : m.isBusy ? "busy" : "online"}"></span></span>
             <span class="fleet-member-strip-name">${escapeHtml(m.alias)}</span>
           </button>`).join("")}
@@ -13697,7 +13864,11 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
             </div>`
           : ""
       }
-      <div class="group-messages" data-chat-scroll-key="group:${escapeHtml(activeGroup.id)}">${msgsHtml}</div>
+      ${groupFilterBarHtml}
+      <div class="group-messages-wrap">
+        <div class="group-messages" data-chat-scroll-key="group:${escapeHtml(activeGroup.id)}">${msgsHtml}</div>
+        <button class="chat-scroll-bottom-btn" data-chat-scroll-bottom="group:${escapeHtml(activeGroup.id)}" type="button" hidden>${tHtml("回到底部")} ↓</button>
+      </div>
       <div class="group-composer ${!isMobile ? "wx-group-composer" : ""}">
         ${
           !isMobile
@@ -13888,6 +14059,9 @@ let preservedIdsMerged = false;
 function render(): void {
   const root = document.querySelector<HTMLElement>("#app");
   if (!root || !snapshot) return;
+  // 点进/切换到正在看的会话立刻清未读（群聊、移动端 cue-auth 单聊 modal、
+  // 桌面单聊都在 clearUnreadForActiveSelection 里判定；停在列表时不清）。
+  clearUnreadForActiveSelection(snapshot);
   const sameModal = modal.kind !== "none" && modal.kind === lastRenderedModalKind;
   saveScrollPosition(sameModal);
 
@@ -14109,10 +14283,83 @@ function render(): void {
 
 let suppressMobileRowClickUntilMs = 0;
 
+// 一行收纳 / 成员筛选 / 全部展开的点击绑定。完整渲染（bindEvents，document 范围）
+  // 与流式局部更新（bindGroupMessageRegionEvents，消息区范围）共用；dataset 守卫防重复绑。
+function bindGroupMsgViewControls(scopeRoot: ParentNode): void {
+  const bindOnce = (btn: HTMLElement, handler: () => void) => {
+    if (btn.dataset.viewBound === "1") return;
+    btn.dataset.viewBound = "1";
+    btn.addEventListener("click", handler);
+  };
+  scopeRoot
+    .querySelectorAll<HTMLButtonElement>("[data-group-msg-toggle-expand]")
+    .forEach((btn) => {
+      bindOnce(btn, () => {
+        const gid = btn.dataset.groupId;
+        const msgId = btn.dataset.groupMsgToggleExpand;
+        if (!gid || !msgId) return;
+        const vs = groupMsgViewState(gid);
+        if (isGroupMsgExpanded(vs, msgId)) {
+          vs.collapsedIds.add(msgId);
+          vs.expandedIds.delete(msgId);
+        } else {
+          vs.expandedIds.add(msgId);
+          vs.collapsedIds.delete(msgId);
+        }
+        rerenderPreservingScroll();
+      });
+    });
+  scopeRoot
+    .querySelectorAll<HTMLButtonElement>("[data-group-filter-provider]")
+    .forEach((btn) => {
+      bindOnce(btn, () => {
+        const gid = btn.dataset.groupId;
+        const pid = btn.dataset.groupFilterProvider as ProviderId | undefined;
+        const uuid = btn.dataset.groupFilterUuid;
+        if (!gid || !pid || !uuid) return;
+        const vs = groupMsgViewState(gid);
+        vs.filter =
+          vs.filter && sameAccountKey(vs.filter, { providerId: pid, uuid })
+            ? null
+            : { providerId: pid, uuid };
+        rerenderPreservingScroll();
+      });
+    });
+  scopeRoot
+    .querySelectorAll<HTMLButtonElement>("[data-group-filter-clear]")
+    .forEach((btn) => {
+      bindOnce(btn, () => {
+        const gid = btn.dataset.groupId;
+        if (!gid) return;
+        groupMsgViewState(gid).filter = null;
+        rerenderPreservingScroll();
+      });
+    });
+  scopeRoot
+    .querySelectorAll<HTMLButtonElement>("[data-group-expand-all]")
+    .forEach((btn) => {
+      bindOnce(btn, () => {
+        const gid = btn.dataset.groupId;
+        if (!gid) return;
+        const vs = groupMsgViewState(gid);
+        if (vs.expandAll) {
+          vs.expandAll = false;
+          vs.expandedIds.clear();
+          vs.collapsedIds.clear();
+        } else {
+          vs.expandAll = true;
+          vs.collapsedIds.clear();
+        }
+        rerenderPreservingScroll();
+      });
+    });
+}
+
 function bindGroupMessageRegionEvents(
   state: ManagerSnapshot,
   scopeRoot: ParentNode
 ): void {
+  bindGroupMsgViewControls(scopeRoot);
   scopeRoot.querySelectorAll<HTMLElement>("[data-open-ext-agent-id]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       if (modal.kind !== "none") return;
@@ -23065,6 +23312,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     }
   }
 
+  bindGroupMsgViewControls(document);
   bindChatMessageScrollTracking();
 }
 
@@ -23308,14 +23556,19 @@ async function bootstrap(): Promise<void> {
         viewMode === "provider" &&
         snapshot.activeAccount?.providerId === p.providerId &&
         snapshot.activeAccount?.uuid === p.accountUuid &&
-        (!isMobilePlatform(snapshot.platform) || modal.kind === "cue-auth")
+        (!isMobilePlatform(snapshot.platform) ||
+          (modal.kind === "cue-auth" &&
+            modal.providerId === p.providerId &&
+            modal.uuid === p.accountUuid))
     );
     if (p.kind !== "test") {
+      // 正在看的会话来新消息不加未读，不依赖窗口焦点（移动端 windowFocused
+      // 可能误报 false，导致看完返回列表仍冒红角标）。
       const shouldAddUnread =
         p.kind === "group"
-          ? !(isFocused && viewingSameGroup)
+          ? !viewingSameGroup
           : p.kind === "direct" || p.kind === "alert"
-            ? !(isFocused && viewingSameDirect)
+            ? !viewingSameDirect
             : false;
       if (shouldAddUnread) {
         if (p.kind === "group" && p.groupId) {

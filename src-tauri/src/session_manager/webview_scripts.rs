@@ -2516,6 +2516,67 @@ pub(super) fn build_new_chat_click_js(adapter: &SiteAdapterConfig) -> String {
     .replace("__ADAPTER__", &adapter_json)
 }
 
+/// Mobile first-group-turn guard: a web member with no bound group thread
+/// must start a brand-new conversation, never write into whatever chat
+/// the site restored (the user's daily conversation). Returns
+/// {state:"fresh"|"clicked"|"navigated"|"on_thread", url}.
+pub(super) fn build_prepare_fresh_thread_js(
+  adapter: &SiteAdapterConfig,
+  new_chat_url: Option<&str>,
+) -> String {
+  let adapter_json = serde_json::to_string(adapter).unwrap_or_else(|_| "{}".to_string());
+  let url_json = serde_json::to_string(&new_chat_url).unwrap_or_else(|_| "null".to_string());
+  r#"(() => {
+  try {
+    const adapter = __ADAPTER__;
+    const newChatUrl = __NEW_CHAT_URL__;
+    const href = location.href || '';
+    const path = (location.pathname || '') + (location.search || '');
+    const onThread = /\/(c|chat|app|s|dots|conversation|thread)\/[A-Za-z0-9_-]{4,}/.test(path)
+      || /[?&](sessionId|cid|conversation_id|chat_id)=[^&]{4,}/.test(path);
+    if (!onThread) {
+      return JSON.stringify({ state: 'fresh', url: href });
+    }
+    const visible = (el) => {
+      if (!el || !el.isConnected || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+      const r = el.getBoundingClientRect();
+      return r.width >= 8 && r.height >= 8;
+    };
+    const sels = Array.isArray(adapter.newChatSelectors) ? adapter.newChatSelectors : [];
+    for (const sel of sels) {
+      if (!sel) continue;
+      let nodes = [];
+      try { nodes = Array.from(document.querySelectorAll(sel)); } catch (_) { continue; }
+      for (const el of nodes) {
+        if (!visible(el)) continue;
+        const label = ((el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || '') + '').trim();
+        if (/dots/i.test(sel) && !/new|新建|新对话/i.test(label)) continue;
+        el.click();
+        return JSON.stringify({ state: 'clicked', url: href });
+      }
+    }
+    const labelRe = /^(新对话|新建对话|新建|开启新对话|新聊天|new chat|new conversation|start new chat)$/i;
+    for (const el of document.querySelectorAll('button, a, [role="button"], [role="link"]')) {
+      if (!visible(el)) continue;
+      const label = ((el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || '') + '').replace(/\s+/g, ' ').trim();
+      if (labelRe.test(label)) {
+        el.click();
+        return JSON.stringify({ state: 'clicked', url: href });
+      }
+    }
+    if (newChatUrl && href !== newChatUrl) {
+      location.assign(newChatUrl);
+      return JSON.stringify({ state: 'navigated', url: href });
+    }
+    return JSON.stringify({ state: 'on_thread', url: href });
+  } catch (err) {
+    return JSON.stringify({ state: 'error', error: String(err) });
+  }
+})()"#
+    .replace("__ADAPTER__", &adapter_json)
+    .replace("__NEW_CHAT_URL__", &url_json)
+}
+
 #[cfg(desktop)]
 pub(super) fn build_group_attach_file_js(adapter: &SiteAdapterConfig, attachment: &GroupAttachment) -> String {
   let adapter_json = serde_json::to_string(adapter).unwrap_or_else(|_| "{}".to_string());
@@ -3557,6 +3618,13 @@ pub(super) fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, pro
     const dispatchEnter = () => {
       try {
         composer.focus();
+        // ProseMirror/React editors often ignore synthetic keydown alone;
+        // beforeinput insertParagraph is the editing command they listen to.
+        try {
+          composer.dispatchEvent(new InputEvent('beforeinput', {
+            bubbles: true, cancelable: true, inputType: 'insertParagraph',
+          }));
+        } catch (_) {}
         ['keydown', 'keypress', 'keyup'].forEach((evType) => {
           composer.dispatchEvent(new KeyboardEvent(evType, {
             key: 'Enter',
@@ -3570,34 +3638,100 @@ pub(super) fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, pro
       } catch (_) {}
     };
 
-    let submitClicked = false;
+    // Verified submit: a synthetic Enter is not trusted (isTrusted=false)
+    // and ChatGPT's editor ignores it, which left the prompt sitting in
+    // the composer forever when preferEnterSubmit short-circuited here.
+    // Cycle strategies until the composer actually clears (sent) or a
+    // stop/generating control appears; never assume one attempt worked.
+    const composerText = () => ((composer.value ?? composer.innerText ?? composer.textContent ?? '') + '').trim();
+    const promptNorm = promptText.replace(/\s+/g, ' ').trim();
+    let sawFilledComposer = composerText().length > 0;
+    const looksSent = () => {
+      const now = composerText();
+      if (sawFilledComposer && now.length === 0) return true;
+      if (now.length > 0 && !promptNorm.includes(now.replace(/\s+/g, ' ').slice(0, 40)) && now.length < promptNorm.length * 0.5) return true;
+      const stopSels = Array.isArray(adapter.stopButtonSelectors) ? adapter.stopButtonSelectors : [];
+      for (const sel of stopSels) {
+        try {
+          for (const b of document.querySelectorAll(sel)) {
+            if (isVisibleEl(b, 16, 16)) return true;
+          }
+        } catch (_) {}
+      }
+      return false;
+    };
+    const clickSendBtn = (allowSvgFallback) => {
+      const sendBtn = findSendBtn(allowSvgFallback);
+      if (!sendBtn || sendBtn.disabled || sendBtn.getAttribute('aria-disabled') === 'true') return false;
+      try {
+        composer.focus();
+        const r = sendBtn.getBoundingClientRect();
+        const cx = r.left + r.width / 2;
+        const cy = r.top + r.height / 2;
+        for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) {
+          try {
+            sendBtn.dispatchEvent(new PointerEvent(type, {
+              bubbles: true, cancelable: true, clientX: cx, clientY: cy, pointerId: 1, isPrimary: true,
+            }));
+          } catch (_) {
+            try { sendBtn.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, clientX: cx, clientY: cy })); } catch (_) {}
+          }
+        }
+        sendBtn.click();
+        return true;
+      } catch (_) {
+        return false;
+      }
+    };
+    const submitForm = () => {
+      try {
+        const form = composer.closest('form');
+        if (!form) return false;
+        if (typeof form.requestSubmit === 'function') {
+          const btn = findSendBtn(true);
+          if (btn && btn.getAttribute('type') === 'submit') form.requestSubmit(btn);
+          else form.requestSubmit();
+          return true;
+        }
+        form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+        return true;
+      } catch (_) {
+        return false;
+      }
+    };
+
+    let submitDone = false;
     const trySubmit = (attempt) => {
       try {
-        if (submitClicked) return;
-        if (adapter.preferEnterSubmit && attempt === 0) {
-          submitClicked = true;
+        if (submitDone) return;
+        if (composerText().length > 0) sawFilledComposer = true;
+        if (attempt > 0 && looksSent()) {
+          submitDone = true;
+          jobRec.submitConfirmedAt = Date.now();
+          return;
+        }
+        // If hydration wiped the fill before anything was sent, refill.
+        if (attempt > 0 && composerText().length === 0 && !looksSent()) {
+          try { composer.focus(); syncInputValue(); } catch (_) {}
+        }
+        const phase = attempt % 4;
+        if (adapter.preferEnterSubmit && phase === 0) {
           dispatchEnter();
+        } else if (phase === 1 || phase === 2) {
+          if (!clickSendBtn(attempt >= 6)) dispatchEnter();
+        } else if (phase === 3) {
+          if (!submitForm()) clickSendBtn(true);
+        } else {
+          dispatchEnter();
+        }
+        if (attempt < 40) {
+          // Longer gap after a click/form submit so a slow send is not
+          // double-submitted before the composer clears.
+          const delay = (phase === 1 || phase === 2 || phase === 3) ? 1400 : 500;
+          setTimeout(() => trySubmit(attempt + 1), delay);
           return;
         }
-        const sendBtn = findSendBtn(attempt >= 4);
-        if (sendBtn && !sendBtn.disabled && sendBtn.getAttribute('aria-disabled') !== 'true') {
-          submitClicked = true;
-          composer.focus();
-          sendBtn.click();
-          return;
-        }
-        if ((attempt === 10 || attempt === 20) && (composer.value || composer.innerText || '').trim() === promptText.trim()) {
-          try {
-            composer.focus();
-            syncInputValue();
-          } catch (_) {}
-        }
-        if (attempt < 50) {
-          setTimeout(() => trySubmit(attempt + 1), 100);
-          return;
-        }
-        submitClicked = true;
-        dispatchEnter();
+        submitDone = true;
       } catch (_) {}
     };
 
