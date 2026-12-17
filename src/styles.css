@@ -14361,3 +14361,93 @@ body.wx-col-resizing * {
   background: linear-gradient(135deg, #2f7bff, #7b3fe4);
   box-shadow: 0 8px 20px rgba(80,80,220,.28);
 }
+
+/* ===== 比例调整（老大真机反馈：整体偏大）=====
+   基准 402pt 宽：标题30 / 卡片紧凑 / 头像50 / 导航胶囊高64 / 群聊头像46。
+   固定高度与 aspect-ratio 防图片/额度条加载时布局跳动。 */
+.wx-mobile .fleet-home-header, .wx-mobile .wx-mob-header:not(.fleet-home-header) { padding: 10px 18px 2px; }
+.wx-mobile .fleet-home-title,
+.wx-mobile .wx-mob-header:not(.fleet-home-header) .mobile-im-title { font-size: 30px; }
+.wx-mobile .fleet-home-subtitle { font-size: 12.5px; }
+.wx-mobile .mobile-plus-btn { width: 38px; height: 38px; }
+.wx-mobile .wx-mob-search-bar { height: 40px; margin: 8px 18px 10px; border-radius: 12px; }
+.wx-mobile .mobile-search-input { font-size: 15px; }
+.wx-chat-filter-bar.is-mobile { padding: 0 18px 10px; gap: 7px; }
+.wx-chat-filter-bar.is-mobile .wx-chat-filter-pill { height: 32px; padding: 0 15px; font-size: 13.5px; }
+.wx-chat-filter-bar.is-mobile .wx-chat-filter-config-btn { width: 32px; height: 32px; }
+.wx-mobile .wx-mob-chat-list, .wx-mobile .qq-group-list { padding-left: 18px; padding-right: 18px; gap: 10px; }
+.wx-mobile .wx-mob-chat-row { border-radius: 20px; padding: 12px 14px; gap: 12px; align-items: center; }
+.wx-mobile .wx-mob-chat-row .wx-chat-avatar {
+  width: 50px; height: 50px; min-width: 50px; aspect-ratio: 1; flex: 0 0 50px; font-size: 18px;
+}
+.wx-mobile .wx-mob-chat-row .wx-chat-avatar .wx-avatar-img,
+.wx-mobile .fleet-strip-avatar img, .wx-mobile .group-msg.assistant .avatar-photo { display: block; }
+.wx-mobile .wx-presence-dot { width: 13px; height: 13px; }
+.wx-mobile .wx-micro-badge { width: 19px; height: 19px; }
+.wx-mobile .wx-micro-logo { width: 14px; height: 14px; }
+.wx-mobile .wx-chat-body { gap: 2px; }
+.wx-mobile .wx-mob-chat-row .wx-chat-name { font-size: 16px; }
+.wx-mobile .wx-mob-chat-row .wx-chat-preview {
+  font-size: 13px; line-height: 1.35; min-height: 18px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.wx-mobile .wx-quota-strip { margin-top: 5px; min-height: 16px; }
+.wx-mobile .wx-quota-bar { height: 5px; }
+.wx-mobile .wx-quota-text, .wx-mobile .wx-quota-reset { font-size: 11.5px; }
+/* 导航胶囊总高 64 */
+.wx-mobile .mobile-bottom-nav { height: 64px; padding: 6px; left: 18px; right: 18px; }
+.wx-mobile .mobile-nav-item { padding: 4px 2px 3px; gap: 0; justify-content: center; }
+.wx-mobile .mobile-nav-icon { height: 22px; }
+.wx-mobile .mobile-nav-icon svg { width: 22px; height: 22px; }
+.wx-mobile .mobile-nav-label { font-size: 10.5px; line-height: 1.2; }
+.wx-mobile .mobile-im-scroll, .wx-mobile .me-scroll-content,
+.wx-mobile .qq-group-list { padding-bottom: calc(92px + env(safe-area-inset-bottom, 0px)); }
+/* 群聊 */
+.wx-mobile .wx-mob-group-header, .wx-mobile .wx-mob-chat-header { padding: 6px 14px 8px; }
+.wx-mobile .wx-mob-group-top-row { min-height: 40px; }
+.wx-mobile .wx-mob-group-title { font-size: 16px; }
+.wx-mobile .fleet-group-subtitle { font-size: 11.5px; }
+.wx-mobile .mobile-chat-back-btn, .wx-mobile .wx-hdr-btn { width: 36px; height: 36px; }
+.wx-mobile .fleet-member-strip { gap: 14px; padding: 8px 2px 2px; }
+.wx-mobile .fleet-member-strip-item { gap: 3px; max-width: 56px; }
+.wx-mobile .fleet-strip-avatar, .wx-mobile .fleet-add-circle {
+  width: 46px; height: 46px; aspect-ratio: 1; flex: 0 0 46px; font-size: 16px;
+}
+.wx-mobile .fleet-online-dot { width: 12px; height: 12px; }
+.wx-mobile .fleet-member-strip-name { font-size: 11px; max-width: 56px; }
+.wx-mobile .group-messages { padding: 14px 14px 18px; }
+.wx-mobile .group-msg { margin-bottom: 14px; }
+.wx-mobile .group-msg.user .group-bubble { padding: 10px 14px; font-size: 15px; border-radius: 20px; border-bottom-right-radius: 7px; }
+.wx-mobile .group-msg.assistant .group-bubble { padding: 10px 14px; font-size: 15px; line-height: 1.55; border-radius: 20px; border-bottom-left-radius: 7px; }
+.wx-mobile .group-msg.assistant .avatar, .wx-mobile .chat-user-avatar {
+  width: 34px; height: 34px; min-width: 34px; aspect-ratio: 1; flex: 0 0 34px; font-size: 14px;
+}
+.wx-mobile .group-msg-name { font-size: 13.5px; }
+/* 控制面板紧凑 */
+.wx-mobile .group-workflow-bar { border-radius: 20px; padding: 10px; gap: 8px; margin-bottom: 8px; }
+.wx-mobile .workflow-mode-card { padding: 7px 8px; }
+.wx-mobile .workflow-mode-title { font-size: 14px; }
+.wx-mobile .workflow-mode-desc { font-size: 10.5px; }
+.wx-mobile .workflow-label { font-size: 13px; }
+.wx-mobile .workflow-commander-chip, .wx-mobile .group-target-chip {
+  font-size: 12.5px; padding: 5px 11px;
+}
+.wx-mobile .workflow-hop-btn { min-width: 40px; height: 30px; font-size: 12.5px; padding: 0 10px; }
+.wx-mobile .quick-followup-chip { font-size: 12.5px; padding: 6px 12px; }
+/* 输入栏：按钮收小，输入框不再被挤 */
+.wx-mobile .group-composer { padding: 6px 12px calc(env(safe-area-inset-bottom, 0px) + 10px); }
+.wx-mobile .composer-input-box { min-height: 46px; padding: 3px 5px 3px 14px; }
+.wx-mobile .composer-input-box .group-chat-input { font-size: 16px; min-height: 36px; padding-top: 7px; padding-bottom: 7px; }
+.wx-mobile .group-send-btn, .wx-mobile .group-send-btn.primary {
+  min-width: 56px; height: 38px; padding: 0 14px; font-size: 14.5px;
+}
+.wx-mobile .group-composer .composer-tool-btn,
+.wx-mobile .group-composer .group-tool-btn { width: 34px; height: 34px; min-width: 34px; }
+/* 添加成员 / 我页 */
+.wx-mobile .mobile-quick-menu { border-radius: 22px; padding: 10px; gap: 7px; }
+.wx-mobile .mobile-quick-item { border-radius: 15px; padding: 11px 12px; font-size: 14px; }
+.wx-mobile .me-scroll-content { padding-left: 18px; padding-right: 18px; gap: 12px; }
+.wx-mobile .me-profile-card, .wx-mobile .me-section, .wx-mobile .qq-section { border-radius: 20px; }
+.wx-mobile .me-cell { padding: 13px 16px; }
+.wx-mobile .group-composer .direct-attach-btn { width: 34px; height: 34px; min-width: 34px; flex: 0 0 34px; }
+.wx-mobile .composer-input-box { gap: 4px; }
