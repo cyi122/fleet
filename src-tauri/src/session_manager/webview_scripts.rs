@@ -3094,6 +3094,31 @@ pub(super) fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, pro
       return JSON.stringify({ ok: false, status: 'needs_auth', error: '检测到页面授权确认，请前往该账号页面点击允许' });
     }
 
+    const detectUsageLimit = () => {
+      const classify = (txt) => {
+        const t = String(txt || '').replace(/\s+/g, ' ').trim();
+        if (!t || t.length > 600) return null;
+        let kind = '';
+        if (/image|图片|图像|生图|绘图/i.test(t) && /limit|上限|用完|耗尽|次数|额度|quota/i.test(t)) kind = 'image';
+        else if (/context|上下文|conversation (is )?too long|对话过长|消息过长|maximum length|token limit/i.test(t)) kind = 'context';
+        else if (/rate limit|too many requests|请求过于频繁|发送太频繁|稍后再试|try again (later|in)/i.test(t)) kind = 'rate';
+        else if (/daily|today|今日|今天|每天|每日/i.test(t) && /limit|上限|用完|耗尽|次数|额度|quota/i.test(t)) kind = 'daily';
+        else if (/usage limit|message limit|reached (the|your).*limit|额度已|已达上限|次数已达|用量已达|quota (exceeded|exhausted)|upgrade to (plus|pro)/i.test(t)) kind = 'message';
+        return kind ? { kind, detail: t.slice(0, 240) } : null;
+      };
+      const boxes = document.querySelectorAll('[role="dialog"], [role="alertdialog"], [role="alert"], [role="status"], [aria-live], [class*="toast" i], [class*="banner" i], [class*="notice" i], [class*="limit" i]');
+      for (const box of boxes) {
+        if (!isVisibleEl(box, 80, 24)) continue;
+        const hit = classify(box.innerText || '');
+        if (hit) return hit;
+      }
+      return null;
+    };
+    const limitHit = detectUsageLimit();
+    if (limitHit) {
+      return JSON.stringify({ ok: false, status: 'usage_limit', limitKind: limitHit.kind, error: limitHit.detail });
+    }
+
     const loginInputs = document.querySelectorAll('input[type="password"], input[type="email"]');
     let hasLoginForm = false;
     for (const inp of loginInputs) {
@@ -3808,9 +3833,36 @@ pub(super) fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> 
         return JSON.stringify({ state: 'streaming', text: job.lastText || '' });
       }
     }
+
+    const detectUsageLimit = () => {
+      const classify = (txt) => {
+        const t = String(txt || '').replace(/\s+/g, ' ').trim();
+        if (!t || t.length > 600) return null;
+        let kind = '';
+        if (/image|图片|图像|生图|绘图/i.test(t) && /limit|上限|用完|耗尽|次数|额度|quota/i.test(t)) kind = 'image';
+        else if (/context|上下文|conversation (is )?too long|对话过长|消息过长|maximum length|token limit/i.test(t)) kind = 'context';
+        else if (/rate limit|too many requests|请求过于频繁|发送太频繁|稍后再试|try again (later|in)/i.test(t)) kind = 'rate';
+        else if (/daily|today|今日|今天|每天|每日/i.test(t) && /limit|上限|用完|耗尽|次数|额度|quota/i.test(t)) kind = 'daily';
+        else if (/usage limit|message limit|reached (the|your).*limit|额度已|已达上限|次数已达|用量已达|quota (exceeded|exhausted)|upgrade to (plus|pro)/i.test(t)) kind = 'message';
+        return kind ? { kind, detail: t.slice(0, 240) } : null;
+      };
+      const boxes = document.querySelectorAll('[role="dialog"], [role="alertdialog"], [role="alert"], [role="status"], [aria-live], [class*="toast" i], [class*="banner" i], [class*="notice" i], [class*="limit" i]');
+      for (const box of boxes) {
+        if (!isVisibleEl(box, 80, 24)) continue;
+        const hit = classify(box.innerText || '');
+        if (hit) return hit;
+      }
+      return null;
+    };
     const authPrompt = findAuthPrompt();
     if (authPrompt) {
       return JSON.stringify({ state: 'waiting_approval', text: job.lastText || '', approval: authPrompt });
+    }
+    const cleanupJobEarly = () => { try { if (job.observer) job.observer.disconnect(); } catch (_) {} delete window.__maamGroupJobs[jobId]; };
+    const limitHit = detectUsageLimit();
+    if (limitHit && !domGenerating) {
+      cleanupJobEarly();
+      return JSON.stringify({ state: 'usage_limit', text: job.lastText || '', limitKind: limitHit.kind, error: limitHit.detail });
     }
     const composerVal = activeComposer
       ? (activeComposer.value || activeComposer.innerText || '').trim()
@@ -4355,6 +4407,15 @@ pub(super) fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> 
       job.lastChangedAt = now;
     }
 
+    if (job.lastText && job.lastText.length <= 300 && !isGenerating) {
+      const t = job.lastText;
+      const strongLimit = /usage limit|message limit|reached (the|your).*limit|额度已|已达上限|次数已达|用量已达|quota (exceeded|exhausted)|image.*limit|图片.*(上限|用完)|context.*(limit|too long)|上下文.*(上限|过长)|对话过长/i.test(t);
+      if (strongLimit) {
+        const kind = /image|图片|图像|生图/i.test(t) ? 'image' : /context|上下文|对话过长/i.test(t) ? 'context' : /daily|today|今日|今天|每日/i.test(t) ? 'daily' : 'message';
+        cleanupJob();
+        return JSON.stringify({ state: 'usage_limit', text: '', limitKind: kind, error: t.slice(0, 240) });
+      }
+    }
     const stableMs = now - (job.lastChangedAt || job.startedAt);
     const elapsedMs = now - job.startedAt;
     const recentDomMut = Boolean(job.lastDomMutAt && (now - job.lastDomMutAt) < (isAsyncAgent ? 2500 : 1200));
@@ -4488,8 +4549,9 @@ pub(super) fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> 
       const msg = (fatalChatNet.status === 401 || fatalChatNet.status === 403)
         ? ('目标站点鉴权失效（HTTP ' + fatalChatNet.status + '），请前往该账号页面重新登录')
         : fatalChatNet.status === 429
-          ? '触发目标站点限流（HTTP 429），请稍后点击重试'
+          ? 'rate_limit_429'
           : ('目标接口报错（HTTP ' + fatalChatNet.status + (fatalChatNet.errorSnippet ? '：' + fatalChatNet.errorSnippet : '') + '）');
+      if (msg === 'rate_limit_429') return JSON.stringify({ state: 'usage_limit', text: '', limitKind: 'rate', error: 'HTTP 429' });
       return JSON.stringify({ state: 'error', text: '', error: msg });
     }
 

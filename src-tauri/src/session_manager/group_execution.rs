@@ -1,5 +1,27 @@
 use super::*;
 
+
+pub(super) fn usage_limit_notice(member_label: &str, kind: &str, detail: &str) -> String {
+  let what = match kind {
+    "image" => "图片生成额度已达上限",
+    "context" => "上下文/对话长度已达上限",
+    "rate" => "请求过于频繁，被站点限流",
+    "daily" => "今日使用额度已达上限",
+    _ => "消息额度已达上限",
+  };
+  let advice = if kind == "context" {
+    "建议新开群聊或换指挥官继续；原对话太长时等恢复也没用"
+  } else {
+    "建议换指挥官/换成员继续，或等额度恢复后再试"
+  };
+  let detail = detail.trim();
+  if detail.is_empty() || detail == "HTTP 429" {
+    format!("「{member_label}」{what}。{advice}。")
+  } else {
+    format!("「{member_label}」{what}。{advice}。（站点提示：{detail}）")
+  }
+}
+
 impl SessionManager {
   #[allow(clippy::too_many_arguments)]
   pub(super) async fn try_protocol_member_turn(
@@ -1823,15 +1845,25 @@ impl SessionManager {
       }
       if let Some(send_res) = send_res_opt.filter(|result| result.get("ok").and_then(|v| v.as_bool()) != Some(true)) {
         let status_str = send_res.get("status").and_then(|v| v.as_str()).unwrap_or("error");
-        if matches!(status_str, "no_composer" | "logged_out" | "needs_auth" | "page_error") {
+        if matches!(status_str, "no_composer" | "logged_out" | "needs_auth" | "page_error" | "usage_limit") {
           let _ = self.store_group_submission(group_id, msg_id, None, false, None).await;
         }
-        let err_msg = send_res
+        let raw_err = send_res
           .get("error")
           .and_then(|v| v.as_str())
           .filter(|error| !error.trim().is_empty())
           .unwrap_or("向该账号发送消息失败")
           .to_string();
+        let err_msg = if status_str == "usage_limit" {
+          let label = {
+            let locked = self.inner.lock().await;
+            Self::find_group_member_account_locked(&locked, member_key)
+              .map(|a| a.alias.clone())
+              .filter(|a| !a.trim().is_empty())
+              .unwrap_or_else(|| member_key.provider_id.as_str().to_string())
+          };
+          usage_limit_notice(&label, send_res.get("limitKind").and_then(|v| v.as_str()).unwrap_or("message"), &raw_err)
+        } else { raw_err };
         let final_status = if status_str == "logged_out" || status_str == "needs_auth" {
           self
             .apply_logged_out_state(app, member_key.clone(), view_instance_id)
@@ -2185,6 +2217,18 @@ impl SessionManager {
                 return None;
               }
             }
+          }
+          "usage_limit" => {
+            let label = {
+              let locked = self.inner.lock().await;
+              Self::find_group_member_account_locked(&locked, member_key)
+                .map(|a| a.alias.clone())
+                .filter(|a| !a.trim().is_empty())
+                .unwrap_or_else(|| member_key.provider_id.as_str().to_string())
+            };
+            let notice = usage_limit_notice(&label, res.get("limitKind").and_then(|v| v.as_str()).unwrap_or("message"), err_opt.as_deref().unwrap_or(""));
+            self.update_group_message_state(app, group_id, msg_id, GroupReplyStatus::Error, Some(String::new()), Some(Some(notice)), true).await;
+            return None;
           }
           "needs_auth" => {
             let final_text = if !text.is_empty() {
@@ -3090,15 +3134,19 @@ impl SessionManager {
     };
     if send_res.get("ok").and_then(|v| v.as_bool()) != Some(true) {
       let status_str = send_res.get("status").and_then(|v| v.as_str()).unwrap_or("error");
-      if matches!(status_str, "no_composer" | "logged_out" | "needs_auth" | "page_error") {
+      if matches!(status_str, "no_composer" | "logged_out" | "needs_auth" | "page_error" | "usage_limit") {
         let _ = self.store_group_submission(group_id, msg_id, None, false, None).await;
       }
-      let err_msg = send_res
+      let raw_err = send_res
         .get("error")
         .and_then(|v| v.as_str())
         .filter(|e| !e.trim().is_empty())
         .unwrap_or("向该账号发送消息失败，请前往单聊确认状态")
         .to_string();
+      let err_msg = if status_str == "usage_limit" {
+        let label = if account.alias.trim().is_empty() { member_key.provider_id.as_str() } else { account.alias.as_str() };
+        usage_limit_notice(label, send_res.get("limitKind").and_then(|v| v.as_str()).unwrap_or("message"), &raw_err)
+      } else { raw_err };
       let status = if status_str == "logged_out" || status_str == "needs_auth" {
         GroupReplyStatus::NeedsAuth
       } else {
@@ -3222,6 +3270,12 @@ impl SessionManager {
             )
             .await;
           return Some(final_text);
+        }
+        "usage_limit" => {
+          let label = if account.alias.trim().is_empty() { member_key.provider_id.as_str() } else { account.alias.as_str() };
+          let notice = usage_limit_notice(label, res.get("limitKind").and_then(|v| v.as_str()).unwrap_or("message"), err_opt.as_deref().unwrap_or(""));
+          fail(Arc::clone(self), app.clone(), group_id.to_string(), msg_id.to_string(), GroupReplyStatus::Error, notice).await;
+          return None;
         }
         "needs_auth" => {
           fail(Arc::clone(self), app.clone(), group_id.to_string(), msg_id.to_string(), GroupReplyStatus::NeedsAuth, err_opt.unwrap_or_else(|| "检测到授权确认弹窗，请前往该账号单聊点击允许".to_string())).await;
