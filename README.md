@@ -1,5 +1,8 @@
 # 舰队（叠号 cyi 修改版） (Multi-Agent Account Manager — cyi fork)
 
+<p align="center"><img src="src-tauri/icons/icon.png" alt="舰队 Fleet" width="120" /></p>
+
+
 > 本仓库是 [@ldjx7](https://github.com/ldjx7) 原项目 [叠号](https://github.com/ldjx7/multi-agent-account-manager) 的二次修改版，遵循 Apache-2.0 协议，保留原作者署名与许可证。感谢原作者开源。
 >
 > This is a modified fork of the original project by [@ldjx7](https://github.com/ldjx7): [multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager), licensed under Apache-2.0 with original attribution retained. Thanks to the original author for open-sourcing it.
@@ -12,13 +15,24 @@
 **简体中文** | [English](README.en.md)
 
 [![Release](https://img.shields.io/github/v/release/cyi122/fleet?style=flat-square&label=Release)](https://github.com/cyi122/fleet/releases)
-[![Platforms](https://img.shields.io/badge/Platforms-Android%20%7C%20iOS-2ea44f?style=flat-square)](#下载与安装)
+[![Platforms](https://img.shields.io/badge/Platforms-iOS%20%7C%20Android%20%7C%20Windows-2ea44f?style=flat-square)](#下载与安装)
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue?style=flat-square)](LICENSE)
 [![LINUX DO](https://img.shields.io/badge/Community-LINUX%20DO-0064e0?style=flat-square)](https://linux.do/)
 
 [支持服务](#支持服务与核心特性) · [使用说明](#核心功能使用说明) · [界面预览](#界面预览) · [下载与安装](#下载与安装) · [本地开发](#本地开发)
 
-基于 Tauri 2 构建的移动端（iOS / Android）AI 助手多账号隔离、多智能体群聊编排应用，安装后应用名称为 **舰队**。
+基于 Tauri 2 构建的 AI 助手多账号隔离、多智能体群聊编排应用，支持 **iOS / Android / Windows**，安装后应用名称为 **舰队**。把 Muse、ChatGPT、豆包、千问、DeepSeek、Gemini 等主流大模型拉进同一个群，一起干活。
+
+## v0.3.0 新版亮点
+
+- **全新 Apple 风格界面**：大标题、毛玻璃底部导航、群聊顶部成员头像横排（在线状态点）、蓝紫渐变气泡、可收起的群聊控制面板（指挥官派活 / 一起回答、谁当队长、轮次上限，首次默认展开）。
+- **官方头像全覆盖**：主页、群聊、气泡、组长选择、联系人、额度看板等所有显示头像处都用官方图标，没有官方图标的才用字母。
+- **API 保险箱**：所有 API Key 统一保管，随时查看 / 复制 / 备注，添加成员时可直接选用；纯本地保存，不上传、不设锁。
+- **模型模糊搜索与推荐**：手动输入模型名即时下拉匹配；默认选中推荐模型并标注理由（免费额度 / 速度 / 中文 / 推理 / 上下文）；新增阿里百炼预设。
+- **未读角标**：头像、会话列表与底部导航红点数字，通知响了就能找到是哪条。
+- **检查更新**：入口合一并显示当前版本号，不再依赖 GitHub API，查不到时给出人话提示与发布页入口。
+- **新图标**：蓝 / 青 / 紫三气泡，iOS / Android / Windows 三端统一。
+- 支持的大模型包括 **Muse、ChatGPT、豆包（小豆）、通义千问、DeepSeek、Gemini、Claude、Grok、Kimi、GLM** 等网页成员，以及 20+ 主流 API 预置（Groq、魔塔、百炼、硅基流动、OpenRouter 等）。
 
 ## 支持服务与核心特性
 
@@ -238,6 +252,8 @@
 
 ## 界面预览
 
+> 以下为上游版本界面截图，v0.3.0 新界面以实际安装为准。
+
 ### Android
 
 <p align="center">
@@ -322,6 +338,15 @@ cd sync-server-cf && npx wrangler deploy
 ```
 
 ---
+
+## 安全说明
+
+- **没有自己的服务器**：舰队不设账号系统、不收集遥测。网络请求只去你添加的 API 服务商、网页成员的官方站点、GitHub 发布页（检查更新），以及你自己配置的多端同步（默认关闭）。
+- **API Key 只存本地**：成员 Key 与 API 保险箱都保存在本机（明文存储于应用本地数据），不上传。介意的话请给设备设锁屏密码，并定期轮换 Key。
+- **网页成员登录态**：Cookie 保存在各账号隔离的 WebView 数据中，只发给对应官方站点。
+- **加密备份与同步**：备份文件与多端同步用 AES-256-GCM 加密，口令只在你手里；口令越长越安全，丢了无法找回。导出备份前请确认口令已妥善保管；API Key 可能不在备份内，请另行留存。
+- **操控手机（可选）**：默认关闭、仅本机局域网配对、手动触发，成员不会自动操控你的手机。
+- 发现安全问题请到 [Issues](https://github.com/cyi122/fleet/issues) 反馈。
 
 ## 参考与致谢
 

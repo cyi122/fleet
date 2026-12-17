@@ -5355,6 +5355,34 @@ function syncViewModeFromSnapshot(state: ManagerSnapshot | null): void {
   }
 }
 
+// Web-member keepalive (compliant): iOS suspends WKWebView in background, so
+// no background polling/audio tricks. Instead: throttled state catch-up on
+// foreground/focus/online + slow foreground-only poll while web accounts
+// exist. Unread counts persist in localStorage and merge across catch-ups.
+let lastStateCatchUpAt = 0;
+let stateCatchUpInFlight = false;
+async function catchUpManagerState(minGapMs = 15000): Promise<void> {
+  if (!snapshot || stateCatchUpInFlight) return;
+  if (document.visibilityState !== "visible") return;
+  const now = Date.now();
+  if (now - lastStateCatchUpAt < minGapMs) return;
+  lastStateCatchUpAt = now;
+  stateCatchUpInFlight = true;
+  try {
+    const next = await invoke<ManagerSnapshot>("get_manager_state");
+    const changed =
+      JSON.stringify(next.accounts.map((a) => [a.providerId, a.uuid, a.authState])) !==
+        JSON.stringify(snapshot.accounts.map((a) => [a.providerId, a.uuid, a.authState])) ||
+      next.groupChats.length !== snapshot.groupChats.length;
+    snapshot = next;
+    if (changed) rerenderPreservingScroll();
+  } catch {
+    // offline / transient: next foreground event retries
+  } finally {
+    stateCatchUpInFlight = false;
+  }
+}
+
 function parseCueRoleUuid(rawUuid: string): { baseUuid: string; roleUid: string | null } {
   const trimmed = (rawUuid ?? "").trim();
   const idx = trimmed.indexOf("#");
@@ -13838,6 +13866,25 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
   `;
 }
 
+const PRESERVED_INPUT_IDS = new Set([
+  "modal-alias-input","modal-proxy-input","modal-timezone-input","modal-shortcut-input",
+  "modal-max-warm-input","modal-idle-reclaim-input","modal-sync-interval-input",
+  "modal-bridge-port-input","modal-bridge-steps-input","modal-im-name-input",
+  "modal-im-whitelist-input","modal-im-wx-url-input","modal-im-qq-appid-input",
+  "modal-im-qq-secret-input","modal-group-name-input","modal-group-context-input",
+  "modal-skill-name-input","modal-skill-desc-input","modal-skill-content-input",
+  "modal-adapters-json-input","note-title-input","note-tags-input","note-content-input",
+  "note-picker-search-input","notes-mobile-search-input","ext-agent-name-input",
+  "ext-agent-url-input","ext-agent-key-input","ext-agent-model-input","ext-agent-cmd-input",
+  "ext-agent-args-input","ext-agent-workdir-input","group-chat-input","group-search-input",
+  "cue-direct-input","direct-search-input","cue-token-input","mobile-messages-search",
+  "mobile-contact-search","desktop-search-input","custom-site-name","custom-site-short",
+  "custom-site-url","custom-site-hosts","tpl-shortcut-input","tpl-title-input",
+  "tpl-content-input","pool-name-input","pool-proxies-input","pool-timezone-input",
+  "pool-sub-url-input","pool-sub-filter-input","cmd-palette-input",
+]);
+let lastRootHtml = "";
+let preservedIdsMerged = false;
 function render(): void {
   const root = document.querySelector<HTMLElement>("#app");
   if (!root || !snapshot) return;
@@ -13845,62 +13892,8 @@ function render(): void {
   saveScrollPosition(sameModal);
 
   const focusedInput = document.activeElement;
-  const preservedInputIds = new Set([
-    "modal-alias-input",
-    "modal-proxy-input",
-    "modal-timezone-input",
-    "modal-shortcut-input",
-    "modal-max-warm-input",
-    "modal-idle-reclaim-input",
-    "modal-sync-interval-input",
-    "modal-bridge-port-input",
-    "modal-bridge-steps-input",
-    "modal-im-name-input",
-    "modal-im-whitelist-input",
-    "modal-im-wx-url-input",
-    "modal-im-qq-appid-input",
-    "modal-im-qq-secret-input",
-    "modal-group-name-input",
-    "modal-group-context-input",
-    "modal-skill-name-input",
-    "modal-skill-desc-input",
-    "modal-skill-content-input",
-    "modal-adapters-json-input",
-    "note-title-input",
-    "note-tags-input",
-    "note-content-input",
-    "note-picker-search-input",
-    "notes-mobile-search-input",
-    "ext-agent-name-input",
-    "ext-agent-url-input",
-    "ext-agent-key-input",
-    "ext-agent-model-input",
-    "ext-agent-cmd-input",
-    "ext-agent-args-input",
-    "ext-agent-workdir-input",
-    "group-chat-input",
-    "group-search-input",
-    "cue-direct-input",
-    "direct-search-input",
-    "cue-token-input",
-    "mobile-messages-search",
-    "mobile-contact-search",
-    "desktop-search-input",
-    "custom-site-name",
-    "custom-site-short",
-    "custom-site-url",
-    "custom-site-hosts",
-    "tpl-shortcut-input",
-    "tpl-title-input",
-    "tpl-content-input",
-    "pool-name-input",
-    "pool-proxies-input",
-    "pool-timezone-input",
-    "pool-sub-url-input",
-    "pool-sub-filter-input",
-    "cmd-palette-input",
-    ...collectExtensionPreservedInputIds(),
-  ]);
+  if (!preservedIdsMerged) { preservedIdsMerged = true; for (const id of collectExtensionPreservedInputIds()) PRESERVED_INPUT_IDS.add(id); }
+  const preservedInputIds = PRESERVED_INPUT_IDS;
   const accountInputSelection =
     (focusedInput instanceof HTMLInputElement || focusedInput instanceof HTMLTextAreaElement) &&
     (preservedInputIds.has(focusedInput.id) || focusedInput.id.startsWith("group-approval-input-"))
@@ -13912,6 +13905,7 @@ function render(): void {
         }
       : null;
 
+  let nextRootHtml = "";
   const provider = currentProvider(snapshot);
   const isMobile = isMobilePlatform(snapshot.platform);
   const isGroupsView = viewMode === "groups";
@@ -13927,7 +13921,7 @@ function render(): void {
   if (isMobile) {
     syncDesktopNoticeAutoDismiss(snapshot);
     if (showMobileGroupStage) {
-      root.innerHTML = `
+      nextRootHtml = `
         <div class="mobile-shell wx-mobile">
           <div class="lg-blobs lg-blobs-mobile" aria-hidden="true">
             <div class="lg-blob lg-blob-1"></div>
@@ -13947,7 +13941,7 @@ function render(): void {
           : mobileTab === "me"
             ? renderMobileMeTab(snapshot)
             : renderMobileContactsTab(snapshot);
-      root.innerHTML = `
+      nextRootHtml = `
         <div class="mobile-shell mobile-im-shell wx-mobile">
           <div class="lg-blobs lg-blobs-mobile" aria-hidden="true">
             <div class="lg-blob lg-blob-1"></div>
@@ -13977,7 +13971,7 @@ function render(): void {
     }
   } else {
     syncDesktopNoticeAutoDismiss(snapshot);
-    root.innerHTML = `
+    nextRootHtml = `
       <div class="desktop-shell wx-desktop ${snapshot.platform === "windows" ? "is-windows" : snapshot.platform === "macos" ? "is-macos" : ""}">
         <div class="lg-blobs" aria-hidden="true">
           <div class="lg-blob lg-blob-1"></div>
@@ -13997,10 +13991,11 @@ function render(): void {
         ${renderModal(snapshot, provider)}
       </div>
     `;
-    applyDesktopSidebarDom(false);
-    syncDesktopLeftPaneWidthToBackend(false);
   }
 
+  if (nextRootHtml && nextRootHtml === lastRootHtml) return; // unchanged: skip DOM rebuild + rebind
+  if (nextRootHtml) { root.innerHTML = nextRootHtml; lastRootHtml = nextRootHtml; }
+  if (!isMobile) { applyDesktopSidebarDom(false); syncDesktopLeftPaneWidthToBackend(false); }
   bindEvents(snapshot, provider);
   if (!isMobilePlatform(snapshot.platform)) {
     if (!isLiquidPerfMode()) ensureGooFilter();
@@ -23690,8 +23685,14 @@ async function bootstrap(): Promise<void> {
     if (clearUnreadForActiveSelection(snapshot)) {
       rerenderPreservingScroll();
     }
+    void catchUpManagerState();
     void maybeAutoCheckForUpdates();
   });
+  // Foreground-only adaptive poll: 60s while visible and web accounts exist;
+  // catchUpManagerState itself no-ops when hidden, so background cost is zero.
+  window.setInterval(() => {
+    if (snapshot?.accounts.length) void catchUpManagerState(55000);
+  }, 60000);
   window.addEventListener("blur", () => {
     hideQuotaHoverPopover();
   });
@@ -23729,6 +23730,7 @@ async function bootstrap(): Promise<void> {
   });
 
   window.addEventListener("online", () => {
+    void catchUpManagerState(0);
     void maybeAutoCheckForUpdates();
   });
   document.addEventListener("visibilitychange", () => {
@@ -23736,6 +23738,7 @@ async function bootstrap(): Promise<void> {
       if (clearUnreadForActiveSelection(snapshot)) {
         rerenderPreservingScroll();
       }
+      void catchUpManagerState(0);
       void maybeAutoCheckForUpdates();
     }
   });

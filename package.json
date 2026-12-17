@@ -5,8 +5,9 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc && vite build",
+    "build": "node scripts/prepare-icons.mjs && tsc && vite build",
     "preview": "vite preview",
+    "pretauri": "node scripts/prepare-icons.mjs",
     "tauri": "tauri"
   },
   "dependencies": {

@@ -1,27 +1,39 @@
-# Multi-Agent Account Manager (Diehao)
+# Fleet （舰队） — Multi-Agent Account Manager (cyi fork)
+
+<p align="center"><img src="src-tauri/icons/icon.png" alt="舰队 Fleet" width="120" /></p>
+
 
 [简体中文](README.md) | **English**
 
-[![Release](https://img.shields.io/github/v/release/ldjx7/multi-agent-account-manager?style=flat-square&label=Release)](https://github.com/ldjx7/multi-agent-account-manager/releases)
+[![Release](https://img.shields.io/github/v/release/cyi122/fleet?style=flat-square&label=Release)](https://github.com/cyi122/fleet/releases)
 [![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%20%7C%20Android%20%7C%20iOS-2ea44f?style=flat-square)](#download--installation)
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue?style=flat-square)](LICENSE)
 [![LINUX DO](https://img.shields.io/badge/Community-LINUX%20DO-0064e0?style=flat-square)](https://linux.do/)
 
 [Features](#supported-services--key-features) · [Usage Guide](#core-usage-guide) · [Computer Use & MCP](#10-built-in-brain--localremote-computer-use) · [Screenshots](#screenshots) · [Download](#download--installation) · [Development](#local-development)
 
-## Token Sponsor
 
-If Diehao saves you time, feel free to sponsor a few AI tokens ☕ (free & open source, completely optional!).
+A cross-platform (macOS / Windows / Android / iOS) multi-account isolation, multi-agent group orchestration, and local/remote computer-use workbench built with Tauri 2. Installed app name: **舰队 (Fleet)**. Bring Muse, ChatGPT, Doubao, Qwen, DeepSeek, Gemini and more into one group chat. Free and open source, no membership, BYOK (bring your own API keys). Fork of [@ldjx7](https://github.com/ldjx7)'s [multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager), Apache-2.0, attribution retained.
 
-<p>
-  <img src="public/sponsor-wechat.jpg" alt="WeChat Pay QR Code" width="180" />
-  <img src="public/sponsor-alipay.jpg" alt="Alipay QR Code" width="180" />
-  <img src="public/sponsor-binance.png" alt="Binance Pay QR Code" width="180" />
-</p>
+## What's New in v0.3.0
 
----
+- **New Apple-style UI**: large titles, frosted bottom navigation, group member avatar row with presence dots, gradient bubbles, collapsible group control panel (Commander dispatch / Answer together, pick your commander, round limit; expanded on first open).
+- **Official avatars everywhere**: home, groups, bubbles, commander picker, contacts and quota dashboard all use official provider icons.
+- **API Vault**: keep all API keys in one place — view / copy / annotate anytime, pick a key when adding a member. Local-only, never uploaded, no lock.
+- **Fuzzy model search & recommendations**: type a model name for instant dropdown matches; a recommended model is pre-selected with its reason (free quota / speed / Chinese / reasoning / context); Alibaba Bailian preset added.
+- **Unread badges** on avatars, chat list and bottom navigation.
+- **Update check**: single entry showing the current version, no GitHub API dependency, human-readable errors with a link to Releases.
+- **New icon**: blue / teal / purple triple speech bubbles across iOS / Android / Windows.
+- Supported models include **Muse, ChatGPT, Doubao, Qwen, DeepSeek, Gemini, Claude, Grok, Kimi, GLM** web members plus 20+ mainstream API presets.
 
-A cross-platform (macOS / Windows / Android / iOS) multi-account isolation, multi-agent group orchestration, and local/remote computer-use workbench built with Tauri 2. Installed app name: **叠号** (English UI supported).
+## Security
+
+- **No server of our own**: no accounts, no telemetry. Network traffic goes only to API providers you add, official sites of web members, GitHub Releases (update check), and sync you configure yourself (off by default).
+- **API keys stay local**: member keys and the API Vault are stored on-device only (plaintext in local app data) and never uploaded. Use a device passcode and rotate keys if that matters to you.
+- **Web-member sessions**: cookies live in per-account isolated WebView data and are sent only to the corresponding official site.
+- **Encrypted backup & sync**: AES-256-GCM with your passphrase; longer is safer, and it cannot be recovered if lost. API keys may not be included in backups — keep your own copy.
+- **Phone control (optional)**: off by default, local-network pairing, manually triggered; members never control your phone automatically.
+- Report security issues via [Issues](https://github.com/cyi122/fleet/issues).
 
 ## Supported Services & Key Features
 
@@ -215,7 +227,7 @@ Manage both directions under Desktop **Brain → MCP Tools**:
 
 ## Download & Installation
 
-Download installers from [GitHub Releases](https://github.com/ldjx7/multi-agent-account-manager/releases):
+Download installers from [GitHub Releases](https://github.com/cyi122/fleet/releases):
 
 | Platform | File | Requirements |
 | --- | --- | --- |

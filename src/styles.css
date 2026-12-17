@@ -14495,3 +14495,6 @@ body.wx-col-resizing * {
 /* 未读角标压过状态点，确保可见 */
 .wx-unread-badge { z-index: 6 !important; }
 .mobile-nav-icon { position: relative; }
+
+/* perf: skip off-screen card rendering */
+.wx-chat-card,.mobile-msg-card{content-visibility:auto;contain-intrinsic-size:auto 76px}
