@@ -1305,7 +1305,7 @@ final class HiddenAccountSessions: NSObject, WKNavigationDelegate {
     return views[uuid]
   }
 
-  func open(args: OpenHiddenSessionArgs, completion: @escaping (String?) -> Void) {
+  fileprivate func open(args: OpenHiddenSessionArgs, completion: @escaping (String?) -> Void) {
     let uuid = args.uuid.lowercased()
     guard let parsedUuid = UUID(uuidString: uuid) else {
       completion(AccountSessionLanguage.text("账号资料 UUID 无效", "Invalid account profile UUID"))
