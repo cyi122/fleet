@@ -255,6 +255,73 @@ pub async fn eval_active_webview_js(
 }
 
 #[cfg(mobile)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenHiddenSessionPayload {
+  pub uuid: String,
+  pub entry_url: String,
+  pub allowed_hosts: Vec<String>,
+  pub proxy_url: Option<String>,
+  pub init_script: Option<String>,
+}
+
+#[cfg(mobile)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HiddenEvalResponse {
+  pub result: Option<String>,
+  pub url: Option<String>,
+}
+
+/// Offscreen (hidden) account WebView used by mobile group chat for
+/// web members (ChatGPT/Qwen/...). Same per-account profile/data store
+/// as the foreground session, never presented to the user.
+#[cfg(mobile)]
+pub async fn open_hidden_session(
+  app: &AppHandle,
+  payload: OpenHiddenSessionPayload,
+) -> Result<(), String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  bridge
+    .0
+    .run_mobile_plugin_async::<serde_json::Value>("openHiddenSession", payload)
+    .await
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(mobile)]
+pub async fn eval_hidden_session_js(
+  app: &AppHandle,
+  uuid: &str,
+  script: &str,
+) -> Result<HiddenEvalResponse, String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  bridge
+    .0
+    .run_mobile_plugin_async::<HiddenEvalResponse>(
+      "evalHiddenSessionJs",
+      serde_json::json!({ "uuid": uuid, "script": script }),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(mobile)]
+pub async fn close_hidden_session(app: &AppHandle, uuid: &str) -> Result<(), String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  bridge
+    .0
+    .run_mobile_plugin_async::<serde_json::Value>(
+      "closeHiddenSession",
+      serde_json::json!({ "uuid": uuid }),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(mobile)]
 pub async fn close_active_session(app: &AppHandle, switch_seq: u64) -> Result<(), String> {
   let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
   bridge

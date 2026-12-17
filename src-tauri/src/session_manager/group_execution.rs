@@ -994,19 +994,31 @@ impl SessionManager {
           }
           #[cfg(not(desktop))]
           {
-            let _ = (fallback_stage_instruction, attachment);
-            self
-              .update_group_message_state(
-                app,
-                group_id,
-                msg_id,
-                GroupReplyStatus::Error,
-                None,
-                Some(Some("移动端群聊仅支持协议直连成员（Muse / Hark / Cue / 小豆 / Dot）或 OpenAI API 成员，当前账号暂不支持移动端后台网页发送".to_string())),
-                true,
-              )
-              .await;
-            None
+            // Mobile web members (ChatGPT/Qwen/Grok/...): drive an
+            // offscreen account WebView (same profile as single chat)
+            // with the same send/poll JS as desktop. Serialized: one
+            // hidden WebView turn at a time to bound memory.
+            let _ = fallback_stage_instruction;
+            if let Ok(_permit) = Arc::clone(&self.group_worker_semaphore)
+              .acquire_many_owned(GROUP_MAX_CONCURRENT_WORKERS as u32)
+              .await
+            {
+              self
+                .execute_mobile_webview_member_turn(
+                  app,
+                  group_id,
+                  member_key,
+                  msg_id,
+                  user_msg_id,
+                  raw_user_content,
+                  stage_instruction,
+                  attachment,
+                  hop_depth,
+                )
+                .await
+            } else {
+              None
+            }
           }
         }
       }
@@ -2884,4 +2896,342 @@ impl SessionManager {
         crate::group_orchestrator::parse_commander_plan(&synth_reply, &workers, &actual_cmd_key);
     }
   }
+
+  #[cfg(not(desktop))]
+  async fn eval_hidden_json(
+    app: &AppHandle,
+    uuid: &str,
+    js: &str,
+  ) -> Option<(serde_json::Value, Option<String>)> {
+    let resp = crate::platform::mobile::eval_hidden_session_js(app, uuid, js)
+      .await
+      .ok()?;
+    let raw = resp.result?;
+    let val = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    Some((val, resp.url))
+  }
+
+  /// Mobile group-chat turn for web members via a hidden account
+  /// WebView. Mirrors the desktop flow (prompt build, send JS, poll JS,
+  /// streaming updates, thread binding) minus attachments/media.
+  #[cfg(not(desktop))]
+  #[allow(clippy::too_many_arguments)]
+  pub(super) async fn execute_mobile_webview_member_turn(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: &str,
+    member_key: &AccountKey,
+    msg_id: &str,
+    user_msg_id: &str,
+    raw_user_content: &str,
+    stage_instruction: Option<&str>,
+    attachment: Option<&GroupAttachment>,
+    hop_depth: u8,
+  ) -> Option<String> {
+    if !self
+      .update_group_message_state(
+        app,
+        group_id,
+        msg_id,
+        GroupReplyStatus::Sending,
+        None,
+        Some(None),
+        false,
+      )
+      .await
+    {
+      return None;
+    }
+
+    let fail = |mgr: Arc<Self>, app: AppHandle, group_id: String, msg_id: String, status: GroupReplyStatus, err: String| async move {
+      mgr
+        .update_group_message_state(&app, &group_id, &msg_id, status, Some(String::new()), Some(Some(err)), true)
+        .await;
+    };
+
+    let (account, spec, bound_url, app_data_dir, proxy_url) = {
+      let locked = self.inner.lock().await;
+      let Some(account) = Self::find_group_member_account_locked(&locked, member_key).cloned() else {
+        drop(locked);
+        fail(Arc::clone(self), app.clone(), group_id.to_string(), msg_id.to_string(), GroupReplyStatus::Error, "账号不存在或已被移除".to_string()).await;
+        return None;
+      };
+      if account.auth_state == AuthState::LoggedOut {
+        drop(locked);
+        fail(Arc::clone(self), app.clone(), group_id.to_string(), msg_id.to_string(), GroupReplyStatus::NeedsAuth, "该账号当前处于未登录状态，请先前往单聊登录".to_string()).await;
+        return None;
+      }
+      let Some(spec) = resolve_provider(&member_key.provider_id) else {
+        return None;
+      };
+      let bound = locked
+        .store
+        .group_chats
+        .iter()
+        .find(|g| g.id == group_id)
+        .and_then(|g| g.thread_bindings.iter().find(|tb| &tb.member == member_key))
+        .map(|tb| tb.thread_url.clone());
+      let proxy = Self::resolve_account_effective_proxy(&locked.store, &account)
+        .ok()
+        .flatten()
+        .and_then(|u| crate::proxy_bridge::resolve_local_http_proxy(&u).ok())
+        .map(|u| platform::format_account_proxy(&u));
+      (account, spec, bound, locked.app_data_dir.clone(), proxy)
+    };
+
+    let uuid = account.uuid.clone();
+    let entry_url = bound_url
+      .filter(|u| Url::parse(u).is_ok_and(|parsed| parsed.scheme() == "https"))
+      .unwrap_or_else(|| spec.info.entry_url.clone());
+    let init_script = {
+      let tz = account
+        .timezone
+        .as_deref()
+        .map(platform::build_timezone_override_init_js)
+        .unwrap_or_default();
+      format!("{tz}\n{}", BACKGROUND_RAF_INIT_JS)
+    };
+    let payload = crate::platform::mobile::OpenHiddenSessionPayload {
+      uuid: uuid.clone(),
+      entry_url: entry_url.clone(),
+      allowed_hosts: spec.allowed_hosts.clone(),
+      proxy_url,
+      init_script: Some(init_script),
+    };
+    if let Err(err) = crate::platform::mobile::open_hidden_session(app, payload).await {
+      fail(Arc::clone(self), app.clone(), group_id.to_string(), msg_id.to_string(), GroupReplyStatus::Error, format!("启动网页成员页面失败：{err}")).await;
+      return None;
+    }
+
+    // Unique view id per hidden turn: context sync bookkeeping treats
+    // each hidden page load as a fresh view (full context re-sync is
+    // safe; thread binding keeps the conversation continuous).
+    let view_instance_id = self.view_counter.fetch_add(1, Ordering::SeqCst);
+    let Some((_, _, prompt_text, fingerprint, context_ids)) = self
+      .build_turn_prompt_for_member(
+        group_id,
+        member_key,
+        view_instance_id,
+        msg_id,
+        user_msg_id,
+        raw_user_content,
+        stage_instruction,
+        hop_depth,
+      )
+      .await
+    else {
+      return None;
+    };
+    let _ = attachment;
+
+    let host = Url::parse(&entry_url)
+      .ok()
+      .and_then(|u| u.host_str().map(str::to_string))
+      .unwrap_or_default();
+    let mut adapter = site_adapters::resolve_adapter_for_host(&app_data_dir, &host);
+    if member_key.provider_id.as_str() == "chatgpt" || member_key.provider_id.as_str() == "codex" {
+      // chatgpt.com resolves to the Dot adapter; never navigate a plain
+      // ChatGPT member into /dots.
+      adapter.new_chat_url = None;
+      adapter.new_chat_selectors.clear();
+    }
+
+    if let Err(error) = self
+      .store_group_submission(group_id, msg_id, None, true, Some(&prompt_text))
+      .await
+    {
+      fail(Arc::clone(self), app.clone(), group_id.to_string(), msg_id.to_string(), GroupReplyStatus::Error, error).await;
+      return None;
+    }
+
+    // Wait for the composer (page may still be loading / hydrating).
+    let send_js = build_group_send_js(&adapter, msg_id, &prompt_text);
+    let mut send_res_opt = None;
+    for attempt in 0..40 {
+      match Self::eval_hidden_json(app, &uuid, &send_js).await {
+        Some((res, _)) => {
+          let ok = res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+          let status_str = res.get("status").and_then(|v| v.as_str()).unwrap_or("error");
+          if ok || status_str != "no_composer" || attempt == 39 {
+            send_res_opt = Some(res);
+            break;
+          }
+        }
+        None => {
+          if attempt == 39 {
+            break;
+          }
+        }
+      }
+      tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+    }
+    let Some(send_res) = send_res_opt else {
+      let _ = self.store_group_submission(group_id, msg_id, None, false, None).await;
+      fail(Arc::clone(self), app.clone(), group_id.to_string(), msg_id.to_string(), GroupReplyStatus::Error, "网页成员页面无响应，请前往单聊确认登录状态后重试".to_string()).await;
+      return None;
+    };
+    if send_res.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+      let status_str = send_res.get("status").and_then(|v| v.as_str()).unwrap_or("error");
+      if matches!(status_str, "no_composer" | "logged_out" | "needs_auth" | "page_error") {
+        let _ = self.store_group_submission(group_id, msg_id, None, false, None).await;
+      }
+      let err_msg = send_res
+        .get("error")
+        .and_then(|v| v.as_str())
+        .filter(|e| !e.trim().is_empty())
+        .unwrap_or("向该账号发送消息失败，请前往单聊确认状态")
+        .to_string();
+      let status = if status_str == "logged_out" || status_str == "needs_auth" {
+        GroupReplyStatus::NeedsAuth
+      } else {
+        GroupReplyStatus::Error
+      };
+      fail(Arc::clone(self), app.clone(), group_id.to_string(), msg_id.to_string(), status, err_msg).await;
+      return None;
+    }
+
+    if !self
+      .update_group_message_state(
+        app,
+        group_id,
+        msg_id,
+        GroupReplyStatus::Streaming,
+        Some(String::new()),
+        Some(None),
+        false,
+      )
+      .await
+    {
+      return None;
+    }
+
+    let poll_js = build_group_poll_js(&adapter, msg_id);
+    let mut last_text = String::new();
+    let mut last_transient = false;
+    let mut eval_misses = 0usize;
+    let mut delivered_context = Some(context_ids);
+    for _ in 0..560 {
+      tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+      let Some((res, cur_url)) = Self::eval_hidden_json(app, &uuid, &poll_js).await else {
+        eval_misses += 1;
+        if eval_misses < 8 {
+          continue;
+        }
+        self
+          .update_group_message_state(
+            app,
+            group_id,
+            msg_id,
+            GroupReplyStatus::Error,
+            Some(if last_transient { String::new() } else { last_text }),
+            Some(Some("网页成员页面连接中断，请重试".to_string())),
+            true,
+          )
+          .await;
+        return None;
+      };
+      eval_misses = 0;
+      let state = res.get("state").and_then(|v| v.as_str()).unwrap_or("streaming");
+      let is_transient = res.get("transient").and_then(|v| v.as_bool()).unwrap_or(false);
+      let raw_text = res
+        .get("text")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+      let text = if is_transient {
+        raw_text
+      } else {
+        Self::clean_extracted_reply_text(&raw_text)
+      };
+      let err_opt = res
+        .get("error")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+      if !text.is_empty() && text != last_text {
+        last_text = text.clone();
+        last_transient = is_transient;
+        self
+          .update_group_message_state(
+            app,
+            group_id,
+            msg_id,
+            GroupReplyStatus::Streaming,
+            Some(text.clone()),
+            Some(None),
+            false,
+          )
+          .await;
+      }
+      if state == "done" || (!is_transient && !text.is_empty() && state == "streaming") {
+        if let Some(ids) = delivered_context.take() {
+          self
+            .record_group_context_delivery(group_id, member_key, msg_id, view_instance_id, fingerprint, ids)
+            .await;
+        }
+      }
+
+      match state {
+        "done" => {
+          let final_text = if !text.is_empty() {
+            text
+          } else if !last_transient {
+            last_text
+          } else {
+            String::new()
+          };
+          if let Some(url) = cur_url.filter(|u| {
+            adapter
+              .thread_url_patterns
+              .iter()
+              .any(|pat| !pat.is_empty() && u.contains(pat))
+          }) {
+            self
+              .save_group_thread_url_binding(app, group_id, member_key, url)
+              .await;
+          }
+          self
+            .update_group_message_state(
+              app,
+              group_id,
+              msg_id,
+              GroupReplyStatus::Done,
+              Some(final_text.clone()),
+              Some(None),
+              true,
+            )
+            .await;
+          return Some(final_text);
+        }
+        "needs_auth" => {
+          fail(Arc::clone(self), app.clone(), group_id.to_string(), msg_id.to_string(), GroupReplyStatus::NeedsAuth, err_opt.unwrap_or_else(|| "检测到授权确认弹窗，请前往该账号单聊点击允许".to_string())).await;
+          return None;
+        }
+        "stalled_retry" => {
+          fail(Arc::clone(self), app.clone(), group_id.to_string(), msg_id.to_string(), GroupReplyStatus::Error, "发送后页面未发出，请前往单聊检查网络后重试".to_string()).await;
+          return None;
+        }
+        "error" => {
+          fail(Arc::clone(self), app.clone(), group_id.to_string(), msg_id.to_string(), GroupReplyStatus::Error, err_opt.unwrap_or_else(|| "生成回复失败".to_string())).await;
+          return None;
+        }
+        _ => {}
+      }
+    }
+    self
+      .update_group_message_state(
+        app,
+        group_id,
+        msg_id,
+        GroupReplyStatus::Error,
+        Some(if last_transient { String::new() } else { last_text }),
+        Some(Some("等待网页成员回复超时，请重试".to_string())),
+        true,
+      )
+      .await;
+    None
+  }
+
 }

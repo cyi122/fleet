@@ -1,5 +1,6 @@
 import AuthenticationServices
 import Foundation
+import Network
 import Tauri
 import UIKit
 import WebKit
@@ -54,6 +55,24 @@ private struct OpenSessionArgs: Decodable {
   let viewInstanceId: UInt64
   let isColdStart: Bool
   let desktopBridgeScript: String?
+}
+
+private struct OpenHiddenSessionArgs: Decodable {
+  let uuid: String
+  let entryUrl: String
+  let allowedHosts: [String]
+  let proxyUrl: String?
+  let initScript: String?
+}
+
+private struct HiddenEvalArgs: Decodable {
+  let uuid: String
+  let script: String
+}
+
+private struct HiddenEvalResult: Encodable {
+  let result: String?
+  let url: String?
 }
 
 private struct EvalJsArgs: Decodable {
@@ -463,6 +482,57 @@ public class AccountSessionPlugin: Plugin {
       }
     } catch {
       invoke.reject("Invalid evalActiveWebviewJs arguments")
+    }
+  }
+
+  @objc public func openHiddenSession(_ invoke: Invoke) {
+    do {
+      let args = try invoke.parseArgs(OpenHiddenSessionArgs.self)
+      DispatchQueue.main.async {
+        HiddenAccountSessions.shared.open(args: args) { err in
+          if let err = err {
+            invoke.reject(err)
+          } else {
+            invoke.resolve()
+          }
+        }
+      }
+    } catch {
+      invoke.reject("Invalid openHiddenSession arguments")
+    }
+  }
+
+  @objc public func evalHiddenSessionJs(_ invoke: Invoke) {
+    do {
+      let args = try invoke.parseArgs(HiddenEvalArgs.self)
+      DispatchQueue.main.async {
+        guard let wv = HiddenAccountSessions.shared.webView(uuid: args.uuid.lowercased()) else {
+          invoke.reject(AccountSessionLanguage.text("隐藏会话不存在", "Hidden session not found"))
+          return
+        }
+        wv.evaluateJavaScript(args.script) { value, error in
+          if let error = error {
+            invoke.reject(error.localizedDescription)
+            return
+          }
+          let result = value as? String
+          invoke.resolve(HiddenEvalResult(result: result, url: wv.url?.absoluteString))
+        }
+      }
+    } catch {
+      invoke.reject("Invalid evalHiddenSessionJs arguments")
+    }
+  }
+
+  @objc public func closeHiddenSession(_ invoke: Invoke) {
+    do {
+      let args = try invoke.parseArgs(DeleteProfileArgs.self)
+      DispatchQueue.main.async {
+        HiddenAccountSessions.shared.close(uuid: args.uuid.lowercased())
+        invoke.resolve()
+      }
+    } catch {
+      invoke.reject("Invalid closeHiddenSession arguments")
     }
   }
 
@@ -1213,5 +1283,184 @@ private final class HttpsOnlyRedirectDelegate: NSObject, URLSessionTaskDelegate 
     } else {
       completionHandler(nil)
     }
+  }
+}
+
+// MARK: - Hidden account sessions (mobile group chat web members)
+//
+// Offscreen WKWebView per account profile, sharing the same
+// WKWebsiteDataStore(forIdentifier:) as the foreground session, so the
+// login the user completed in single chat is reused without a second
+// sign-in. The view sits in the key window at an offscreen frame with
+// interaction disabled: it stays "visible" to WebKit (timers/rAF/SSE
+// keep running while the app is foregrounded) but is never seen.
+// Sequential use only (Rust serializes turns); app backgrounding still
+// suspends it, same limit as foreground web members.
+final class HiddenAccountSessions: NSObject, WKNavigationDelegate {
+  static let shared = HiddenAccountSessions()
+  private var views: [String: WKWebView] = [:]
+  private var loadWaiters: [String: [(String?) -> Void]] = [:]
+
+  func webView(uuid: String) -> WKWebView? {
+    return views[uuid]
+  }
+
+  func open(args: OpenHiddenSessionArgs, completion: @escaping (String?) -> Void) {
+    let uuid = args.uuid.lowercased()
+    guard let parsedUuid = UUID(uuidString: uuid) else {
+      completion(AccountSessionLanguage.text("账号资料 UUID 无效", "Invalid account profile UUID"))
+      return
+    }
+    guard let entryUrl = URL(string: args.entryUrl),
+          entryUrl.scheme?.lowercased() == "https" else {
+      completion(AccountSessionLanguage.text("隐藏会话地址无效", "Invalid hidden session URL"))
+      return
+    }
+    if let existing = views[uuid] {
+      let host = existing.url?.host?.lowercased() ?? ""
+      let targetHost = entryUrl.host?.lowercased() ?? ""
+      if host == targetHost && !existing.isLoading {
+        completion(nil)
+        return
+      }
+      if host == targetHost && existing.isLoading {
+        loadWaiters[uuid, default: []].append(completion)
+        return
+      }
+      loadWaiters[uuid, default: []].append(completion)
+      existing.load(URLRequest(url: entryUrl))
+      return
+    }
+
+    let dataStore: WKWebsiteDataStore
+    if #available(iOS 17.0, *) {
+      let persistentStore = WKWebsiteDataStore(forIdentifier: parsedUuid)
+      if let proxyRaw = args.proxyUrl, !proxyRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        guard let proxyCfg = Self.buildHttpConnectProxyConfig(raw: proxyRaw) else {
+          completion(AccountSessionLanguage.text("iOS WebView 无法应用账号代理", "iOS WebView could not apply the account proxy"))
+          return
+        }
+        persistentStore.proxyConfigurations = [proxyCfg]
+      } else {
+        persistentStore.proxyConfigurations = []
+      }
+      dataStore = persistentStore
+    } else {
+      dataStore = WKWebsiteDataStore.nonPersistent()
+    }
+
+    let config = WKWebViewConfiguration()
+    config.websiteDataStore = dataStore
+    config.allowsInlineMediaPlayback = true
+    config.preferences.javaScriptCanOpenWindowsAutomatically = true
+    if #available(iOS 14.0, *) {
+      config.defaultWebpagePreferences.allowsContentJavaScript = true
+    } else {
+      config.preferences.javaScriptEnabled = true
+    }
+    if let script = args.initScript, !script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      config.userContentController.addUserScript(
+        WKUserScript(source: script, injectionTime: .atDocumentStart, forMainFrameOnly: false)
+      )
+    }
+
+    let wv = WKWebView(frame: CGRect(x: -430, y: 0, width: 402, height: 874), configuration: config)
+    wv.navigationDelegate = self
+    wv.customUserAgent =
+      "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
+    wv.isUserInteractionEnabled = false
+    wv.alpha = 0.01
+    if let window = UIApplication.shared.connectedScenes
+      .compactMap({ $0 as? UIWindowScene })
+      .flatMap({ $0.windows })
+      .first(where: { $0.isKeyWindow }) {
+      window.addSubview(wv)
+      window.sendSubviewToBack(wv)
+    }
+    views[uuid] = wv
+    loadWaiters[uuid, default: []].append(completion)
+
+    if #available(iOS 17.0, *) {
+      wv.load(URLRequest(url: entryUrl))
+    } else {
+      let savedCookies = LegacyCookieVault.shared.loadCookies(uuid: uuid)
+      if savedCookies.isEmpty {
+        wv.load(URLRequest(url: entryUrl))
+      } else {
+        let group = DispatchGroup()
+        for cookie in savedCookies {
+          group.enter()
+          dataStore.httpCookieStore.setCookie(cookie) { group.leave() }
+        }
+        group.notify(queue: .main) { [weak wv] in
+          wv?.load(URLRequest(url: entryUrl))
+        }
+      }
+    }
+    // Load watchdog: never hang the Rust turn forever.
+    DispatchQueue.main.asyncAfter(deadline: .now() + 45) { [weak self] in
+      self?.finishLoad(uuid: uuid, error: nil)
+    }
+  }
+
+  func close(uuid: String) {
+    guard let wv = views.removeValue(forKey: uuid) else { return }
+    // Persist cookies for the legacy vault fallback (same as foreground).
+    let store = wv.configuration.websiteDataStore.httpCookieStore
+    store.getAllCookies { cookies in
+      LegacyCookieVault.shared.saveCookies(uuid: uuid, cookies: cookies)
+    }
+    wv.stopLoading()
+    wv.navigationDelegate = nil
+    wv.removeFromSuperview()
+    finishLoad(uuid: uuid, error: AccountSessionLanguage.text("隐藏会话已关闭", "Hidden session closed"))
+  }
+
+  private func finishLoad(uuid: String, error: String?) {
+    guard let waiters = loadWaiters.removeValue(forKey: uuid) else { return }
+    for waiter in waiters {
+      waiter(error)
+    }
+  }
+
+  private func uuid(for webView: WKWebView) -> String? {
+    return views.first(where: { $0.value === webView })?.key
+  }
+
+  func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+    if let uuid = uuid(for: webView) {
+      finishLoad(uuid: uuid, error: nil)
+    }
+  }
+
+  func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+    if let uuid = uuid(for: webView) {
+      finishLoad(uuid: uuid, error: nil)
+    }
+  }
+
+  func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+    if let uuid = uuid(for: webView) {
+      finishLoad(uuid: uuid, error: nil)
+    }
+  }
+
+  @available(iOS 17.0, *)
+  private static func buildHttpConnectProxyConfig(raw: String) -> ProxyConfiguration? {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let url = URL(string: trimmed),
+          url.scheme?.lowercased() == "http",
+          let host = url.host,
+          !host.isEmpty else {
+      return nil
+    }
+    guard let portVal = UInt16(exactly: url.port ?? 80), portVal > 0,
+          let nwPort = NWEndpoint.Port(rawValue: portVal) else {
+      return nil
+    }
+    let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: nwPort)
+    var cfg = ProxyConfiguration(httpCONNECTProxy: endpoint)
+    cfg.allowFailover = false
+    return cfg
   }
 }

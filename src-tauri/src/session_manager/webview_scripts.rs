@@ -252,7 +252,7 @@ pub(super) const PROTOCOL_CAPTURE_INIT_JS: &str = r#"(() => {
   } catch (_) {}
 })();"#;
 
-#[cfg(desktop)]
+#[cfg_attr(not(desktop), allow(dead_code))]
 pub(super) const BACKGROUND_RAF_INIT_JS: &str = r#"(() => {
   try {
     if (window.__maamRafInstalled) return;
@@ -3030,7 +3030,7 @@ pub(super) fn build_hark_close_expanded_js() -> String {
     .to_string()
 }
 
-#[cfg(desktop)]
+#[cfg_attr(not(desktop), allow(dead_code))]
 pub(super) fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, prompt_text: &str) -> String {
   let adapter_json = serde_json::to_string(adapter).unwrap_or_else(|_| "{}".to_string());
   let job_json = serde_json::to_string(job_id).unwrap_or_else(|_| "\"\"".to_string());
@@ -3588,7 +3588,7 @@ pub(super) fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, pro
     .replace("__PROMPT__", &prompt_json)
 }
 
-#[cfg(desktop)]
+#[cfg_attr(not(desktop), allow(dead_code))]
 pub(super) fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> String {
   let adapter_json = serde_json::to_string(adapter).unwrap_or_else(|_| "{}".to_string());
   let job_json = serde_json::to_string(job_id).unwrap_or_else(|_| "\"\"".to_string());

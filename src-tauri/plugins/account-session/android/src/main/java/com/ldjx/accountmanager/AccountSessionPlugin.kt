@@ -104,6 +104,21 @@ class OpenSessionArgs {
 }
 
 @InvokeArg
+class OpenHiddenSessionArgs {
+    var uuid: String = ""
+    var entryUrl: String = ""
+    var allowedHosts: Array<String> = emptyArray()
+    var proxyUrl: String? = null
+    var initScript: String? = null
+}
+
+@InvokeArg
+class HiddenEvalArgs {
+    var uuid: String = ""
+    var script: String = ""
+}
+
+@InvokeArg
 class EvalJsArgs {
     var switchSeq: Long = 0L
     var script: String = ""
@@ -355,6 +370,61 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         activity.runOnUiThread {
             AccountSessionCoordinator.currentActivityIfMatching(args.switchSeq)
                 ?.evaluateMainWebViewJs(args.script)
+            invoke.resolve(JSObject())
+        }
+    }
+
+    @Command
+    fun openHiddenSession(invoke: Invoke) {
+        val args = invoke.parseArgs(OpenHiddenSessionArgs::class.java)
+        activity.runOnUiThread {
+            HiddenAccountSessions.open(activity, args.uuid, args.entryUrl, args.initScript) { err ->
+                if (err != null) {
+                    invoke.reject(err)
+                } else {
+                    invoke.resolve(JSObject())
+                }
+            }
+        }
+    }
+
+    @Command
+    fun evalHiddenSessionJs(invoke: Invoke) {
+        val args = invoke.parseArgs(HiddenEvalArgs::class.java)
+        activity.runOnUiThread {
+            val wv = HiddenAccountSessions.webView(args.uuid)
+            if (wv == null) {
+                invoke.reject(
+                    AccountSessionLanguage.text("隐藏会话不存在", "Hidden session not found"),
+                )
+                return@runOnUiThread
+            }
+            wv.evaluateJavascript(args.script) { raw ->
+                // evaluateJavascript returns a JSON-encoded value; unwrap
+                // one level so Rust receives the script's string result.
+                val result = try {
+                    if (raw == null || raw == "null") {
+                        null
+                    } else {
+                        org.json.JSONTokener(raw).nextValue() as? String
+                    }
+                } catch (t: Throwable) {
+                    null
+                }
+                val ret = JSObject().apply {
+                    put("result", result)
+                    put("url", wv.url)
+                }
+                invoke.resolve(ret)
+            }
+        }
+    }
+
+    @Command
+    fun closeHiddenSession(invoke: Invoke) {
+        val args = invoke.parseArgs(DeleteProfileArgs::class.java)
+        activity.runOnUiThread {
+            HiddenAccountSessions.close(args.uuid)
             invoke.resolve(JSObject())
         }
     }
