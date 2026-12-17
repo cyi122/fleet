@@ -1,8 +1,9 @@
 use crate::platform::{new_reqwest_client_builder, ImportedCookieSpec};
 use crate::protocol_client::{
-  build_protocol_http_client, classify_media_kind, extract_markdown_media, ProtocolOutcome,
-  ProtocolReply, CHROME_UA,
+  build_protocol_http_client, classify_media_kind, extract_markdown_media, DirectUploadAttachment,
+  ProtocolOutcome, ProtocolReply, CHROME_UA,
 };
+use base64::Engine as _;
 use crate::storage::{GroupMediaAttachment, QuotaDetail};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE, COOKIE, SET_COOKIE, USER_AGENT};
 use serde_json::{json, Value};
@@ -1206,10 +1207,104 @@ fn hints_multi_bubble(prompt: &str, reply_tail: &str) -> bool {
   HINTS.iter().any(|h| prompt.contains(h) || reply_tail.contains(h))
 }
 
+
+fn cookie_value(cookie_header: &str, key: &str) -> Option<String> {
+  for part in cookie_header.split(';') {
+    if let Some((k, v)) = part.trim().split_once('=') {
+      if k.trim().eq_ignore_ascii_case(key) && !v.trim().is_empty() {
+        return Some(v.trim().trim_matches('"').to_string());
+      }
+    }
+  }
+  None
+}
+
+struct UploadedXiaodouImage { uri: String, cdn_url: String, name: String, format: String }
+
+async fn upload_xiaodou_image(
+  client: &reqwest::Client,
+  cookie_header: &str,
+  att: &DirectUploadAttachment,
+) -> Result<UploadedXiaodouImage, String> {
+  let bytes = if !att.data_base64.trim().is_empty() {
+    base64::engine::general_purpose::STANDARD
+      .decode(att.data_base64.trim())
+      .map_err(|e| format!("附件 {} 数据损坏: {e}", att.name))?
+  } else if let Some(path) = att.local_path.as_deref().filter(|p| !p.trim().is_empty()) {
+    std::fs::read(path).map_err(|e| format!("读取附件 {} 失败: {e}", att.name))?
+  } else {
+    return Err(format!("附件 {} 没有可上传的数据", att.name));
+  };
+  let format = att.name.rsplit('.').next().unwrap_or("png").to_ascii_lowercase();
+  let format = if format == "jpg" { "jpeg".to_string() } else { format };
+  let boundary = format!("----fleet{}", Uuid::new_v4().simple());
+  let mut body: Vec<u8> = Vec::new();
+  body.extend_from_slice(format!(
+    "--{boundary}\r\nContent-Disposition: form-data; name=\"data\"; filename=\"{}\"\r\nContent-Type: {}\r\n\r\n",
+    att.name.replace('"', "_"),
+    if att.mime_type.trim().is_empty() { "image/png" } else { att.mime_type.trim() }
+  ).as_bytes());
+  body.extend_from_slice(&bytes);
+  body.extend_from_slice(format!(
+    "\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file_type\"\r\n\r\n{format}\r\n--{boundary}--\r\n"
+  ).as_bytes());
+  let csrf = cookie_value(cookie_header, "passport_csrf_token")
+    .or_else(|| cookie_value(cookie_header, "passport_csrf_token_default"))
+    .unwrap_or_default();
+  let mut headers = HeaderMap::new();
+  if let Ok(v) = HeaderValue::from_str(cookie_header) { headers.insert(COOKIE, v); }
+  headers.insert(USER_AGENT, HeaderValue::from_static(CHROME_UA));
+  headers.insert(HeaderName::from_static("origin"), HeaderValue::from_static(XIAODOU_WEB_ORIGIN));
+  headers.insert(HeaderName::from_static("referer"), HeaderValue::from_static("https://www.doubao.com/chat"));
+  if let Ok(v) = HeaderValue::from_str(&csrf) {
+    headers.insert(HeaderName::from_static("x-tt-passport-csrf-token"), v);
+  }
+  if let Ok(v) = HeaderValue::from_str(&format!("multipart/form-data; boundary={boundary}")) {
+    headers.insert(CONTENT_TYPE, v);
+  }
+  let aid = "582478";
+  let upload_url = format!(
+    "{XIAODOU_WEB_ORIGIN}/samantha/pages/upload_image?aid={aid}&real_aid={aid}&device_platform=web&language=zh&region=CN&sys_region=CN&pkg_type=release_version&version_code=20800&samantha_web=1&use-olympus-account=1&web_tab_id={}",
+    Uuid::new_v4()
+  );
+  let resp = client.post(&upload_url).headers(headers).body(body).send().await
+    .map_err(|e| format!("上传图片到小豆失败: {e}"))?;
+  let status = resp.status().as_u16();
+  let text = resp.text().await.unwrap_or_default();
+  let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+  if status >= 400 || v.get("code").and_then(|c| c.as_i64()) != Some(0) {
+    return Err(format!("上传图片到小豆失败 (HTTP {status}): {}", text.chars().take(180).collect::<String>()));
+  }
+  let uri_short = v.pointer("/data/uri").and_then(|x| x.as_str()).unwrap_or("").to_string();
+  if uri_short.is_empty() {
+    return Err("小豆图片上传未返回 uri".to_string());
+  }
+  // get_file_url 换取完整 uri + CDN
+  let file_url = format!(
+    "{XIAODOU_WEB_ORIGIN}/alice/message/get_file_url?aid={aid}&real_aid={aid}&device_platform=web&language=zh&region=CN&sys_region=CN&pkg_type=release_version&version_code=20800&samantha_web=1&use-olympus-account=1&web_tab_id={}",
+    Uuid::new_v4()
+  );
+  let resp = client.post(&file_url)
+    .headers(web_headers(cookie_header))
+    .json(&json!({"uris":[uri_short],"type":"image","format":format,"expire_second":3600}))
+    .send().await
+    .map_err(|e| format!("获取小豆图片地址失败: {e}"))?;
+  let text = resp.text().await.unwrap_or_default();
+  let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+  let info = v.pointer("/data/file_urls/0").cloned().unwrap_or(Value::Null);
+  let uri = info.get("uri").and_then(|x| x.as_str()).unwrap_or("").to_string();
+  let cdn_url = info.get("main_url").and_then(|x| x.as_str()).unwrap_or("").to_string();
+  if uri.is_empty() {
+    return Err(format!("小豆图片地址获取失败: {}", text.chars().take(180).collect::<String>()));
+  }
+  Ok(UploadedXiaodouImage { uri, cdn_url, name: att.name.clone(), format })
+}
+
 pub async fn send_and_stream_reply(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
   prompt: &str,
+  attachments: &[DirectUploadAttachment],
   clear_context: bool,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
   checkpoint: Option<crate::protocol_client::SubmissionCheckpoint<'_, bool>>,
@@ -1253,18 +1348,54 @@ pub async fn send_and_stream_reply(
     client_meta.insert("section_id".to_string(), json!(conv.section_id));
   }
 
+  let mut content_blocks: Vec<Value> = Vec::new();
+  for att in attachments {
+    if !att.mime_type.to_ascii_lowercase().starts_with("image/") {
+      return ProtocolOutcome::FallbackWebView(format!(
+        "小豆协议暂不支持发送非图片附件「{}」，请移除后重试或改发图片",
+        att.name
+      ));
+    }
+    match upload_xiaodou_image(&client, cookie_header, att).await {
+      Ok(img) => content_blocks.push(json!({
+        "block_type": 10052,
+        "content": {
+          "attachment_block": { "attachments": [{
+            "type": 1,
+            "identifier": Uuid::new_v4().to_string(),
+            "image": {
+              "name": img.name,
+              "uri": img.uri,
+              "image_ori": { "url": img.cdn_url, "width": 64, "height": 64, "format": img.format, "url_formats": {} }
+            },
+            "parse_state": 0,
+            "review_state": 0
+          }]},
+          "pc_event_block": ""
+        },
+        "block_id": Uuid::new_v4().to_string(),
+        "parent_id": "",
+        "meta_info": [],
+        "append_fields": [],
+        "is_finish": true,
+        "patch_type": 2
+      })),
+      Err(e) => return ProtocolOutcome::FallbackWebView(e),
+    }
+  }
+  content_blocks.push(json!({
+    "block_type": 10000,
+    "content": { "text_block": { "text": prompt } },
+    "block_id": block_id,
+    "parent_id": "",
+    "meta_info": [],
+    "append_fields": []
+  }));
   let body = json!({
     "client_meta": Value::Object(client_meta),
     "messages": [{
       "local_message_id": local_msg_id,
-      "content_block": [{
-        "block_type": 10000,
-        "content": { "text_block": { "text": prompt } },
-        "block_id": block_id,
-        "parent_id": "",
-        "meta_info": [],
-        "append_fields": []
-      }],
+      "content_block": content_blocks,
       "message_status": 0
     }],
     "option": {
@@ -1635,6 +1766,54 @@ fn collect_set_cookies(headers: &HeaderMap, default_host: &str, out: &mut BTreeM
   }
 }
 
+// Adapted from upstream ldjx7 v0.9.0 (e57c2b0): login cookies often land on
+// subdomains (api-normal/accounts.doubao.com) only, so the www.doubao.com
+// web session and protocol reads miss them. Mirror missing names to the
+// root domain without overwriting an existing root cookie.
+pub fn collect_missing_xiaodou_root_cookies(cookies: &[ImportedCookieSpec]) -> Vec<ImportedCookieSpec> {
+  use std::collections::HashSet;
+
+  let mut existing_root_names: HashSet<String> = HashSet::new();
+  for c in cookies {
+    let name = c.name.trim();
+    if name.is_empty() {
+      continue;
+    }
+    let dom = c.domain.trim().to_ascii_lowercase();
+    if dom == ".doubao.com" || dom == "doubao.com" || dom == "www.doubao.com" {
+      existing_root_names.insert(name.to_ascii_lowercase());
+    }
+  }
+
+  let mut added_names: HashSet<String> = HashSet::new();
+  let mut out: Vec<ImportedCookieSpec> = Vec::new();
+  for c in cookies {
+    let name = c.name.trim();
+    if name.is_empty() || c.value.is_empty() {
+      continue;
+    }
+    let bare = c.domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    if bare != "doubao.com" && !bare.ends_with(".doubao.com") {
+      continue;
+    }
+    let key = name.to_ascii_lowercase();
+    if existing_root_names.contains(&key) || !added_names.insert(key) {
+      continue;
+    }
+    let mut cloned = c.clone();
+    cloned.domain = ".doubao.com".to_string();
+    cloned.path = "/".to_string();
+    out.push(cloned);
+  }
+  out
+}
+
+pub fn normalize_xiaodou_web_cookies(mut cookies: Vec<ImportedCookieSpec>) -> Vec<ImportedCookieSpec> {
+  let extra = collect_missing_xiaodou_root_cookies(&cookies);
+  cookies.extend(extra);
+  cookies
+}
+
 fn cookie_map_to_header(map: &BTreeMap<(String, String), ImportedCookieSpec>) -> String {
   let mut by_name = BTreeMap::<String, String>::new();
   for spec in map.values() {
@@ -1838,7 +2017,7 @@ pub async fn poll_qr_login(proxy_url: Option<&url::Url>, token: &str) -> Xiaodou
     "confirmed" => {
       let redir = data.get("redirect_url").and_then(|v| v.as_str());
       follow_passport_redirects(&client, redir, &mut cookie_map).await;
-      let cookies: Vec<ImportedCookieSpec> = cookie_map.into_values().collect();
+      let cookies = normalize_xiaodou_web_cookies(cookie_map.into_values().collect());
       XiaodouQrPollOutcome::Confirmed { cookies }
     }
     _ => XiaodouQrPollOutcome::New,
@@ -2189,7 +2368,7 @@ pub async fn verify_sms_login(
   }
 
   Ok(XiaodouSmsLoginResult {
-    cookies: cookie_map.into_values().collect(),
+    cookies: normalize_xiaodou_web_cookies(cookie_map.into_values().collect()),
   })
 }
 
@@ -2602,5 +2781,37 @@ mod tests {
     assert_eq!(acc.media[1].url, "https://cdn.doubao.com/gen/vid-01.mp4");
     assert_eq!(acc.media[2].kind, "document");
     assert_eq!(acc.media[2].name.as_deref(), Some("notes.txt"));
+  }
+
+  #[test]
+  fn xiaodou_root_cookie_normalization_mirrors_subdomains_without_duplicates() {
+    let mk = |name: &str, value: &str, domain: &str| ImportedCookieSpec {
+      name: name.to_string(),
+      value: value.to_string(),
+      domain: domain.to_string(),
+      path: "/passport".to_string(),
+      secure: true,
+      http_only: true,
+      same_site: Some("lax".to_string()),
+      max_age_secs: Some(3600),
+    };
+    let input = vec![
+      mk("sessionid", "s_root", ".doubao.com"),
+      mk("sessionid", "s_api", "api-normal.doubao.com"),
+      mk("sid_tt", "sid_1", "api-normal.doubao.com"),
+      mk("sid_guard", "guard_1", "accounts.doubao.com"),
+      mk("sid_tt", "sid_dup", "accounts.doubao.com"),
+      mk("other_tok", "x", "bytedance.com"),
+    ];
+    let missing = collect_missing_xiaodou_root_cookies(&input);
+    assert_eq!(missing.len(), 2);
+    assert_eq!(missing[0].name, "sid_tt");
+    assert_eq!(missing[0].value, "sid_1");
+    assert_eq!(missing[0].domain, ".doubao.com");
+    assert_eq!(missing[0].path, "/");
+    assert_eq!(missing[1].name, "sid_guard");
+    assert_eq!(missing[1].domain, ".doubao.com");
+    assert_eq!(missing[1].path, "/");
+    assert_eq!(normalize_xiaodou_web_cookies(input).len(), 8);
   }
 }

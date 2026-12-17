@@ -156,6 +156,7 @@ impl SessionManager {
     let prompt = if !user_uploads.is_empty()
       && !member_key.provider_id.is_hark()
       && !member_key.provider_id.is_muse()
+      && !member_key.provider_id.is_xiaodou()
     {
       let notes = user_uploads
         .iter()
@@ -347,6 +348,7 @@ impl SessionManager {
         proxy_url.as_ref(),
         &cookie_header,
         &prompt,
+        &user_uploads,
         false,
         Some(prog_tx.clone()),
         Some(&checkpoint),
@@ -774,6 +776,7 @@ impl SessionManager {
           proxy.as_ref(),
           &cookie_all,
           "请只回复两个字母：OK",
+          &[],
           false,
           None,
           None,

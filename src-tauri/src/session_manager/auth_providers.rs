@@ -83,9 +83,72 @@ impl SessionManager {
           "doubao.com".to_string(),
           "www.doubao.com".to_string(),
           "api-normal.doubao.com".to_string(),
+          "accounts.doubao.com".to_string(),
         ],
       )
       .await
+  }
+
+  // Adapted from upstream v0.9.0: before opening the Xiaodou web session on
+  // desktop, mirror any subdomain-only login cookies to .doubao.com so the
+  // www session is not treated as logged out. Best-effort, never blocks open.
+  #[cfg(desktop)]
+  pub(super) async fn ensure_xiaodou_webview_cookies(&self, app: &AppHandle, key: &AccountKey) {
+    if !key.provider_id.is_xiaodou() {
+      return;
+    }
+    let hosts = vec![
+      "doubao.com".to_string(),
+      "www.doubao.com".to_string(),
+      "api-normal.doubao.com".to_string(),
+      "accounts.doubao.com".to_string(),
+    ];
+    #[cfg(target_os = "macos")]
+    let all_specs = {
+      let Ok(parsed_uuid) = Uuid::parse_str(&key.uuid) else {
+        return;
+      };
+      platform::read_macos_cookie_specs_for_hosts(app, parsed_uuid, hosts)
+        .await
+        .unwrap_or_default()
+    };
+    #[cfg(windows)]
+    let all_specs = self
+      .read_windows_cookie_specs_for_hosts(app, key, hosts)
+      .await
+      .unwrap_or_default();
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let all_specs: Vec<platform::ImportedCookieSpec> = {
+      let _ = &hosts;
+      Vec::new()
+    };
+
+    let missing = crate::protocol_xiaodou::collect_missing_xiaodou_root_cookies(&all_specs);
+    if missing.is_empty() {
+      return;
+    }
+    let Some((proxy_raw, profile_dir)) = ({
+      let locked = self.inner.lock().await;
+      locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+        .map(|a| {
+          (
+            a.proxy_url.clone().unwrap_or_default(),
+            locked.app_data_dir.join("profiles").join(&key.uuid),
+          )
+        })
+    }) else {
+      return;
+    };
+    let Ok(entry_url) = Url::parse("https://www.doubao.com/") else {
+      return;
+    };
+    let _ = self
+      .write_imported_cookies_to_store(app, key, &entry_url, &proxy_raw, &profile_dir, &missing)
+      .await;
   }
 
   pub(super) fn clear_pending_cue_login(&self, uuid: &str) {

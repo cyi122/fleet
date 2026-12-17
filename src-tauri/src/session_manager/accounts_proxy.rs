@@ -1914,6 +1914,11 @@ impl SessionManager {
       &spec.cookie_hosts(),
       (now_ms() / 1000) as i64,
     )?;
+    let specs = if provider_id.is_xiaodou() {
+      crate::protocol_xiaodou::normalize_xiaodou_web_cookies(specs)
+    } else {
+      specs
+    };
     let cookie_hint = platform::extract_identity_hint_from_cookies(&specs);
 
     let win_cold_summary = self

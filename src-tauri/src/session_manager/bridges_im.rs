@@ -202,6 +202,7 @@ impl SessionManager {
             proxy_url.as_ref(),
             &cookie_header,
             prompt,
+            attachments,
             true,
             progress_tx.clone(),
             None,

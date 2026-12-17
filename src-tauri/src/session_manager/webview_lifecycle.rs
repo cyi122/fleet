@@ -1953,6 +1953,9 @@ impl SessionManager {
     let uses_proxy = proxy_url.is_some();
 
     platform::verify_desktop_profile_binding(webview, uuid, &profile_dir).await?;
+    if key.provider_id.is_xiaodou() {
+      self.ensure_xiaodou_webview_cookies(app, key).await;
+    }
     #[cfg(windows)]
     platform::configure_windows_timezone(webview, timezone.as_deref()).await?;
     #[cfg(not(windows))]

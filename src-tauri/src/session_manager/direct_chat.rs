@@ -1623,6 +1623,7 @@ impl SessionManager {
               proxy_url.as_ref(),
               &cookie_header,
               xd_prompt,
+              &attachments,
               clear_ctx,
               Some(prog_tx.clone()),
               None,
