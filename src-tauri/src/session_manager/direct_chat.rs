@@ -1626,6 +1626,7 @@ impl SessionManager {
               xd_prompt,
               &attachments,
               clear_ctx,
+              None,
               Some(prog_tx.clone()),
               None,
             )

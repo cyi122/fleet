@@ -1306,6 +1306,10 @@ pub async fn send_and_stream_reply(
   prompt: &str,
   attachments: &[DirectUploadAttachment],
   clear_context: bool,
+  // None = direct chat (recent conversation); Some(None) = group chat
+  // without a bound thread yet (create a dedicated conversation, never
+  // reuse the direct-chat one); Some(Some(url)) = group bound thread.
+  dedicated_thread: Option<Option<&str>>,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
   checkpoint: Option<crate::protocol_client::SubmissionCheckpoint<'_, bool>>,
 ) -> ProtocolOutcome<ProtocolReply> {
@@ -1334,18 +1338,27 @@ pub async fn send_and_stream_reply(
   let local_msg_id = Uuid::new_v4().to_string().to_uppercase();
   let block_id = Uuid::new_v4().to_string();
 
+  // Group isolation: resolve the conversation to write into.
+  let (target_conv_id, target_section_id) = match dedicated_thread {
+    None => (conv.conversation_id.clone(), conv.section_id.clone()),
+    Some(Some(url)) => (
+      url.rsplit('/').next().unwrap_or_default().trim().to_string(),
+      String::new(),
+    ),
+    Some(None) => (String::new(), String::new()),
+  };
   let mut client_meta = serde_json::Map::new();
   client_meta.insert(
     "local_conversation_id".to_string(),
     json!(XIAODOU_LOCAL_CONV_ID),
   );
   client_meta.insert("bot_id".to_string(), json!(conv.bot_id));
-  if !conv.conversation_id.is_empty() {
-    client_meta.insert("conversation_id".to_string(), json!(conv.conversation_id));
+  if !target_conv_id.is_empty() {
+    client_meta.insert("conversation_id".to_string(), json!(target_conv_id));
   }
-  if !conv.section_id.is_empty() {
-    client_meta.insert("last_section_id".to_string(), json!(conv.section_id));
-    client_meta.insert("section_id".to_string(), json!(conv.section_id));
+  if !target_section_id.is_empty() {
+    client_meta.insert("last_section_id".to_string(), json!(target_section_id));
+    client_meta.insert("section_id".to_string(), json!(target_section_id));
   }
 
   let mut content_blocks: Vec<Value> = Vec::new();
@@ -1414,7 +1427,7 @@ pub async fn send_and_stream_reply(
       "resend_for_regen": false,
       "scene_type": 0,
       "unique_key": local_msg_id,
-      "need_create_conversation": conv.conversation_id.is_empty(),
+      "need_create_conversation": target_conv_id.is_empty(),
       "conversation_init_option": {}
     },
     "ext": {
@@ -1601,7 +1614,7 @@ pub async fn send_and_stream_reply(
   let final_conv_id = acc
     .conversation_id
     .filter(|s| !s.is_empty())
-    .unwrap_or(conv.conversation_id);
+    .unwrap_or(target_conv_id);
   let thread_url = if final_conv_id.is_empty() {
     None
   } else {

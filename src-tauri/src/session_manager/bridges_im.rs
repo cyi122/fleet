@@ -205,6 +205,7 @@ impl SessionManager {
             prompt,
             attachments,
             true,
+            None,
             progress_tx.clone(),
             None,
           )

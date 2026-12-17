@@ -350,6 +350,7 @@ impl SessionManager {
         &prompt,
         &user_uploads,
         false,
+        Some(bound_thread_url.as_deref()),
         Some(prog_tx.clone()),
         Some(&checkpoint),
       )
@@ -791,6 +792,7 @@ impl SessionManager {
           "请只回复两个字母：OK",
           &[],
           false,
+          None,
           None,
           None,
         )
