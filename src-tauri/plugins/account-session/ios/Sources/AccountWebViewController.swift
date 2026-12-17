@@ -1812,13 +1812,56 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     const host = (location.hostname || '').toLowerCase();
     const path = (location.pathname || '').toLowerCase();
     const isMetaCenter = host === 'accountscenter.meta.com';
-    const isPrimary = host === 'muse.ai' || host.endsWith('.muse.ai') || host === 'app.hark.com' || host.endsWith('.hark.com') || host === 'cue.im' || host.endsWith('.cue.im') || host === 'manus.im' || host.endsWith('.manus.im') || host === 'doubao.com' || host.endsWith('.doubao.com');
+    const isNewWebMember = host === 'chatgpt.com' || host.endsWith('.chatgpt.com') || host === 'claude.ai' || host.endsWith('.claude.ai') || host === 'gemini.google.com' || host.endsWith('.gemini.google.com') || host === 'deepseek.com' || host.endsWith('.deepseek.com') || host === 'moonshot.cn' || host.endsWith('.moonshot.cn') || host === 'kimi.com' || host.endsWith('.kimi.com') || host === 'qianwen.com' || host.endsWith('.qianwen.com') || host === 'instinct.com' || host.endsWith('.instinct.com') || host === 'grok.com' || host.endsWith('.grok.com');
+    const isPrimary = host === 'muse.ai' || host.endsWith('.muse.ai') || host === 'app.hark.com' || host.endsWith('.hark.com') || host === 'cue.im' || host.endsWith('.cue.im') || host === 'manus.im' || host.endsWith('.manus.im') || host === 'doubao.com' || host.endsWith('.doubao.com') || isNewWebMember;
     const isExtLogin = host === 'meta.com' || host.endsWith('.meta.com') || host === 'facebook.com' || host.endsWith('.facebook.com') || host === 'appleid.apple.com';
     const loginInputs = document.querySelectorAll('input[type="email"], input[type="password"], input[type="tel"], input[autocomplete="one-time-code"], input[autocomplete*="email" i], input[inputmode="email"], input[inputmode="numeric"], input[name*="email" i], input[name*="phone" i], input[name*="code" i], input[name*="otp" i], input[id*="email" i], input[id*="code" i], input[id*="otp" i], input[maxlength="1"], input[maxlength="6"], input[placeholder*="邮箱"], input[placeholder*="手机"], input[placeholder*="验证码"], input[placeholder*="email" i], input[placeholder*="phone" i], input[placeholder*="code" i], input[aria-label*="邮箱"], input[aria-label*="验证码"], input[aria-label*="email" i], input[aria-label*="code" i]');
     const hasLoginInput = Array.from(loginInputs).some((i) => !i.disabled && !i.readOnly && i.getBoundingClientRect().width > 20);
     const activeEl = document.activeElement;
     const hasFocusedInput = Boolean(activeEl && activeEl.tagName === 'INPUT' && !activeEl.disabled && !activeEl.readOnly);
     const hasComposer = Array.from(document.querySelectorAll('textarea, [contenteditable="true"]')).some((el) => !el.disabled && !el.readOnly && el.getBoundingClientRect().width > 100);
+    const hasVisibleLoginEntry = () => {
+      const labelRe = /^(?:登录|立即登录|登录\/注册|登录注册|注册|免费注册|log in|login|sign in|sign up|sign up for free)$/i;
+      const els = document.querySelectorAll('button, a, [role="button"]');
+      for (const el of els) {
+        if (!el.isConnected || el.disabled) continue;
+        const rawText = ((el.textContent || '') + '').replace(/\s+/g, ' ').trim();
+        const aria = (((el.getAttribute && el.getAttribute('aria-label')) || '') + '').replace(/\s+/g, ' ').trim();
+        if (rawText.length > 24 && aria.length > 24) continue;
+        const label = rawText.length <= 24 ? ((el.innerText || rawText) + '').replace(/\s+/g, ' ').trim() : '';
+        if (!labelRe.test(label) && !labelRe.test(aria)) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width < 20 || r.height < 14) continue;
+        if (r.bottom < 0 || r.right < 0 || r.top > window.innerHeight || r.left > window.innerWidth) continue;
+        let cur = el;
+        let hidden = false;
+        for (let d = 0; cur && cur.nodeType === 1 && d < 6; d++) {
+          try {
+            const st = getComputedStyle(cur);
+            if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.05) { hidden = true; break; }
+          } catch (_) {}
+          cur = cur.parentElement;
+        }
+        if (!hidden) return true;
+      }
+      return false;
+    };
+    const extractQwenGreetingName = () => {
+      if (!(host === 'qianwen.com' || host.endsWith('.qianwen.com'))) return '';
+      const els = document.querySelectorAll('h1, h2, [class*="greeting" i], [class*="welcome" i]');
+      for (const el of els) {
+        const txt = ((el.innerText || el.textContent || '') + '').replace(/\s+/g, ' ').trim();
+        const m = txt.match(/^你好[，,]\s*([^\s，。！？、；：,.!?;:'"“”‘’()（）\[\]【】]{2,24})$/);
+        if (!m) continue;
+        const name = m[1].trim();
+        if (/^(?:朋友|用户|同学|主人|千问|通义千问|qwen)$/i.test(name)) continue;
+        if (name.startsWith('我是')) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width < 40 || r.height < 16) continue;
+        return name;
+      }
+      return '';
+    };
     const bodyText = (document.body && document.body.innerText) || '';
     const bad = /^(support|privacy|help|legal|press|noreply|no-reply|info|security|contact|abuse|feedback|sales|terms|hello|team|admin)@/i;
     const providerMail = /@(?:[a-z0-9-]+\.)?(?:muse\.ai|hark\.com|cue\.im|manus\.im|meta\.com|facebook\.com)$/i;
@@ -1855,6 +1898,9 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       }
     }
     if (/^\/(login|signin|signup|auth|sso|verify-phone)(?:\/|$)/.test(path)) {
+      return JSON.stringify({ auth: false, loggedOut: true, staleSession: false, typed, email: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null });
+    }
+    if (isNewWebMember && hasVisibleLoginEntry()) {
       return JSON.stringify({ auth: false, loggedOut: true, staleSession: false, typed, email: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null });
     }
     const isDomLoginSuspected = (!hasComposer && (hasLoginInput || hasFocusedInput)) || (!hasComposer && /登录或创建账户|登录\s*Muse|Log in to Muse|使用其他账户|Use another account|Log in or sign up|Sign in to|登录以继续|通过\s*Google\s*继续|Continue with Google|通过\s*Apple\s*继续|Continue with Apple|Continue with email|使用邮箱继续|输入验证码|验证码|verification code|enter the code|Enter code|check your email|检查你的邮箱|手机号或邮箱/i.test(bodyText));
@@ -1894,7 +1940,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     if (bm) cands.push(...bm);
     const clean = cands.map((x) => String(x).toLowerCase()).filter((x) => !bad.test(x) && !x.endsWith('@example.com'));
     const foundEmail = clean.find((e) => !providerMail.test(e)) || clean[0] || '';
-    return JSON.stringify({ auth: true, loggedOut: false, staleSession: false, typed, email: foundEmail, avatar: '', quotaText, quotaPct, quotaDetail: detail });
+    return JSON.stringify({ auth: true, loggedOut: false, staleSession: false, typed: typed || extractQwenGreetingName(), email: foundEmail, avatar: '', quotaText, quotaPct, quotaDetail: detail });
   } catch (_) {
     return JSON.stringify({ auth: false, loggedOut: false, staleSession: false, typed: '', email: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null });
   }
@@ -1975,8 +2021,8 @@ extension AccountWebViewController: WKDownloadDelegate {
           showDownloadMessage(
             title: AccountSessionLanguage.text("下载完成", "Download complete"),
             message: AccountSessionLanguage.text(
-              "已保存到「文件」→「叠号」→ Downloads：\(name)",
-              "Saved in Files → 叠号 → Downloads: \(name)"
+              "已保存到「文件」→「舰队」→ Downloads：\(name)",
+              "Saved in Files → 舰队 → Downloads: \(name)"
             )
           )
           return

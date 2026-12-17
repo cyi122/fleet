@@ -7,11 +7,13 @@ use tauri::Emitter;
 use url::Url;
 
 const LATEST_MANIFEST_URL: &str =
-  "https://github.com/cyi122/multi-agent-account-manager/releases/latest/download/latest.json";
+  "https://github.com/cyi122/fleet/releases/latest/download/latest.json";
 const GITHUB_LATEST_API_URL: &str =
-  "https://api.github.com/repos/cyi122/multi-agent-account-manager/releases/latest";
+  "https://api.github.com/repos/cyi122/fleet/releases/latest";
 const RELEASES_PAGE_URL: &str =
-  "https://github.com/cyi122/multi-agent-account-manager/releases";
+  "https://github.com/cyi122/fleet/releases";
+const LATEST_RELEASE_PAGE_URL: &str =
+  "https://github.com/cyi122/fleet/releases/latest";
 
 static UPDATE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
@@ -325,6 +327,17 @@ async fn fetch_text_with_status(
   }
 }
 
+fn parse_release_tag_from_page(page: &str) -> Option<String> {
+  let marker = "/releases/tag/";
+  let start = page.find(marker)? + marker.len();
+  let rest = &page[start..];
+  let end = rest
+    .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+')))
+    .unwrap_or(rest.len());
+  let tag = &rest[..end];
+  if tag.is_empty() { None } else { Some(tag.to_string()) }
+}
+
 pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, String> {
   let current_version = app.package_info().version.to_string();
   let platform_key = crate::platform::current_platform_name();
@@ -354,6 +367,32 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
         release_page_url: manifest
           .release_page_url
           .unwrap_or_else(|| RELEASES_PAGE_URL.to_string()),
+      });
+    }
+  }
+
+  // releases/latest 跳转页解析 tag，避免未认证 GitHub API 403 限流。
+  if let Ok((200..=299, page)) =
+    fetch_text_with_status(app, LATEST_RELEASE_PAGE_URL, &user_agent, Some("text/html")).await
+  {
+    if let Some(tag) = parse_release_tag_from_page(&page) {
+      let latest_version = clean_version(&tag).to_string();
+      let has_update = is_newer_version(&current_version, &latest_version);
+      return Ok(UpdateCheckResult {
+        current_version: current_version.clone(),
+        latest_version: if latest_version.is_empty() {
+          current_version
+        } else {
+          latest_version
+        },
+        has_update,
+        release_notes: String::new(),
+        pub_date: None,
+        download_url: None,
+        sha256: None,
+        filename: None,
+        size: None,
+        release_page_url: format!("{RELEASES_PAGE_URL}/tag/{tag}"),
       });
     }
   }

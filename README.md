@@ -11,7 +11,7 @@
 
 **简体中文** | [English](README.en.md)
 
-[![Release](https://img.shields.io/github/v/release/cyi122/multi-agent-account-manager?style=flat-square&label=Release)](https://github.com/cyi122/multi-agent-account-manager/releases)
+[![Release](https://img.shields.io/github/v/release/cyi122/fleet?style=flat-square&label=Release)](https://github.com/cyi122/fleet/releases)
 [![Platforms](https://img.shields.io/badge/Platforms-Android%20%7C%20iOS-2ea44f?style=flat-square)](#下载与安装)
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue?style=flat-square)](LICENSE)
 [![LINUX DO](https://img.shields.io/badge/Community-LINUX%20DO-0064e0?style=flat-square)](https://linux.do/)
@@ -251,7 +251,7 @@
 
 ## 下载与安装
 
-前往 [GitHub Releases](https://github.com/cyi122/multi-agent-account-manager/releases) 下载对应平台安装包：
+前往 [GitHub Releases](https://github.com/cyi122/fleet/releases) 下载对应平台安装包：
 
 | 平台 | 下载文件 | 架构 / 系统要求 |
 | --- | --- | --- |

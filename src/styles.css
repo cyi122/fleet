@@ -13916,3 +13916,77 @@ body.wx-col-resizing * {
 .phone-shot{max-width:100%;border-radius:12px;margin:8px 0}
 .phone-result{white-space:pre-wrap;word-break:break-word;max-height:240px;overflow:auto;background:rgba(120,135,160,.12);border-radius:10px;padding:10px;font-size:12px}
 .phone-tutorial-list{margin:8px 0;padding-left:20px;line-height:1.7;font-size:14px}
+
+/* 群成员标灰（未登录/误判失效仍可见可选） */
+.group-member-option.ineligible { opacity: .55; filter: grayscale(.7); }
+.group-member-option.ineligible.selected { opacity: .85; }
+.group-option-sub.ineligible-tag { color: #e67e22; }
+
+/* ===== 舰队 0.3.0 苹果风（老大批准小样：极简白底/毛玻璃/大留白/大字/克制蓝） ===== */
+:root { --primary: #0071e3; --primary-hover: #0077ed; --primary-soft: rgba(0,113,227,.1); }
+:root[data-platform="ios"], :root[data-platform="ios"] body, :root[data-platform="ios"] #app { background: #f5f5f7; }
+.wx-mobile {
+  --lg-mob-card-bg: rgba(255,255,255,.72);
+  --lg-mob-card-hover: rgba(255,255,255,.9);
+  --lg-mob-card-shadow: inset 0 1px 0 rgba(255,255,255,.9), 0 8px 24px rgba(0,0,0,.05);
+  --wx-mob-surface: rgba(255,255,255,.72);
+  --wx-mob-search-bg: rgba(255,255,255,.72);
+  --wx-mob-accent: #0071e3;
+  --wx-mob-bubble-ai: rgba(255,255,255,.82);
+  --wx-mob-bubble-user: linear-gradient(135deg,#0a84ff,#0071e3);
+  background: linear-gradient(180deg,#fbfbfd 0%,#f5f5f7 55%,#eef1f6 100%);
+}
+.wx-mobile .lg-blobs-mobile { opacity: .35; }
+.wx-mobile .mobile-im-title { font-size: 30px; font-weight: 700; letter-spacing: -.02em; color: #1d1d1f; }
+.wx-mobile .wx-mob-search-bar { height: 42px; border-radius: 14px; margin: 4px 16px 10px; }
+.wx-chat-filter-bar.is-mobile { margin: 0 16px 12px; border-radius: 999px; padding: 4px; }
+.wx-chat-filter-bar.is-mobile .wx-chat-filter-pill { border-radius: 999px; font-size: 13.5px; padding: 6px 14px; }
+.wx-mobile .wx-mob-chat-list { padding: 2px 16px; gap: 10px; }
+.wx-mobile .wx-mob-chat-row { border-radius: 20px; padding: 14px 16px; }
+.wx-mobile .wx-chat-name { font-size: 16px; font-weight: 650; letter-spacing: -.01em; }
+.wx-mobile .wx-chat-preview { font-size: 13px; color: #6e6e73; }
+.wx-mobile .wx-mob-chat-row .wx-chat-avatar { border-radius: 14px; }
+.wx-mobile .mini-quota-track, .wx-mobile .quota-bar-track { height: 5px; border-radius: 999px; background: rgba(0,0,0,.07); }
+.wx-mobile .mini-quota-fill, .wx-mobile .quota-bar-fill { border-radius: 999px; background: linear-gradient(90deg,#0a84ff,#0071e3); }
+.wx-mobile .mobile-bottom-nav {
+  margin: 0 16px calc(env(safe-area-inset-bottom,0px) + 10px);
+  border-radius: 999px; border: 1px solid rgba(255,255,255,.65);
+  background: rgba(255,255,255,.72);
+  backdrop-filter: blur(20px) saturate(170%); -webkit-backdrop-filter: blur(20px) saturate(170%);
+  box-shadow: 0 12px 32px rgba(0,0,0,.10); padding: 6px;
+}
+.wx-mobile .mobile-nav-item { border-radius: 999px; padding: 6px 2px; }
+.wx-mobile .mobile-nav-item.active { background: rgba(0,113,227,.12); color: #0071e3; }
+.wx-mobile .group-messages { padding: 16px 16px 28px; gap: 14px; }
+.wx-mobile .group-msg.assistant .group-bubble { border-radius: 20px; border-bottom-left-radius: 6px; padding: 11px 15px; font-size: 15px; line-height: 1.55; box-shadow: 0 4px 16px rgba(0,0,0,.04); }
+.wx-mobile .group-msg.user .group-bubble { border-radius: 20px; border-bottom-right-radius: 6px; padding: 11px 15px; font-size: 15px; line-height: 1.55; }
+.wx-mobile .group-msg-name { font-size: 12px; font-weight: 600; color: #6e6e73; }
+.wx-mobile .group-composer { padding: 10px 14px calc(env(safe-area-inset-bottom,0px) + 12px); background: transparent; }
+.wx-mobile .composer-input-box { border-radius: 24px; background: rgba(255,255,255,.8); backdrop-filter: blur(18px) saturate(170%); -webkit-backdrop-filter: blur(18px) saturate(170%); box-shadow: 0 8px 24px rgba(0,0,0,.06); }
+.wx-mobile .group-send-btn { border-radius: 999px; background: #0071e3; }
+.wx-mobile .workflow-mode-group .btn, .wx-mobile .group-target-chip, .wx-mobile .group-member-chip { border-radius: 999px; }
+.wx-mobile .me-scroll-content { padding: 8px 16px 110px; }
+.wx-mobile .me-profile-card, .wx-mobile .me-section { border-radius: 22px; background: rgba(255,255,255,.72); backdrop-filter: blur(18px) saturate(170%); -webkit-backdrop-filter: blur(18px) saturate(170%); box-shadow: 0 8px 24px rgba(0,0,0,.05); margin-bottom: 14px; }
+.wx-mobile .me-section-title { font-size: 13px; font-weight: 650; color: #6e6e73; letter-spacing: .02em; }
+.wx-mobile .me-cell { padding: 14px 16px; }
+.wx-mobile .me-cell-label { font-size: 15px; }
+.wx-mobile .mobile-quick-menu { border-radius: 24px; background: rgba(255,255,255,.82); backdrop-filter: blur(22px) saturate(170%); -webkit-backdrop-filter: blur(22px) saturate(170%); box-shadow: 0 18px 44px rgba(0,0,0,.14); padding: 8px; }
+.wx-mobile .mobile-quick-item { border-radius: 16px; padding: 12px 14px; font-size: 15px; }
+.wx-mobile .inline-modal:not(.direct-fullscreen-overlay) .modal-card { border-radius: 26px; }
+:root[data-theme="dark"] .wx-mobile {
+  --lg-mob-card-bg: rgba(255,255,255,.07); --wx-mob-surface: rgba(255,255,255,.07);
+  --wx-mob-search-bg: rgba(255,255,255,.07); --wx-mob-bubble-ai: rgba(255,255,255,.09);
+  background: linear-gradient(180deg,#0b0b0f 0%,#101016 60%,#0d1117 100%);
+}
+:root[data-theme="dark"] .wx-mobile .mobile-im-title { color: #f5f5f7; }
+:root[data-theme="dark"] .wx-mobile .mobile-bottom-nav,
+:root[data-theme="dark"] .wx-mobile .me-profile-card,
+:root[data-theme="dark"] .wx-mobile .me-section,
+:root[data-theme="dark"] .wx-mobile .mobile-quick-menu,
+:root[data-theme="dark"] .wx-mobile .composer-input-box { background: rgba(28,28,32,.72); border-color: rgba(255,255,255,.12); }
+.wx-mobile .mobile-quick-menu { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; max-height: 70vh; overflow-y: auto; }
+.wx-mobile .mobile-quick-item { display: flex; align-items: center; gap: 8px; text-align: left; background: rgba(255,255,255,.55); }
+.wx-mobile .mobile-quick-item .quick-tag { margin-left: auto; font-size: 10.5px; font-weight: 650; color: #0071e3; background: rgba(0,113,227,.1); padding: 2px 7px; border-radius: 999px; flex-shrink: 0; }
+:root[data-theme="dark"] .wx-mobile .mobile-quick-item { background: rgba(255,255,255,.06); }
+.wx-mobile .mobile-quick-item { color: var(--text-main); }
+.wx-mobile .mobile-quick-item + .mobile-quick-item { border-top: none; }

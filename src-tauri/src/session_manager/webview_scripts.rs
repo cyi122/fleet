@@ -1891,12 +1891,23 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
     } catch (_) {}
     const host = (location.hostname || '').toLowerCase();
     const path = (location.pathname || '').toLowerCase();
+    const isNewWebMember =
+      host === 'chatgpt.com' || host.endsWith('.chatgpt.com') ||
+      host === 'claude.ai' || host.endsWith('.claude.ai') ||
+      host === 'gemini.google.com' || host.endsWith('.gemini.google.com') ||
+      host === 'deepseek.com' || host.endsWith('.deepseek.com') ||
+      host === 'moonshot.cn' || host.endsWith('.moonshot.cn') ||
+      host === 'kimi.com' || host.endsWith('.kimi.com') ||
+      host === 'qianwen.com' || host.endsWith('.qianwen.com') ||
+      host === 'instinct.com' || host.endsWith('.instinct.com') ||
+      host === 'grok.com' || host.endsWith('.grok.com');
     const isPrimary =
       host === 'muse.ai' || host.endsWith('.muse.ai') ||
       host === 'app.hark.com' || host.endsWith('.hark.com') ||
       host === 'cue.im' || host.endsWith('.cue.im') ||
       host === 'manus.im' || host.endsWith('.manus.im') ||
-      host === 'doubao.com' || host.endsWith('.doubao.com');
+      host === 'doubao.com' || host.endsWith('.doubao.com') ||
+      isNewWebMember;
     const isMetaAccountCenter = host === 'accountscenter.meta.com';
     const isExternalLoginHost =
       host === 'meta.com' || host.endsWith('.meta.com') ||
@@ -1971,6 +1982,48 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
       const r = el.getBoundingClientRect();
       return r.width > 120 && r.height > 20;
     });
+    const hasVisibleLoginEntry = () => {
+      const labelRe = /^(?:登录|立即登录|登录\/注册|登录注册|注册|免费注册|log in|login|sign in|sign up|sign up for free)$/i;
+      const els = document.querySelectorAll('button, a, [role="button"]');
+      for (const el of els) {
+        if (!el.isConnected || el.disabled) continue;
+        const rawText = ((el.textContent || '') + '').replace(/\s+/g, ' ').trim();
+        const aria = (((el.getAttribute && el.getAttribute('aria-label')) || '') + '').replace(/\s+/g, ' ').trim();
+        if (rawText.length > 24 && aria.length > 24) continue;
+        const label = rawText.length <= 24 ? ((el.innerText || rawText) + '').replace(/\s+/g, ' ').trim() : '';
+        if (!labelRe.test(label) && !labelRe.test(aria)) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width < 20 || r.height < 14) continue;
+        if (r.bottom < 0 || r.right < 0 || r.top > window.innerHeight || r.left > window.innerWidth) continue;
+        let cur = el;
+        let hidden = false;
+        for (let d = 0; cur && cur.nodeType === 1 && d < 6; d++) {
+          try {
+            const st = getComputedStyle(cur);
+            if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.05) { hidden = true; break; }
+          } catch (_) {}
+          cur = cur.parentElement;
+        }
+        if (!hidden) return true;
+      }
+      return false;
+    };
+    const extractQwenGreetingName = () => {
+      if (!(host === 'qianwen.com' || host.endsWith('.qianwen.com'))) return '';
+      const els = document.querySelectorAll('h1, h2, [class*="greeting" i], [class*="welcome" i]');
+      for (const el of els) {
+        const txt = ((el.innerText || el.textContent || '') + '').replace(/\s+/g, ' ').trim();
+        const m = txt.match(/^你好[，,]\s*([^\s，。！？、；：,.!?;:'"“”‘’()（）\[\]【】]{2,24})$/);
+        if (!m) continue;
+        const name = m[1].trim();
+        if (/^(?:朋友|用户|同学|主人|千问|通义千问|qwen)$/i.test(name)) continue;
+        if (name.startsWith('我是')) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width < 40 || r.height < 16) continue;
+        return name;
+      }
+      return '';
+    };
     if (isExternalLoginHost) {
       if (/^\/(login|signin|signup|auth)\b/.test(path) || hasVisibleLoginInput()) {
         return makeLoggedOut(false);
@@ -2072,6 +2125,9 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
     }
     if (document.readyState !== 'complete') {
       return makeLoading();
+    }
+    if (isNewWebMember && hasVisibleLoginEntry()) {
+      return makeLoggedOut(false);
     }
     if (host.endsWith('muse.ai') && /^\/blocked\b/.test(path)) {
       return makePageError('账号需安全验证或受限，请在右侧处理');
@@ -2299,7 +2355,7 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
       if (window.__maamQuota && window.__maamQuota.text && window.__maamQuota.text !== '剩余额度 100%') {
         return { text: window.__maamQuota.text, pct: window.__maamQuota.pct, detail: null };
       }
-      return { text: '正在同步额度…', pct: null, detail: null };
+      return { text: isNewWebMember ? '' : '正在同步额度…', pct: null, detail: null };
     };
 
     const avatar = extractAvatar();
@@ -2411,7 +2467,7 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
       }
     }
     const foundEmail = validEmails.find((e) => !providerMail.test(e)) || validEmails[0] || '';
-    const displayName = (window.__maamApiName || window.__maamNextFName || '').trim();
+    const displayName = (window.__maamApiName || window.__maamNextFName || extractQwenGreetingName() || '').trim();
     return JSON.stringify({
       auth: true,
       loggedOut: false,

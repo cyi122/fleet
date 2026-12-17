@@ -2236,11 +2236,9 @@ async function openExternalUrlWithFallback(url: string): Promise<void> {
 }
 
 // ---- 检查更新：GitHub Releases latest，失败静默 ----
-const APP_VERSION = "0.2.0";
-const UPDATE_CHECK_URL =
-  "https://api.github.com/repos/cyi122/multi-agent-account-manager/releases/latest";
+const APP_VERSION = "0.3.0";
 const UPDATE_RELEASES_URL =
-  "https://github.com/cyi122/multi-agent-account-manager/releases";
+  "https://github.com/cyi122/fleet/releases";
 let updateCheckDone = false;
 
 function compareVersions(a: string, b: string): number {
@@ -2279,18 +2277,15 @@ function showUpdatePrompt(latestVersion: string, releaseUrl: string): void {
 
 async function checkForUpdate(manual: boolean): Promise<void> {
   try {
-    const ctrl = new AbortController();
-    const timer = window.setTimeout(() => ctrl.abort(), 8000);
-    const res = await fetch(UPDATE_CHECK_URL, {
-      headers: { Accept: "application/vnd.github+json" },
-      signal: ctrl.signal,
-    });
-    window.clearTimeout(timer);
-    if (!res.ok) throw new Error(String(res.status));
-    const data = (await res.json()) as { tag_name?: string; html_url?: string };
-    const latest = (data.tag_name ?? "").replace(/^v/i, "");
-    if (latest && compareVersions(latest, APP_VERSION) > 0) {
-      showUpdatePrompt(latest, data.html_url || UPDATE_RELEASES_URL);
+    // Rust 侧走 releases/latest 跳转解析，避免前端直连 GitHub API 403 限流/CORS。
+    const data = await invoke<{
+      latestVersion?: string;
+      hasUpdate?: boolean;
+      releasePageUrl?: string;
+    }>("check_for_updates");
+    const latest = (data.latestVersion ?? "").replace(/^v/i, "");
+    if (latest && (data.hasUpdate || compareVersions(latest, APP_VERSION) > 0)) {
+      showUpdatePrompt(latest, data.releasePageUrl || UPDATE_RELEASES_URL);
     } else if (manual && snapshot) {
       snapshot.notice = t("已是最新版本（{0}）", APP_VERSION);
       render();
@@ -6696,7 +6691,7 @@ function formatGroupPickerHint(
     return t("暂无可用成员，请先登录网页账号或添加 API / CLI 成员。");
   }
   if (ineligibleCount > 0) {
-    return t("已自动过滤 {0} 个未登录或登录失效网页账号（已选 {1}/30）。", ineligibleCount, selectedCount);
+    return t("{0} 个成员未登录或登录态失效，已标灰显示仍可勾选（已选 {1}/30）。", ineligibleCount, selectedCount);
   }
   return t("支持网页账号与 API / CLI 混合协同（已选 {0}/30）。", selectedCount);
 }
@@ -7666,7 +7661,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   <button id="settings-api-guide-btn" class="settings-nav-link" type="button" title="${tHtml("本应用免费，API Key 自己申请")}">
                     <span>${tHtml("免费 API 申请")}</span>
                   </button>
-                  <button id="settings-github-btn" class="settings-nav-link" type="button" title="github.com/cyi122/multi-agent-account-manager">
+                  <button id="settings-github-btn" class="settings-nav-link" type="button" title="github.com/cyi122/fleet">
                     <span>${tHtml("GitHub 项目主页")}</span>
                   </button>
                   <button id="settings-update-btn" class="settings-nav-link" type="button">
@@ -7892,15 +7887,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const providerGroupsHtml = state.providers
       .filter((p) => p.enabled)
       .map((p) => {
-        const accs = state.accounts.filter((a) => {
-          if (a.providerId !== p.id) return false;
-          if (isAccountGroupEligible(state, a)) return true;
-          return Boolean(
-            editing &&
-              a.authState !== "logged_out" &&
-              gModal.selectedMembers.some((m) => m.providerId === a.providerId && m.uuid === a.uuid)
-          );
-        });
+        // 未登录/误判失效的成员标灰显示不隐藏，仍可勾选（登录检测可能误判）。
+        const accs = state.accounts.filter((a) => a.providerId === p.id);
         if (accs.length === 0) return "";
         return `
           <div class="group-picker-section">
@@ -7943,10 +7931,11 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                           </div>
                         </div>`
                       : "";
+                  const ineligible = !isAccountGroupEligible(state, acc);
                   return `
                     <div class="group-member-wrap">
                       <button
-                        class="group-member-option ${checked ? "selected" : ""}"
+                        class="group-member-option ${checked ? "selected" : ""} ${ineligible ? "ineligible" : ""}"
                         data-toggle-group-member="1"
                         data-member-provider="${escapeHtml(acc.providerId)}"
                         data-member-uuid="${escapeHtml(acc.uuid)}"
@@ -7957,7 +7946,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                         ${renderMemberAvatarNode(state, acc, acc.alias, "mini")}
                         <span class="group-option-meta">
                           <span class="group-option-name">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
-                          ${cookieHint ? `<span class="group-option-sub">${escapeHtml(cookieHint.shortText)}</span>` : ""}
+                          ${ineligible ? `<span class="group-option-sub ineligible-tag">${tHtml("未登录/登录态失效，仍可勾选")}</span>` : cookieHint ? `<span class="group-option-sub">${escapeHtml(cookieHint.shortText)}</span>` : ""}
                         </span>
                       </button>
                       ${subRolesHtml}
@@ -9954,10 +9943,10 @@ function renderMobileQuickMenu(state: ManagerSnapshot): string {
       ${enabledProviders
         .map((p) => {
           const unsupported = isUnsupportedProvider(p);
-          return `<button class="mobile-quick-item ${unsupported ? "is-unsupported" : ""}" data-quick-add-provider="${escapeHtml(p.id)}" ${unsupported ? `title="${tHtml("暂未支持")}" disabled aria-disabled="true"` : ""} type="button">${renderProviderLogo(p, "mobile-quick-logo")}<span>${tHtml("新增 {0} 账号", escapeHtml(localizeProviderShortName(p)))}</span></button>`;
+          return `<button class="mobile-quick-item ${unsupported ? "is-unsupported" : ""}" data-quick-add-provider="${escapeHtml(p.id)}" ${unsupported ? `title="${tHtml("暂未支持")}" disabled aria-disabled="true"` : ""} type="button">${renderProviderLogo(p, "mobile-quick-logo")}<span>${tHtml("新增 {0} 账号", escapeHtml(localizeProviderShortName(p)))}</span><span class="quick-tag">${tHtml("网页")}</span></button>`;
         })
         .join("")}
-      <button class="mobile-quick-item" data-quick-action="external" type="button">${ICON_USER_PLUS}<span>${tHtml("API / CLI 成员")}</span></button>
+      <button class="mobile-quick-item" data-quick-action="external" type="button">${ICON_USER_PLUS}<span>${tHtml("API / CLI 成员")}</span><span class="quick-tag">API</span></button>
       <button class="mobile-quick-item" data-quick-action="sync" type="button">${ICON_SYNC}<span>${tHtml("多端加密同步")}</span></button>
     </div>
   `;
@@ -10665,7 +10654,7 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
           <button id="github-home-btn" class="me-cell" type="button">
             <span class="me-cell-main">
               <span class="me-cell-label">${tHtml("GitHub 项目主页")}</span>
-              <span class="me-cell-sub">cyi122/multi-agent-account-manager</span>
+              <span class="me-cell-sub">cyi122/fleet</span>
             </span>
             <span class="me-cell-arrow">›</span>
           </button>
@@ -15089,10 +15078,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   });
 
   document.querySelector("#settings-github-btn")?.addEventListener("click", () => {
-    void openExternalUrlWithFallback("https://github.com/cyi122/multi-agent-account-manager");
+    void openExternalUrlWithFallback("https://github.com/cyi122/fleet");
   });
   document.querySelector("#github-home-btn")?.addEventListener("click", () => {
-    void openExternalUrlWithFallback("https://github.com/cyi122/multi-agent-account-manager");
+    void openExternalUrlWithFallback("https://github.com/cyi122/fleet");
   });
   document.querySelector("#settings-api-guide-btn")?.addEventListener("click", () => {
     void setModal({ kind: "api-guide" });
