@@ -57,7 +57,7 @@ private struct OpenSessionArgs: Decodable {
   let desktopBridgeScript: String?
 }
 
-private struct OpenHiddenSessionArgs: Decodable {
+fileprivate struct OpenHiddenSessionArgs: Decodable {
   let uuid: String
   let entryUrl: String
   let allowedHosts: [String]
