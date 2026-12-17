@@ -3419,9 +3419,11 @@ function buildSidebarQuotaSummary(
 
 function renderSidebarQuotaStrip(acc: AccountRecord, summary: SidebarQuotaSummary | null): string {
   if (!summary) return "";
+  const remainPct = summary.barPct !== null ? 100 - summary.barPct : null;
+  const quotaLevel = remainPct === null ? "" : remainPct <= 5 ? " quota-danger" : remainPct <= 20 ? " quota-warn" : "";
   const barHtml =
     summary.barPct !== null
-      ? `<span class="wx-quota-bar ${summary.tone}"><i style="width:${summary.barPct}%"></i></span>`
+      ? `<span class="wx-quota-bar ${summary.tone}${quotaLevel}"><i style="width:${summary.barPct}%"></i></span>`
       : "";
   const resetHtml = summary.resetText
     ? `<span class="wx-quota-reset">${escapeHtml(summary.resetText)}</span>`
@@ -10169,7 +10171,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
         <div class="wx-chat-row wx-mob-chat-row ${pinned ? "pinned" : ""}" data-mobile-ext-chat-id="${escapeHtml(ext.id)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}">
           <div class="wx-chat-avatar wx-ext-avatar">
             <span>${escapeHtml(Array.from(ext.name.trim())[0] || "A")}</span>
-            ${renderUnreadBadgeHtml(unread)}
+            ${unread > 0 ? renderUnreadBadgeHtml(unread) : `<span class="wx-presence-dot online" title="${tHtml("在线可用")}"></span>`}
           </div>
           <div class="wx-chat-body">
             <div class="wx-chat-top">
@@ -10240,21 +10242,24 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
       `;
           })()
         : `
-        <div class="empty-list">
-          <div class="empty-icon-circle">${ICON_GROUP}</div>
-          <div>${q ? t("未找到匹配的对话或聊天记录") : t("暂无对话与账号")}</div>
-          <div>${q ? t("换个关键词试试") : t("点击右上角 + 新增 AI 账号或发起多账号群聊")}</div>
+        <div class="empty-list fleet-empty-state">
+          <div class="fleet-empty-icon">${ICON_GROUP}</div>
+          <div class="fleet-empty-title">${q ? t("未找到匹配的对话或聊天记录") : t("还没有 AI 成员")}</div>
+          <div class="fleet-empty-desc">${q ? t("换个关键词试试") : t("添加第一个 AI，网页登录的和 API 的都能进同一个群")}</div>
           <div class="im-empty-actions">
-            <button id="mobile-goto-contacts-btn" class="btn" type="button">${tHtml("前往联系人")}</button>
-            <button id="create-group-btn" class="btn primary" type="button">${tHtml("+ 发起群聊")}</button>
+            ${q ? `<button id="mobile-goto-contacts-btn" class="btn" type="button">${tHtml("前往联系人")}</button>` : `<button class="btn primary fleet-empty-add-btn" data-open-quick-menu="1" type="button">${tHtml("添加第一个 AI")}</button>`}
+            <button id="create-group-btn" class="btn" type="button">${tHtml("+ 发起群聊")}</button>
           </div>
         </div>
       `
       : `<div class="im-chat-list wx-mob-chat-list">${entries.map((e) => e.html).join("")}${mobHitsHtml}</div>`;
 
   return `
-    <div class="mobile-im-header wx-mob-header">
-      <div class="mobile-im-title">${tHtml("舰队")}</div>
+    <div class="mobile-im-header wx-mob-header fleet-home-header">
+      <div class="fleet-home-title-wrap">
+        <div class="mobile-im-title fleet-home-title">${tHtml("舰队")}</div>
+        <div class="fleet-home-subtitle">${tHtml("AI 群组 · 随你启航")}</div>
+      </div>
       <div class="mobile-im-header-actions">
         <button id="mobile-quick-menu-btn" class="ghost-icon-btn mobile-plus-btn" type="button" title="${tHtml("快捷菜单")}" aria-label="${tHtml("快捷菜单")}">${ICON_PLUS}</button>
       </div>
@@ -11186,9 +11191,9 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                   : hasNoteActions
                     ? ""
                     : msg.status === "sending"
-                      ? `<div class="group-msg-pending">${tHtml("已建立连接，正在思考…")}</div>`
+                      ? `<div class="group-msg-pending"><span class="fleet-typing-dots" aria-hidden="true"><i></i><i></i><i></i></span>${tHtml("已建立连接，正在思考…")}</div>`
                       : msg.status === "streaming"
-                        ? `<div class="group-msg-pending">${tHtml("正在输入回复内容…")}</div>`
+                        ? `<div class="group-msg-pending"><span class="fleet-typing-dots" aria-hidden="true"><i></i><i></i><i></i></span>${tHtml("正在输入回复内容…")}</div>`
                         : "";
               const approvalHtml =
                 msg.status === "waiting_approval" && msg.pendingApproval
@@ -12843,11 +12848,11 @@ function renderGroupMessagesHtml(
                 : hasNoteActions
                   ? ""
                   : msg.status === "queued"
-                    ? `<div class="group-msg-pending">${tHtml("正在协调成员次序，稍后接入发言…")}</div>`
+                    ? `<div class="group-msg-pending"><span class="fleet-typing-dots" aria-hidden="true"><i></i><i></i><i></i></span>${tHtml("正在协调成员次序，稍后接入发言…")}</div>`
                     : msg.status === "sending"
-                      ? `<div class="group-msg-pending">${tHtml("已收到问题，正在组织思路…")}</div>`
+                      ? `<div class="group-msg-pending"><span class="fleet-typing-dots" aria-hidden="true"><i></i><i></i><i></i></span>${tHtml("已收到问题，正在组织思路…")}</div>`
                       : msg.status === "streaming"
-                        ? `<div class="group-msg-pending">${tHtml("正在输入回复内容…")}</div>`
+                        ? `<div class="group-msg-pending"><span class="fleet-typing-dots" aria-hidden="true"><i></i><i></i><i></i></span>${tHtml("正在输入回复内容…")}</div>`
                         : "";
 
             const canSyncReply = Boolean(
@@ -13217,13 +13222,26 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
       <div class="wx-mob-group-top-row">
         <div class="wx-mob-group-left">
           <button id="mobile-group-back-btn" class="ghost-icon-btn mobile-chat-back-btn" type="button" title="${tHtml("返回消息列表")}">←</button>
-          <h2 class="group-chat-title wx-mob-group-title">${escapeHtml(activeGroup.name)}</h2>
-          <span class="wx-group-count-txt">(${activeGroup.members.length})</span>
+          <div class="fleet-group-title-wrap">
+            <h2 class="group-chat-title wx-mob-group-title">${escapeHtml(activeGroup.name)}</h2>
+            <div class="fleet-group-subtitle">${tHtml("{0} 位 AI 成员 · 在线", activeGroup.members.length)}</div>
+          </div>
         </div>
         <div class="wx-mob-group-right">
           <button id="group-search-toggle-btn" class="wx-hdr-btn icon-only ${groupSearchOpen ? "active" : ""}" type="button" title="${tHtml("搜索群聊消息")}">${ICON_SEARCH}</button>
           <button id="mobile-group-tools-toggle-btn" class="wx-hdr-btn icon-only ${mobileGroupToolsOpen ? "active" : ""}" type="button" title="${tHtml("群成员与工具")}">${ICON_MORE_DOTS}</button>
         </div>
+      </div>
+      <div class="fleet-member-strip">
+        ${memberEntries.map((m) => `
+          <button class="fleet-member-strip-item ${m.loggedOut || m.isNeedsAuth ? "is-offline" : ""}" ${m.isExternal ? `data-open-ext-agent-id="${escapeHtml(m.key.uuid)}"` : `data-jump-provider="${escapeHtml(m.key.providerId)}" data-jump-uuid="${escapeHtml(m.key.uuid)}"`} type="button" title="${escapeHtml(m.alias)}">
+            <span class="fleet-member-strip-avatar">${renderMemberAvatarNode(state, m.acc, m.alias, "fleet-strip-avatar", m.ext?.kind)}<span class="fleet-online-dot ${m.loggedOut || m.isNeedsAuth ? "offline" : m.isBusy ? "busy" : "online"}"></span></span>
+            <span class="fleet-member-strip-name">${escapeHtml(m.alias)}</span>
+          </button>`).join("")}
+        <button class="fleet-member-strip-item fleet-member-strip-add" data-open-group-tools="1" type="button" title="${tHtml("添加成员")}">
+          <span class="fleet-member-strip-avatar fleet-add-circle">${ICON_PLUS}</span>
+          <span class="fleet-member-strip-name">${tHtml("添加")}</span>
+        </button>
       </div>
       ${
         mobileGroupToolsOpen
@@ -14327,6 +14345,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
+  document.querySelector("[data-open-quick-menu]")?.addEventListener("click", () => {
+    mobileQuickMenuOpen = true;
+    render();
+  });
+
   document.querySelector("#mobile-quick-menu-btn")?.addEventListener("click", (ev) => {
     ev.stopPropagation();
     mobileQuickMenuOpen = !mobileQuickMenuOpen;
@@ -15159,6 +15182,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelector("#mobile-group-tools-toggle-btn")?.addEventListener("click", () => {
     mobileGroupToolsOpen = !mobileGroupToolsOpen;
+    rerenderPreservingScroll();
+  });
+
+  document.querySelector("[data-open-group-tools]")?.addEventListener("click", () => {
+    mobileGroupToolsOpen = true;
     rerenderPreservingScroll();
   });
 
