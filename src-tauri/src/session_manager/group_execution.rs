@@ -397,6 +397,18 @@ impl SessionManager {
         },
       }
     } else {
+      // Muse 群聊走群专属旁聊 session，不写单聊主会话。
+      let group_title = {
+        let locked = self.inner.lock().await;
+        locked
+          .store
+          .group_chats
+          .iter()
+          .find(|g| g.id == group_id)
+          .map(|g| format!("舰队群聊·{}", g.name.trim()))
+          .filter(|t| t.len() > "舰队群聊·".len())
+          .unwrap_or_else(|| format!("舰队群聊·{group_id}"))
+      };
       self
         .send_muse_protocol_with_tracking(
           &base_key,
@@ -406,6 +418,7 @@ impl SessionManager {
           &user_uploads,
           Some(prog_tx.clone()),
           Some(&checkpoint),
+          Some((&group_title, bound_thread_url.as_deref())),
         )
         .await
     };

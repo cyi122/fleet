@@ -11,7 +11,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
@@ -35,6 +35,156 @@ const SERVICE_SENTINEL: u64 = 1;
 
 static MUSE_CREDS_CACHE: OnceLock<Mutex<HashMap<String, (MuseGatewayCreds, Instant)>>> = OnceLock::new();
 static MUSE_SUB_ACTION_ID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+static MUSE_GROUP_SESSION_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+fn group_session_cache() -> &'static Mutex<HashMap<String, String>> {
+  MUSE_GROUP_SESSION_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn muse_history_path(session_id: Option<&str>) -> String {
+  match session_id.map(str::trim).filter(|v| !v.is_empty()) {
+    Some(sid) => {
+      let encoded: String = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("limit", "15")
+        .append_pair("session_id", sid)
+        .finish();
+      format!("/chat/history?{encoded}")
+    }
+    None => "/chat/history?limit=15".to_string(),
+  }
+}
+
+fn unwrap_muse_api_result(val: &Value) -> Result<&Value, String> {
+  if val.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+    let err = format_muse_fs_error_detail(val);
+    return Err(if err.is_empty() { "Muse API 返回 ok=false".to_string() } else { err });
+  }
+  Ok(val.get("result").unwrap_or(val))
+}
+
+fn extract_muse_session_id(val: &Value) -> Option<String> {
+  let candidates = [
+    Some(val),
+    val.get("result"),
+    val.get("data"),
+    val.get("session"),
+    val.get("result").and_then(|r| r.get("session")),
+    val.get("result").and_then(|r| r.get("data")),
+  ];
+  for obj in candidates.into_iter().flatten() {
+    if let Some(sid) = obj
+      .get("session_id")
+      .or_else(|| obj.get("id"))
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .filter(|v| !v.is_empty())
+    {
+      return Some(sid.to_string());
+    }
+  }
+  None
+}
+
+/// 群聊专属会话：按「账号 + 群标题」复用一个旁聊 session，
+/// 群消息只写进这个 session，不污染 Muse 主单聊记录。
+/// 适配自上游 v0.9.0 ensure_side_chat_session，标题改舰队群聊。
+async fn ensure_group_session(
+  conn: &mut MuseNoiseConn,
+  account_uuid: &str,
+  title: &str,
+) -> Result<String, String> {
+  let clean_title = title.trim();
+  let cache_key = format!("{}::{}", account_uuid.trim().to_ascii_lowercase(), clean_title);
+  if let Ok(map) = group_session_cache().lock() {
+    if let Some(sid) = map.get(&cache_key).filter(|v| !v.is_empty()) {
+      return Ok(sid.clone());
+    }
+  }
+  if let Ok((st, list_val)) = conn
+    .unary_json(SERVICE_DAEMON, "GET", "/api/session/list", &[], Duration::from_secs(12))
+    .await
+  {
+    if (200..300).contains(&st) {
+      if let Ok(root) = unwrap_muse_api_result(&list_val) {
+        let rows = root
+          .get("sessions")
+          .or_else(|| root.get("data").and_then(|d| d.get("sessions")))
+          .and_then(|v| v.as_array())
+          .or_else(|| root.as_array());
+        if let Some(found) = rows.and_then(|items| {
+          items.iter().find(|row| {
+            row.get("archived").and_then(|v| v.as_bool()) != Some(true)
+              && row.get("deleted").and_then(|v| v.as_bool()) != Some(true)
+              && row.get("title").and_then(|v| v.as_str()).is_some_and(|t| t.trim() == clean_title)
+          })
+        }) {
+          if let Some(sid) = extract_muse_session_id(found) {
+            if let Ok(mut map) = group_session_cache().lock() {
+              map.insert(cache_key, sid.clone());
+            }
+            return Ok(sid);
+          }
+        }
+      }
+    }
+  }
+  let start_body = serde_json::json!({
+    "method": "/api/session/start",
+    "params": { "origin": "fresh", "lifecycle": "persistent" }
+  })
+  .to_string();
+  let (st, start_val) = conn
+    .unary_json(SERVICE_DAEMON, "POST", "/session/start", start_body.as_bytes(), Duration::from_secs(15))
+    .await?;
+  if !(200..300).contains(&st) {
+    let detail = format_muse_fs_error_detail(&start_val);
+    return Err(if detail.is_empty() {
+      format!("创建 Muse 群聊专属会话失败 (HTTP {st})")
+    } else {
+      format!("创建 Muse 群聊专属会话失败 (HTTP {st}): {detail}")
+    });
+  }
+  unwrap_muse_api_result(&start_val)
+    .map_err(|detail| format!("创建 Muse 群聊专属会话失败: {detail}"))?;
+  let sid = extract_muse_session_id(&start_val)
+    .ok_or_else(|| "Muse /session/start 未返回 session_id".to_string())?;
+  if !clean_title.is_empty() {
+    let rename_body = serde_json::json!({ "session_id": sid, "title": clean_title }).to_string();
+    let _ = conn
+      .unary_json(SERVICE_DAEMON, "POST", "/session/rename", rename_body.as_bytes(), Duration::from_secs(8))
+      .await;
+  }
+  if let Ok(mut map) = group_session_cache().lock() {
+    map.insert(cache_key, sid.clone());
+  }
+  Ok(sid)
+}
+
+fn group_session_account_lock(account_uuid: &str) -> Arc<tokio::sync::Mutex<()>> {
+  static LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+  let key = account_uuid.trim().to_ascii_lowercase();
+  let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+  let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+  Arc::clone(guard.entry(key).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))))
+}
+
+pub fn format_muse_group_thread_url(session_id: &str) -> String {
+  format!("https://muse.ai/session/{}", session_id.trim())
+}
+
+pub fn parse_muse_group_session_id(thread_url: &str) -> Option<String> {
+  let parsed = url::Url::parse(thread_url.trim()).ok()?;
+  if parsed.host_str() != Some("muse.ai") {
+    return None;
+  }
+  let segs: Vec<&str> = parsed.path_segments()?.filter(|p| !p.is_empty()).collect();
+  if segs.len() >= 2 && segs[0] == "session" && !segs[1].is_empty() {
+    return Some(segs[1].to_string());
+  }
+  None
+}
+
 
 #[derive(Debug, Clone)]
 pub struct MuseAccountStatus {
@@ -3558,8 +3708,9 @@ async fn finalize_muse_reply_media(
       state.media.push(item);
     }
   }
+  let history_path = muse_history_path(state.session_id.as_deref());
   match conn
-    .unary_json(SERVICE_DAEMON, "GET", "/chat/history?limit=15", &[], Duration::from_secs(8))
+    .unary_json(SERVICE_DAEMON, "GET", &history_path, &[], Duration::from_secs(8))
     .await
   {
     Ok((st, val)) if (200..300).contains(&st) => {
@@ -3611,6 +3762,7 @@ struct MuseStreamState {
   root_completed_bubbles: u32,
   last_status_sig: Option<(Option<String>, String, u64)>,
   had_progress_event: bool,
+  session_id: Option<String>,
 }
 
 fn muse_event_message_id<'a>(ev: &'a Value, payload: &'a Value) -> Option<&'a str> {
@@ -4484,6 +4636,7 @@ async fn stream_muse_reply(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
   sent_node_id: String,
+  session_id: Option<String>,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
   mut ignored_approval_ids: HashSet<String>,
   chat_stream_id: Option<u64>,
@@ -4516,6 +4669,7 @@ async fn stream_muse_reply(
     root_completed_bubbles: 0,
     last_status_sig: None,
     had_progress_event: false,
+    session_id,
   };
   let mut chat_stream_err_status: Option<u64> = None;
   let mut chat_stream_err_body: Vec<u8> = Vec::new();
@@ -4962,14 +5116,67 @@ pub async fn send_and_stream_reply_with_auto_approve(
   auto_approve: Option<&MuseInlineAutoApprove<'_>>,
   checkpoint: Option<SubmissionCheckpoint<'_, bool>>,
 ) -> ProtocolOutcome<ProtocolReply> {
+  // 单聊：主会话（无 session_id），与 Muse 网页单聊同一记录。
+  send_muse_in_session(None, None, None, proxy_url, cookie_header, prompt, attachments, progress_tx, auto_approve, checkpoint).await
+}
+
+/// 群聊：走群专属旁聊 session，与单聊主会话隔离，
+/// 群派活/成员回复不再刷进 Muse 网页单聊记录。
+#[allow(clippy::too_many_arguments)]
+pub async fn send_group_stream_reply(
+  account_uuid: &str,
+  group_title: &str,
+  bound_thread_url: Option<&str>,
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  prompt: &str,
+  attachments: &[DirectUploadAttachment],
+  progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  auto_approve: Option<&MuseInlineAutoApprove<'_>>,
+  checkpoint: Option<SubmissionCheckpoint<'_, bool>>,
+) -> ProtocolOutcome<ProtocolReply> {
+  let bound_sid = bound_thread_url.and_then(parse_muse_group_session_id);
+  let res = send_muse_in_session(
+    Some(account_uuid),
+    Some(group_title),
+    bound_sid.as_deref(),
+    proxy_url,
+    cookie_header,
+    prompt,
+    attachments,
+    progress_tx,
+    auto_approve,
+    checkpoint,
+  )
+  .await;
+  res
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_muse_in_session(
+  account_uuid: Option<&str>,
+  group_title: Option<&str>,
+  bound_session_id: Option<&str>,
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  prompt: &str,
+  attachments: &[DirectUploadAttachment],
+  progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  auto_approve: Option<&MuseInlineAutoApprove<'_>>,
+  checkpoint: Option<SubmissionCheckpoint<'_, bool>>,
+) -> ProtocolOutcome<ProtocolReply> {
   if cookie_header.trim().is_empty() {
     return ProtocolOutcome::NeedsAuth("缺少 Muse 登录 Cookie".to_string());
   }
+  // 群会话串行，避免并发建两个同名 session / 串话；单聊不加锁。
+  let _group_guard = match account_uuid {
+    Some(uuid) => Some(group_session_account_lock(uuid).lock_owned().await),
+    None => None,
+  };
   let client = match build_protocol_http_client(proxy_url, 30) {
     Ok(c) => c,
     Err(e) => return ProtocolOutcome::FallbackWebView(e),
   };
-
   let mut conn = match connect_muse_noise(&client, proxy_url, cookie_header).await {
     ProtocolOutcome::Ok(c) => c,
     ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
@@ -4977,18 +5184,89 @@ pub async fn send_and_stream_reply_with_auto_approve(
     ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
   };
 
-  let sub_body = serde_json::json!({ "delta_stream": true }).to_string();
+  // 解析群专属 session：优先已绑定，失效(404)则清缓存重建一次。
+  let mut session_id: Option<String> = bound_session_id.map(ToString::to_string);
+  for attempt in 0..2 {
+    if session_id.is_none() {
+      if let (Some(uuid), Some(title)) = (account_uuid, group_title) {
+        match ensure_group_session(&mut conn, uuid, title).await {
+          Ok(sid) => session_id = Some(sid),
+          Err(err) => return ProtocolOutcome::FallbackWebView(err),
+        }
+      }
+    }
+    let res = send_on_connected_muse(
+      &mut conn,
+      session_id.as_deref(),
+      proxy_url,
+      cookie_header,
+      prompt,
+      attachments,
+      progress_tx.clone(),
+      auto_approve,
+      if attempt == 0 { checkpoint } else { None },
+    )
+    .await;
+    let stale = matches!(&res, ProtocolOutcome::FallbackWebView(msg)
+      if msg.contains("404") || msg.to_ascii_lowercase().contains("not found"));
+    if stale && attempt == 0 && account_uuid.is_some() {
+      if let (Some(uuid), Some(title)) = (account_uuid, group_title) {
+        let cache_key = format!("{}::{}", uuid.trim().to_ascii_lowercase(), title.trim());
+        if let Ok(mut map) = group_session_cache().lock() {
+          map.remove(&cache_key);
+        }
+      }
+      session_id = None;
+      continue;
+    }
+    return match (res, &session_id) {
+      (ProtocolOutcome::Ok(mut reply), Some(sid)) => {
+        if reply.thread_url.is_none() {
+          reply.thread_url = Some(format_muse_group_thread_url(sid));
+        }
+        ProtocolOutcome::Ok(reply)
+      }
+      (
+        ProtocolOutcome::NeedsApproval { partial_text, thread_url, approval },
+        Some(sid),
+      ) => ProtocolOutcome::NeedsApproval {
+        partial_text,
+        thread_url: thread_url.or_else(|| Some(format_muse_group_thread_url(sid))),
+        approval,
+      },
+      (other, _) => other,
+    };
+  }
+  ProtocolOutcome::FallbackWebView("Muse 群聊专属会话重建失败".to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_on_connected_muse(
+  conn: &mut MuseNoiseConn,
+  session_id: Option<&str>,
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  prompt: &str,
+  attachments: &[DirectUploadAttachment],
+  progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  auto_approve: Option<&MuseInlineAutoApprove<'_>>,
+  checkpoint: Option<SubmissionCheckpoint<'_, bool>>,
+) -> ProtocolOutcome<ProtocolReply> {
+  let clean_sid = session_id.map(str::trim).filter(|v| !v.is_empty());
+  let sub_body = match clean_sid {
+    Some(sid) => serde_json::json!({ "delta_stream": true, "session_id": sid }).to_string(),
+    None => serde_json::json!({ "delta_stream": true }).to_string(),
+  };
   if let Err(e) = conn
     .send_request_with_id(1, SERVICE_DAEMON, "POST", "/chat/subscribe", sub_body.as_bytes())
     .await
   {
     return ProtocolOutcome::FallbackWebView(format!("Muse chat.subscribe 发送失败: {e}"));
   }
-
   let mut items = if attachments.is_empty() {
     Vec::new()
   } else {
-    match upload_muse_attachments(&mut conn, attachments).await {
+    match upload_muse_attachments(conn, attachments).await {
       Ok(v) => v,
       Err(e) => return ProtocolOutcome::FallbackWebView(e),
     }
@@ -5001,14 +5279,16 @@ pub async fn send_and_stream_reply_with_auto_approve(
   if !effective_prompt.trim().is_empty() || items.is_empty() {
     items.push(serde_json::json!({ "type": "text", "text": effective_prompt }));
   }
-
   let node_id = Uuid::new_v4().hyphenated().to_string();
-  let chat_body = serde_json::json!({
+  let mut chat_json = serde_json::json!({
     "items": items,
     "node_id": node_id,
     "capabilities": ["delta_stream"]
-  })
-  .to_string();
+  });
+  if let Some(sid) = clean_sid {
+    chat_json["session_id"] = serde_json::Value::String(sid.to_string());
+  }
+  let chat_body = chat_json.to_string();
   let stream_sid = conn.alloc_stream_id();
   if let Some(checkpoint) = checkpoint {
     if let Err(error) = checkpoint(true).await {
@@ -5021,12 +5301,12 @@ pub async fn send_and_stream_reply_with_auto_approve(
   {
     return ProtocolOutcome::FallbackWebView(format!("Muse chat.stream 发送失败: {e}"));
   }
-
   stream_muse_reply(
-    &mut conn,
+    conn,
     proxy_url,
     cookie_header,
     node_id,
+    clean_sid.map(ToString::to_string),
     progress_tx,
     HashSet::new(),
     Some(stream_sid),
@@ -5107,6 +5387,7 @@ pub async fn resolve_approval_and_resume(
     proxy_url,
     cookie_header,
     String::new(),
+    None,
     progress_tx,
     ignored_ids,
     None,
@@ -5470,6 +5751,7 @@ mod tests {
       root_completed_bubbles: 0,
       last_status_sig: None,
       had_progress_event: false,
+      session_id: None,
     };
 
     assert!(append_muse_bubble_text(&mut state, Some("m1"), "做好了发给你。", &None));
@@ -5562,6 +5844,7 @@ mod tests {
       root_completed_bubbles: 1,
       last_status_sig: Some((Some("root".to_string()), "waiting_for_subagents".to_string(), 1)),
       had_progress_event: false,
+      session_id: None,
     };
 
     // Simulate new root bubble start clearing stale subagent wait state
@@ -5584,5 +5867,19 @@ mod tests {
     // Duplicate identical agent.status must NOT trigger status_sig_changed
     let same_sig = (Some("root".to_string()), "waiting_for_subagents".to_string(), 1);
     assert_eq!(state.last_status_sig.as_ref(), Some(&same_sig));
+  }
+
+  #[test]
+  fn group_session_isolation_helpers() {
+    assert_eq!(muse_history_path(None), "/chat/history?limit=15");
+    assert_eq!(
+      muse_history_path(Some("abc 123")),
+      "/chat/history?limit=15&session_id=abc+123"
+    );
+    let url = format_muse_group_thread_url("sid-1");
+    assert_eq!(url, "https://muse.ai/session/sid-1");
+    assert_eq!(parse_muse_group_session_id(&url).as_deref(), Some("sid-1"));
+    assert_eq!(parse_muse_group_session_id("https://muse.ai/"), None);
+    assert_eq!(parse_muse_group_session_id("https://example.com/session/x"), None);
   }
 }

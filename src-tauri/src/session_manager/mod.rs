@@ -51,7 +51,6 @@ const LEFT_PANE_WIDTH: f64 = 340.0;
 const DESKTOP_WEBVIEW_TOP_OFFSET: f64 = 52.0;
 #[cfg(desktop)]
 const DESKTOP_RIGHT_DRAWER_WIDTH: f64 = 258.0;
-#[cfg(desktop)]
 const GROUP_MAX_CONCURRENT_WORKERS: usize = 6;
 #[cfg(desktop)]
 const MAX_CONCURRENT_PREWARMS: usize = 3;
@@ -910,7 +909,6 @@ pub struct SessionManager {
   recent_downloads: std::sync::Mutex<HashMap<u64, PathBuf>>,
   #[cfg(desktop)]
   download_directory: std::sync::RwLock<Option<PathBuf>>,
-  #[cfg(desktop)]
   group_worker_semaphore: Arc<tokio::sync::Semaphore>,
   #[cfg(windows)]
   windows_cookie_read_semaphore: Arc<tokio::sync::Semaphore>,
@@ -1015,7 +1013,6 @@ impl SessionManager {
       recent_downloads: std::sync::Mutex::new(HashMap::new()),
       #[cfg(desktop)]
       download_directory: std::sync::RwLock::new(loaded.store.settings.download_directory.clone()),
-      #[cfg(desktop)]
       group_worker_semaphore: Arc::new(tokio::sync::Semaphore::new(GROUP_MAX_CONCURRENT_WORKERS)),
       #[cfg(windows)]
       windows_cookie_read_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
@@ -1105,6 +1102,8 @@ impl SessionManager {
     attachments: &[crate::protocol_client::DirectUploadAttachment],
     progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     checkpoint: Option<crate::protocol_client::SubmissionCheckpoint<'_, bool>>,
+    // Some((群标题, 已绑定 thread_url)) = 群聊专属会话，与单聊主会话隔离；None = 单聊主会话。
+    group_session: Option<(&str, Option<&str>)>,
   ) -> crate::protocol_client::ProtocolOutcome<crate::protocol_client::ProtocolReply> {
     let base_key = base_account_key(key);
     {
@@ -1120,16 +1119,35 @@ impl SessionManager {
       max_rounds: MAX_PROTOCOL_AUTO_APPROVALS,
       pick_decision: &pick_muse_auto_approve_decision,
     };
-    let res = crate::protocol_muse::send_and_stream_reply_with_auto_approve(
-      proxy_url,
-      cookie_header,
-      prompt,
-      attachments,
-      progress_tx,
-      Some(&muse_auto),
-      checkpoint,
-    )
-    .await;
+    let res = match group_session {
+      Some((group_title, bound_thread_url)) => {
+        crate::protocol_muse::send_group_stream_reply(
+          &base_key.uuid,
+          group_title,
+          bound_thread_url,
+          proxy_url,
+          cookie_header,
+          prompt,
+          attachments,
+          progress_tx,
+          Some(&muse_auto),
+          checkpoint,
+        )
+        .await
+      }
+      None => {
+        crate::protocol_muse::send_and_stream_reply_with_auto_approve(
+          proxy_url,
+          cookie_header,
+          prompt,
+          attachments,
+          progress_tx,
+          Some(&muse_auto),
+          checkpoint,
+        )
+        .await
+      }
+    };
     let mut locked = self.inner.lock().await;
     if let Some(cnt) = locked.in_flight_protocol_muse.get_mut(&base_key) {
       *cnt = cnt.saturating_sub(1);

@@ -1,5 +1,7 @@
 #[cfg(desktop)]
 use super::*;
+#[cfg(not(desktop))]
+use crate::site_adapters::SiteAdapterConfig;
 
 #[cfg(desktop)]
 pub(super) const PROTOCOL_CAPTURE_INIT_JS: &str = r#"(() => {

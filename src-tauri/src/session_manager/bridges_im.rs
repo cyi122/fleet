@@ -195,6 +195,7 @@ impl SessionManager {
               attachments,
               progress_tx.clone(),
               None,
+              None,
             )
             .await
         } else if key.provider_id.is_xiaodou() {
