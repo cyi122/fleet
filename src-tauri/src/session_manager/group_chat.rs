@@ -2322,6 +2322,10 @@ impl SessionManager {
       return Ok(None);
     };
     let Some(receipt) = task.dot_receipt.as_ref() else {
+      if member.provider_id.is_muse() || member.provider_id.is_xiaodou() {
+        // unconfirmed 可同步：先回拉群专属对话，绝不盲目重发。
+        return self.sync_protocol_group_reply(app, group_id, msg_id).await.map(Some);
+      }
       return Err("原请求可能已提交，请先在原会话确认执行结果".to_string());
     };
     let base_key = base_account_key(&member);
@@ -2603,6 +2607,99 @@ impl SessionManager {
       Ok(snap)
   }
 
+
+  /// Muse/小豆同步：回拉群专属会话历史（不重发、不回落单聊），
+  /// unconfirmed（提交待确认）也可同步；移动/桌面共用。
+  pub(super) async fn sync_protocol_group_reply(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: &str,
+    msg_id: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    let (member_key, bound_url, existing, created_at_ms, previous_status, proxy) = {
+      let locked = self.inner.lock().await;
+      if !locked.conflicts.is_empty() {
+        return Err("存在 UUID 归属冲突，请先处理冲突后再同步".to_string());
+      }
+      let group = locked.store.group_chats.iter().find(|g| g.id == group_id)
+        .ok_or_else(|| "未找到对应的群聊".to_string())?;
+      let msg_idx = group.messages.iter().position(|m| m.id == msg_id && m.role == "assistant")
+        .ok_or_else(|| "未找到可同步的回复消息".to_string())?;
+      let target = &group.messages[msg_idx];
+      if matches!(target.status,
+        GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming
+        | GroupReplyStatus::WaitingApproval)
+      {
+        return Err("该消息仍在生成中，请稍候再同步".to_string());
+      }
+      let member_key = target.sender.clone()
+        .ok_or_else(|| "找不到该消息对应的成员".to_string())?;
+      // 已有更新一轮同成员回复时，历史尾部属于新一轮，同步旧卡会串话。
+      if group.messages[msg_idx + 1..].iter().any(|m| {
+        m.role == "assistant" && m.sender.as_ref() == Some(&member_key)
+          && m.reply_to_id.as_deref() != Some(msg_id)
+      }) {
+        return Err("该成员已有更新一轮回复，请同步最新一条，避免把新回复串到旧消息".to_string());
+      }
+      let bound = group.thread_bindings.iter().find(|tb| tb.member == member_key)
+        .map(|tb| tb.thread_url.clone());
+      let account = Self::find_group_member_account_locked(&locked, &member_key)
+        .ok_or_else(|| "找不到该消息对应的成员账号".to_string())?;
+      let proxy = Self::resolve_account_effective_proxy(&locked.store, account)?;
+      let mut existing = vec![target.content.clone()];
+      existing.extend(group.messages.iter()
+        .filter(|m| m.reply_to_id.as_deref() == Some(msg_id))
+        .map(|m| m.content.clone()));
+      (member_key, bound, existing, target.created_at_ms, target.status, proxy)
+    };
+    let base_key = base_account_key(&member_key);
+    let cookie = self.read_protocol_cookie_header_for_key(app, &base_key).await.unwrap_or_default();
+    let bubbles = if member_key.provider_id.is_muse() {
+      crate::protocol_muse::fetch_group_history_bubbles(
+        proxy.as_ref(), &cookie, bound_url.as_deref(), &existing.join("\n\n"),
+      ).await
+    } else {
+      crate::protocol_xiaodou::fetch_group_history_bubbles(
+        proxy.as_ref(), &cookie, bound_url.as_deref(),
+        ((created_at_ms / 1000) as i64).saturating_sub(5),
+      ).await
+    };
+    let bubbles = match bubbles {
+      crate::protocol_client::ProtocolOutcome::Ok(b) => b,
+      crate::protocol_client::ProtocolOutcome::NeedsAuth(m) => return Err(m),
+      crate::protocol_client::ProtocolOutcome::FallbackWebView(m) => return Err(m),
+      crate::protocol_client::ProtocolOutcome::NeedsApproval { .. } => {
+        return Err("同步时遇到待审批状态，请先处理审批".to_string());
+      }
+    };
+    let fresh = super::group_execution::protocol_followup_new_bubbles(&existing, &bubbles);
+    if fresh.is_empty() {
+      if existing.iter().any(|t| !t.trim().is_empty()) && previous_status == GroupReplyStatus::Done {
+        return Ok(self.get_snapshot().await);
+      }
+      return Err("暂未从群专属对话同步到回复（可能还在生成）。请稍后再点「同步回复」，或点「前往查看」到群专属对话确认；不要直接重试，以免重复发送。".to_string());
+    }
+    let mut merged = existing[0].trim().to_string();
+    for (_, text) in fresh {
+      let (clean, _media) = self.process_reply_text_and_media(
+        text, Vec::new(), &member_key.provider_id, proxy.as_ref(), &cookie,
+      ).await;
+      if clean.trim().is_empty() { continue; }
+      if !merged.is_empty() { merged.push_str("\n\n"); }
+      merged.push_str(clean.trim());
+    }
+    if merged.trim().is_empty() {
+      return Err("暂未从群专属对话同步到可显示的回复，请稍后再点「同步回复」".to_string());
+    }
+    self.update_group_message_state(
+      app, group_id, msg_id, GroupReplyStatus::Done, Some(merged), Some(None), true,
+    ).await;
+    if previous_status != GroupReplyStatus::Done {
+      self.resume_group_workflow_after_recovery(app, group_id, msg_id).await;
+    }
+    Ok(self.get_snapshot().await)
+  }
+
   pub async fn sync_group_message_reply(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -2619,6 +2716,16 @@ impl SessionManager {
     if is_dot_reply {
       return self.recover_unconfirmed_group_reply(app, &group_id, &msg_id).await?
         .ok_or_else(|| "当前消息没有待同步的 Dot 请求".to_string());
+    }
+    let is_protocol_reply = {
+      let locked = self.inner.lock().await;
+      locked.store.group_chats.iter().find(|group| group.id == group_id)
+        .and_then(|group| group.messages.iter().find(|message| message.id == msg_id))
+        .and_then(|message| message.sender.as_ref())
+        .is_some_and(|member| member.provider_id.is_muse() || member.provider_id.is_xiaodou())
+    };
+    if is_protocol_reply {
+      return self.sync_protocol_group_reply(app, &group_id, &msg_id).await;
     }
     #[cfg(not(desktop))]
     {
@@ -3178,6 +3285,18 @@ impl SessionManager {
       else {
         return;
       };
+      // 小豆绑定保留 section_id：新 URL 没带 query 时用旧绑定的补齐。
+      let thread_url = if member_key.provider_id.is_xiaodou() {
+        match crate::protocol_xiaodou::parse_xiaodou_thread_url(&thread_url) {
+          Some((cid, None)) => g.thread_bindings.iter()
+            .find(|tb| &tb.member == member_key)
+            .and_then(|tb| crate::protocol_xiaodou::parse_xiaodou_thread_url(&tb.thread_url))
+            .filter(|(old_cid, sec)| *old_cid == cid && sec.is_some())
+            .map(|(_, sec)| crate::protocol_xiaodou::format_xiaodou_thread_url(&cid, sec.as_deref()))
+            .unwrap_or(thread_url),
+          _ => thread_url,
+        }
+      } else { thread_url };
       if let Some(existing) = g
         .thread_bindings
         .iter_mut()
@@ -3411,7 +3530,140 @@ impl SessionManager {
         None => break,
       }
     }
-    s.trim().to_string()
+
+    // Strip scraped site disclaimer footers glued to the tail of web
+    // replies (e.g. ChatGPT's 「可能会出错。请核查重要信息。」, Gemini's
+    // "may display inaccurate info…", 豆包/千问's 「内容由 AI 生成，请仔细
+    // 甄别」). Only the final sentence/line is ever removed, one segment
+    // at a time, and only when it reads as a model/AI disclaimer — the
+    // same wording discussed mid-reply is left untouched.
+    fn is_disclaimer_segment(segment: &str) -> bool {
+      let seg = segment
+        .trim()
+        .trim_matches(|c| matches!(c, '（' | '(' | '[' | '【' | '—' | '-' | '·' | '*' | ' '))
+        .trim_end_matches(|c| {
+          matches!(c, '）' | ')' | ']' | '】' | '。' | '.' | '！' | '!' | ' ')
+        });
+      if seg.is_empty() || seg.chars().count() > 160 {
+        return false;
+      }
+      let lower = seg.to_ascii_lowercase();
+
+      let zh_model_mistake = (seg.contains("可能会出错")
+        || seg.contains("可能出错")
+        || seg.contains("可能会犯错")
+        || seg.contains("可能犯错")
+        || seg.contains("回答可能不准确")
+        || seg.contains("内容可能不准确"))
+        && [
+          "ChatGPT", "Gemini", "Claude", "DeepSeek", "Grok", "Kimi", "豆包", "千问", "通义",
+          "AI", "模型", "请核查", "请核实", "重要信息", "仔细甄别",
+        ]
+        .iter()
+        .any(|p| seg.contains(p));
+      let zh_ai_generated = (seg.contains("由 AI 生成")
+        || seg.contains("由AI生成")
+        || seg.contains("AI 生成")
+        || seg.contains("AI生成")
+        || seg.contains("人工智能生成"))
+        && [
+          "仅供参考",
+          "仔细甄别",
+          "请核查",
+          "请核实",
+          "本回答",
+          "本内容",
+          "以上内容",
+          "该内容",
+          "内容由",
+          "回答由",
+        ]
+        .iter()
+        .any(|p| seg.contains(p));
+      let zh_footer = seg.contains("请核查重要信息")
+        || seg.contains("请核实重要信息")
+        || seg == "内容仅供参考"
+        || (seg.ends_with("仅供参考")
+          && seg.chars().count() <= 24
+          && (seg.contains("AI") || seg.contains("内容") || seg.contains("回答")));
+
+      // English variants need a model/AI subject so ordinary advice
+      // ("anyone can make mistakes", "you should double-check it")
+      // at the tail of a reply is not mistaken for a site footer.
+      let en_subject = [
+        "chatgpt", "gemini", "claude", "deepseek", "grok", "kimi", " ai ", "this ai",
+      ]
+      .iter()
+      .any(|p| lower.contains(p))
+        || lower.starts_with("ai ");
+      let en_model_mistake = en_subject
+        && [
+          "can make mistakes",
+          "may make mistakes",
+          "can be inaccurate",
+          "may display inaccurate",
+          "may be inaccurate",
+        ]
+        .iter()
+        .any(|p| lower.contains(p));
+      let en_check = [
+        "check important info",
+        "checking important information",
+        "verify important information",
+      ]
+      .iter()
+      .any(|p| lower.contains(p))
+        || ((lower.starts_with("please") || en_subject)
+          && [
+            "double-check its responses",
+            "double-check responses",
+            "double-check it",
+          ]
+          .iter()
+          .any(|p| lower.contains(p)));
+      let en_ai_generated = (lower.contains("ai-generated")
+        || lower.contains("generated by ai")
+        || lower.contains("generated by artificial intelligence"))
+        && ["reference", "verify", "check", "may contain", "inaccur"]
+          .iter()
+          .any(|p| lower.contains(p));
+      let en_privacy_footer = lower.contains("your privacy") && lower.contains("gemini");
+
+      zh_model_mistake
+        || zh_ai_generated
+        || zh_footer
+        || en_model_mistake
+        || en_check
+        || en_ai_generated
+        || en_privacy_footer
+    }
+
+    let mut out = s.trim();
+    for _ in 0..4 {
+      let trimmed = out.trim_end();
+      if trimmed.is_empty() {
+        out = trimmed;
+        break;
+      }
+      // Candidate tail segment: text after the last line break or
+      // sentence terminator preceding the final segment.
+      let body = trimmed.trim_end_matches(['。', '.', '！', '!', '？', '?', '）', ')', ']', '】']);
+      let mut seg_start = body
+        .rfind(['\n', '。', '！', '？', '!', '?'])
+        .map(|pos| pos + body[pos..].chars().next().map_or(1, |c| c.len_utf8()))
+        .unwrap_or(0);
+      // English sentence boundary ". " (the space avoids decimals).
+      if let Some(pos) = body.rfind(". ") {
+        if pos + 2 > seg_start {
+          seg_start = pos + 2;
+        }
+      }
+      if !is_disclaimer_segment(&body[seg_start..]) {
+        break;
+      }
+      out = body[..seg_start].trim_end();
+    }
+    out.trim().to_string()
   }
 
   #[cfg_attr(not(desktop), allow(dead_code))]

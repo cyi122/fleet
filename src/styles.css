@@ -14669,3 +14669,45 @@ body.wx-col-resizing * {
 .wx-mobile .wx-mob-chat-row .wx-group-avatar-wrap { border-radius: 50%; }
 /* 大头像角上小徽标已去掉渲染，这里兜底隐藏 */
 .wx-micro-badge { display: none !important; }
+
+/* 键盘避让：键盘弹起时收起群聊控制面板（工作流/点名选项），
+   把可视高度让给消息区与输入框；键盘收起后按原展开状态恢复。 */
+:root.ios-kb-open .wx-mobile .group-controls-wrap.is-open,
+:root.ios-kb-open .wx-mobile .group-controls-wrap.is-closed {
+  max-height: 0;
+  opacity: 0;
+  pointer-events: none;
+  margin-top: -8px;
+  margin-bottom: -8px;
+}
+:root.ios-kb-open .wx-mobile .group-controls-toggle { display: none; }
+
+/* 头像裁圆漏网类补齐：与文件末尾统一圆形规则同口径，覆盖此前
+   特异性更高的小圆角规则（mini/群叠头像/单聊头像/官方 logo 等）。
+   在线点/未读角标是兄弟节点，不受 overflow 影响的容器不加裁切。 */
+.avatar.mini,
+.avatar.group-mini-avatar,
+.chat-user-avatar,
+.mobile-shell .chat-user-avatar,
+.wx-mobile .chat-user-avatar,
+.group-msg-avatar,
+.mobile-shell .cue-direct-modal .group-msg-avatar,
+.mobile-shell .cue-direct-stage .group-msg-avatar,
+.cue-direct-stage .group-msg-avatar,
+.cue-direct-modal .group-msg-avatar,
+.cue-direct-avatar,
+.cue-direct-logo,
+.cue-stage-avatar-img,
+.wx-group-avatar-wrap,
+.wx-mobile .wx-mob-chat-row .wx-group-avatar-wrap,
+.avatar-spinner {
+  border-radius: 50%;
+}
+.cue-direct-logo { overflow: hidden; }
+.cue-direct-logo img,
+.wx-avatar-img,
+.wx-drawer-grid-avatar > .wx-avatar-img,
+.wx-chat-avatar > .wx-avatar-img,
+.wx-contact-avatar > .wx-avatar-img {
+  border-radius: 50%;
+}

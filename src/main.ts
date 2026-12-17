@@ -3289,17 +3289,40 @@ function showInlineNotice(text: string): void {
 
 function friendlyApiError(raw: string): string {
   const text = String(raw ?? "");
+  // 后端已给出人话 + 同步出路（如小豆空回复）：原样展示，不再叠提示。
+  if (text.includes("同步回复")) return tBackend(text);
   let hint = "";
-  if (/429|余额不足|无可用资源包|insufficient|quota|rate.?limit|限流/i.test(text)) {
+  if (/context.{0,24}(length|window|limit)|maximum context|too many tokens|token limit|prompt is too long|input is too long|上下文.{0,8}(超|过长|上限)|对话太长/i.test(text)) {
+    hint = t("对话太长了，超出了该成员的上下文上限：开新话题，或换上下文更长的成员再试。");
+  } else if (/messages(\[\d+\])?\.content|content\.type|must be a string|invalid.*content.*type|unsupported.*(image|media|file)|image.*not supported/i.test(text)) {
+    hint = t("该成员接口不接受当前消息格式（可能含图片或附件）：去掉附件，或换一位成员再试。");
+  } else if (/not available in your region|unsupported_country|region.*not supported|当前地区不可用/i.test(text)) {
+    hint = t("该服务在当前地区不可用：换一位成员，或检查代理地区。");
+  } else if (/insufficient|余额不足|无可用资源包|quota|billing|payment required|\b402\b|额度已用完|欠费/i.test(text)) {
     hint = t("可能是付费模型或免费额度已用完：换成免费档模型名（如智谱 glm-4-flash），或到服务商控制台查额度。");
-  } else if (/\b401\b|\b403\b|unauthorized|forbidden|invalid.*key|api.?key.*invalid|鉴权/i.test(text)) {
+  } else if (/\b429\b|\b529\b|rate.?limit|too many requests|overloaded|限流|请求太频繁/i.test(text)) {
+    hint = t("请求太频繁或服务商限流：稍等片刻再重试，或换一位成员。");
+  } else if (/\b401\b|\b403\b|unauthorized|forbidden|invalid_api_key|invalid.*key|api.?key.*(invalid|expired)|authentication|鉴权|未授权/i.test(text)) {
     hint = t("API Key 可能无效或已过期：到成员编辑里检查 Key 是否填对、是否带空格。");
-  } else if (/timeout|timed out|超时|deadline/i.test(text)) {
-    hint = t("通道响应太慢：可稍后重试，或换一位成员/国内通道再试。");
-  } else if (/\b404\b|model.*not found|模型.*不存在/i.test(text)) {
+  } else if (/\b404\b|model_not_found|model.*not found|no such model|模型.*不存在/i.test(text)) {
     hint = t("模型名可能不对：检查模型名称拼写，或点「拉取模型」从列表里选。");
+  } else if (/content.?filter|moderation|safety|blocked.*policy|敏感内容|审核拦截/i.test(text)) {
+    hint = t("内容被服务商安全策略拦截：改个说法，或换一位成员再试。");
+  } else if (/timeout|timed out|ETIMEDOUT|超时|deadline/i.test(text)) {
+    hint = t("通道响应太慢：可稍后重试，或换一位成员/国内通道再试。");
+  } else if (/network|fetch failed|ECONN|ENOTFOUND|EAI_AGAIN|dns|connection (refused|reset|closed)|socket|无法连接|连接失败/i.test(text)) {
+    hint = t("连不上服务商：检查网络或代理后重试，或换国内通道成员。");
+  } else if (/empty response|no content|未返回有效|返回为空/i.test(text)) {
+    hint = t("成员没有返回可显示的回复（可能还在生成）：先点「同步回复」不重发拉取原对话，同步不到再重试。");
+  } else if (/\b5\d\d\b|internal server error|bad gateway|service unavailable|服务商.*(异常|繁忙)/i.test(text)) {
+    hint = t("服务商那边暂时出问题了：稍后重试，或换一位成员。");
+  } else if (/\b400\b|invalid request|bad request|参数.*(错误|无效)/i.test(text)) {
+    hint = t("请求参数被服务商拒绝：检查模型名与成员配置，或换一位成员再试。");
   }
-  return hint ? `${hint}（${tBackend(text)}）` : tBackend(text);
+  const detailRaw = tBackend(text).replace(/\s+/g, " ").trim();
+  const detail = detailRaw.length > 180 ? `${detailRaw.slice(0, 180)}…` : detailRaw;
+  if (!detail) return hint || t("发送失败，请重试。");
+  return hint ? `${hint}（${detail}）` : detail;
 }
 
 const ICON_MIC = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>`;
@@ -6220,7 +6243,7 @@ function renderQuotaDetailPanel(
   `;
 }
 
-const CHAT_AT_BOTTOM_PX = 96;
+const CHAT_AT_BOTTOM_PX = 48;
 
 function captureChatScrollState(msgEl: HTMLElement): ChatScrollState {
   const atBottom =
@@ -6302,6 +6325,7 @@ function reconcileChatScrollAfterMediaLoad(imgEl: HTMLElement): void {
   const forceBottom = forceChatScrollBottomKeys.has(key);
   if (forceBottom || !saved || saved.atBottom) {
     setChatScrollTopProgrammatically(msgEl, msgEl.scrollHeight, true);
+    if (forceBottom) forceChatScrollBottomKeys.delete(key);
   } else if (msgEl.dataset.userScrolled !== "1") {
     if (!restoreChatScrollAnchor(msgEl, saved)) {
       setChatScrollTopProgrammatically(msgEl, saved.scrollTop, false);
@@ -6395,9 +6419,8 @@ function saveChatMessageScrollPositions(): void {
   document.querySelectorAll<HTMLElement>(".group-messages[data-chat-scroll-key]").forEach((msgEl) => {
     const key = msgEl.dataset.chatScrollKey;
     if (!key || msgEl.clientHeight <= 0) return;
-    if (chatScrollStates[key] && msgEl.dataset.userScrolled !== "1") {
-      return;
-    }
+    // 无条件捕获当前真实位置：旧状态里的 atBottom 可能已过期（单聊流式
+    // 增高后仍按旧 atBottom 拽回底部），保存时以 DOM 现状为准。
     chatScrollStates[key] = captureChatScrollState(msgEl);
   });
 }
@@ -6410,7 +6433,9 @@ function restoreChatMessageScrollPositions(): void {
     const forceBottom = forceChatScrollBottomKeys.has(key);
     if (forceBottom || !saved || saved.atBottom) {
       setChatScrollTopProgrammatically(msgEl, msgEl.scrollHeight, true);
-      if (forceBottom && msgEl.clientHeight > 0) {
+      // force-bottom 一经消费无条件清除：容器暂不可见（clientHeight=0）
+      // 时若不清，标记会残留，之后用户上滑读历史仍被反复拽回底部。
+      if (forceBottom) {
         forceChatScrollBottomKeys.delete(key);
       }
       if (msgEl.clientHeight > 0) {
@@ -8647,7 +8672,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     )
       .map(
         (p) =>
-          `<button class="skill-preset-chip ${bModal.providerPresetDraft === p.presetId ? "active" : ""}" data-brain-preset-id="${escapeHtml(p.presetId)}" type="button" title="${escapeHtml(p.recommend ? t("推荐模型 {0} · {1}", p.model, p.recommend) : "")}" ${saving ? "disabled" : ""}>${p.presetId === "bailian" ? "★ " : ""}${escapeHtml(t(p.label))}</button>`
+          `<button class="skill-preset-chip ${bModal.providerPresetDraft === p.presetId ? "active" : ""}" data-brain-preset-id="${escapeHtml(p.presetId)}" type="button" title="${escapeHtml(p.recommend ? t("推荐模型 {0} · {1}", p.model, t(p.recommend)) : "")}" ${saving ? "disabled" : ""}>${p.presetId === "bailian" ? "★ " : ""}${escapeHtml(t(p.label))}</button>`
       )
       .join("");
     const selectableRemoteOrSharedBrains = localBrainCandidates.filter(
@@ -8725,7 +8750,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <input id="brain-model-input" class="modal-input" maxlength="120" placeholder="${tHtml("例如 gpt-4o / claude-sonnet-4 / qwen2.5vl:7b")}" value="${escapeHtml(bModal.modelDraft)}" ${saving ? "disabled" : ""} />
           <button id="brain-fetch-models-btn" class="mini-btn" type="button" ${saving || fetchingModels ? "disabled" : ""}>${fetchingModels ? t("拉取中...") : t("拉取模型")}</button>
         </div>
-        ${(() => { const pr = BRAIN_MODEL_PRESETS.find((x) => x.presetId === bModal.providerPresetDraft); return pr?.recommend ? `<div class="model-recommend-tag">★ ${escapeHtml(t("推荐模型 {0} · {1}", pr.model, pr.recommend))}</div>` : ""; })()}
+        ${(() => { const pr = BRAIN_MODEL_PRESETS.find((x) => x.presetId === bModal.providerPresetDraft); return pr?.recommend ? `<div class="model-recommend-tag">★ ${escapeHtml(t("推荐模型 {0} · {1}", pr.model, t(pr.recommend)))}</div>` : ""; })()}
         ${modelOptionsHtml}
       </div>
       <label class="modal-check-row ext-cap-check">
@@ -9047,7 +9072,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const agents = state.externalAgents ?? [];
     const presetsHtml = EXTERNAL_AGENT_PRESETS.map(
       (p, idx) =>
-        `<button class="skill-preset-chip ${eModal.providerPresetDraft === p.presetId ? "active" : ""}" data-ext-preset-idx="${idx}" type="button" title="${escapeHtml(p.recommend ? t("推荐模型 {0} · {1}", p.model, p.recommend) : "")}" ${saving ? "disabled" : ""}>${p.presetId === "bailian" ? "★" : "+"} ${escapeHtml(t(p.label))}</button>`
+        `<button class="skill-preset-chip ${eModal.providerPresetDraft === p.presetId ? "active" : ""}" data-ext-preset-idx="${idx}" type="button" title="${escapeHtml(p.recommend ? t("推荐模型 {0} · {1}", p.model, t(p.recommend)) : "")}" ${saving ? "disabled" : ""}>${p.presetId === "bailian" ? "★" : "+"} ${escapeHtml(t(p.label))}</button>`
     ).join("");
     const listHtml =
       agents.length === 0
@@ -9111,7 +9136,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <input id="ext-agent-model-input" class="modal-input" maxlength="120" placeholder="${tHtml("模型名称（例如 gpt-4o / deepseek-chat / qwen2.5:14b）")}" value="${escapeHtml(eModal.modelDraft)}" ${saving ? "disabled" : ""} />
             <button id="ext-agent-fetch-models-btn" class="mini-btn" type="button" ${saving || fetchingModels ? "disabled" : ""}>${fetchingModels ? t("拉取中...") : t("拉取模型")}</button>
           </div>
-          ${(() => { const pr = EXTERNAL_AGENT_PRESETS.find((x) => x.presetId === eModal.providerPresetDraft); return pr?.recommend ? `<div class="model-recommend-tag">★ ${escapeHtml(t("推荐模型 {0} · {1}", pr.model, pr.recommend))}</div>` : ""; })()}
+          ${(() => { const pr = EXTERNAL_AGENT_PRESETS.find((x) => x.presetId === eModal.providerPresetDraft); return pr?.recommend ? `<div class="model-recommend-tag">★ ${escapeHtml(t("推荐模型 {0} · {1}", pr.model, t(pr.recommend)))}</div>` : ""; })()}
           ${modelOptionsHtml}
           <div class="ext-caps-row">
             <label class="modal-check-row ext-cap-check">
@@ -13303,6 +13328,13 @@ function renderGroupMessagesHtml(
                 ? `data-open-ext-agent-id="${escapeHtml(senderKey.uuid)}"`
                 : `data-jump-provider="${escapeHtml(senderKey.providerId)}" data-jump-uuid="${escapeHtml(senderKey.uuid)}"`
               : "";
+            // 错误卡「前往查看」定位群绑定对话（不是单聊）：有绑定就带 URL。
+            const boundThreadUrl = senderKey && !meta?.isExternal
+              ? (activeGroup.threadBindings ?? []).find((tb) => sameAccountKey(tb.member, senderKey))?.threadUrl
+              : undefined;
+            const errorJumpAttrs = boundThreadUrl
+              ? `${jumpAttrs} data-group-thread-url="${escapeHtml(boundThreadUrl)}"`
+              : jumpAttrs;
             const statusPill =
               msg.status === "queued"
                 ? `<span class="group-status-pill queued">${tHtml("候场中")}</span>`
@@ -13347,25 +13379,38 @@ function renderGroupMessagesHtml(
                         ? `<div class="group-msg-pending"><span class="fleet-typing-dots" aria-hidden="true"><i></i><i></i><i></i></span>${tHtml("正在输入回复内容…")}</div>`
                         : "";
 
-            // 一行收纳：非指挥官成员已完成回复默认只露一行纯文本预览；
-            // 流式/排队/错误/待授权/需登录、带媒体或笔记动作的一律全显示。
+            // 一行收纳：非指挥官成员默认只露一行纯文本预览，流式/发送中/
+            // 排队同样收纳（手动展开才看全文）；错误/待授权/需登录、带媒体
+            // 或笔记动作的一律全显示。流式预览露尾部，跟着最新输出走。
             const plainText = displayGroupContent.replace(/\s+/g, " ").trim();
             const isCommanderMsg = Boolean(
               senderKey && commanderKey && sameAccountKey(senderKey, commanderKey)
             );
+            const isRunningMsg =
+              msg.status === "streaming" || msg.status === "sending" || msg.status === "queued";
             const collapsible =
-              msg.status === "done" &&
+              (msg.status === "done" || isRunningMsg) &&
               !isCommanderMsg &&
               mediaItems.length === 0 &&
               !hasNoteActions &&
-              (plainText.length > 72 || displayGroupContent.includes("\n"));
+              (isRunningMsg || plainText.length > 72 || displayGroupContent.includes("\n"));
             const msgExpanded = !collapsible || isGroupMsgExpanded(viewState, msg.id);
             const toggleExpandBtn = collapsible
               ? `<button class="group-msg-expand-btn" data-group-msg-toggle-expand="${escapeHtml(msg.id)}" data-group-id="${escapeHtml(activeGroup.id)}" type="button" aria-expanded="${msgExpanded}">${msgExpanded ? tHtml("收起") : tHtml("展开全文")}</button>`
               : "";
+            const plainStripped = plainText.replace(/^[#>\-*+\s]+/, "");
+            const previewText = plainStripped
+              ? isRunningMsg && plainStripped.length > 180
+                ? `…${plainStripped.slice(-180)}`
+                : plainStripped.slice(0, 180)
+              : msg.status === "queued"
+                ? t("正在协调成员次序，稍后接入发言…")
+                : msg.status === "sending"
+                  ? t("已收到问题，正在组织思路…")
+                  : t("正在输入回复内容…");
             const displayBody =
               collapsible && !msgExpanded
-                ? `<div class="group-msg-collapsed"><span class="group-msg-preview-line">${escapeHtml(plainText.replace(/^[#>\-*+\s]+/, "").slice(0, 180))}</span>${toggleExpandBtn}</div>`
+                ? `<div class="group-msg-collapsed"><span class="group-msg-preview-line" data-stream-preview="${escapeHtml(msg.id)}">${escapeHtml(previewText)}</span>${toggleExpandBtn}</div>`
                 : `${bodyContent}${toggleExpandBtn}`;
 
             const canSyncReply = Boolean(
@@ -13373,7 +13418,9 @@ function renderGroupMessagesHtml(
                 !meta?.isExternal &&
                 !isRunning(msg) && msg.status !== "waiting_approval" &&
                 (isDot ? msg.task?.dotReceipt && unconfirmed
-                  : !isMobilePlatform(state.platform) && senderKey.providerId !== "cue")
+                  : senderKey.providerId === "muse" || senderKey.providerId === "xiaodou"
+                    ? true
+                    : !isMobilePlatform(state.platform) && senderKey.providerId !== "cue")
             );
             const isSyncing = syncingMsgIds.has(msg.id);
             const syncBtnHtml = canSyncReply
@@ -13444,7 +13491,7 @@ function renderGroupMessagesHtml(
                       <div class="group-error-ops">
                         ${!unconfirmed ? `<button class="mini-btn primary-text" data-retry-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("重试")}</button>` : ""}
                         ${canSyncReply ? `<button class="mini-btn" data-sync-msg-id="${escapeHtml(msg.id)}" type="button" ${isSyncing ? "disabled" : ""}>${isSyncing ? t("同步中…") : t("同步回复")}</button>` : ""}
-                        ${senderKey ? `<button class="mini-btn" type="button" ${jumpAttrs}>${meta?.isExternal ? t("检查配置") : t("前往查看")}</button>` : ""}
+                        ${senderKey ? `<button class="mini-btn" type="button" ${errorJumpAttrs}>${meta?.isExternal ? t("检查配置") : t("前往查看")}</button>` : ""}
                       </div>
                     </div>
                   `
@@ -13999,7 +14046,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
             const last = [...activeGroup.messages].reverse().find((m) => m.content.trim());
             if (!last || last.role === "user" || groupSending || draftVal.trim()) return "";
             const chips = ["继续展开说说", "举个具体例子", "总结成要点", "换个说法，简单点", "挑挑毛病"];
-            return `<div class="quick-followup-row">${chips.map((c) => `<button class="quick-followup-chip" data-quick-followup="${escapeHtml(c)}" type="button">${escapeHtml(c)}</button>`).join("")}</div>`;
+            return `<div class="quick-followup-row">${chips.map((c) => `<button class="quick-followup-chip" data-quick-followup="${escapeHtml(t(c))}" type="button">${escapeHtml(t(c))}</button>`).join("")}</div>`;
           })()
         }
         <div class="group-input-wrap">
@@ -14239,8 +14286,19 @@ function render(): void {
       | HTMLInputElement
       | HTMLTextAreaElement
       | null;
-    input?.focus({ preventScroll: true });
+    // 不抢焦点：iOS 上用户下滑收起键盘后元素仍是 activeElement，后台
+    // 流式/状态渲染若无条件 refocus 会把键盘重新弹起。仅当键盘确实开着
+    // （ios-kb-open）或本次渲染源于用户激活（刚点按输入框）才恢复焦点。
+    const mayRestoreFocus =
+      snapshot.platform !== "ios" ||
+      document.documentElement.classList.contains("ios-kb-open") ||
+      Boolean(
+        (navigator as Navigator & { userActivation?: { isActive?: boolean } })
+          .userActivation?.isActive
+      );
+    if (mayRestoreFocus) input?.focus({ preventScroll: true });
     if (
+      mayRestoreFocus &&
       input &&
       (input instanceof HTMLTextAreaElement ||
         (input instanceof HTMLInputElement && input.type !== "number"))
@@ -14679,6 +14737,10 @@ function bindGroupMessageRegionEvents(
   scopeRoot.querySelectorAll<HTMLElement>("[data-jump-provider]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       if (modal.kind !== "none") return;
+      if (btn.dataset.groupThreadUrl) {
+        await openExternalUrlWithFallback(btn.dataset.groupThreadUrl);
+        return;
+      }
       const pid = btn.dataset.jumpProvider;
       const rawUuid = btn.dataset.jumpUuid;
       if (!pid || !rawUuid) return;
@@ -16384,6 +16446,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelectorAll<HTMLElement>("[data-jump-provider]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       if (modal.kind !== "none") return;
+      if (btn.dataset.groupThreadUrl) {
+        await openExternalUrlWithFallback(btn.dataset.groupThreadUrl);
+        return;
+      }
       const pid = btn.dataset.jumpProvider;
       const rawUuid = btn.dataset.jumpUuid;
       if (!pid || !rawUuid) return;
@@ -23389,13 +23455,26 @@ async function bootstrap(): Promise<void> {
     message.content = content;
     const container = document.querySelector<HTMLElement>(`.group-messages[data-chat-scroll-key="${CSS.escape(key)}"]`);
     if (!container) return;
-    const body = container.querySelector<HTMLElement>(`.group-msg[data-msg-id="${CSS.escape(id)}"] .group-msg-text`);
-    if (!body || (group ? groupSearchQuery : directSearchQuery)) {
+    const msgEl = container.querySelector<HTMLElement>(`.group-msg[data-msg-id="${CSS.escape(id)}"]`);
+    const searching = Boolean(group ? groupSearchQuery : directSearchQuery);
+    const atBottom = chatScrollStates[key]?.atBottom ?? true;
+    // 一行收纳的流式消息只局部更新预览尾部，不走全量渲染（否则每个
+    // token 都重建 DOM、抢焦点、拽滚动）。
+    const preview = msgEl?.querySelector<HTMLElement>(".group-msg-preview-line");
+    if (preview && !searching) {
+      const plain = content.replace(/\s+/g, " ").trim().replace(/^[#>\-*+\s]+/, "");
+      if (plain) {
+        preview.textContent = plain.length > 180 ? `…${plain.slice(-180)}` : plain;
+      }
+      if (atBottom) setChatScrollTopProgrammatically(container, container.scrollHeight, true);
+      return;
+    }
+    const body = msgEl?.querySelector<HTMLElement>(".group-msg-text");
+    if (!body || searching) {
       if (imeComposing) pendingRenderAfterComposition = true;
       else rerenderPreservingScroll();
       return;
     }
-    const atBottom = chatScrollStates[key]?.atBottom ?? true;
     body.innerHTML = renderMessageTextWithMentions(content, group ? computeGroupMemberAliasesForRender(snapshot, group) : []);
     if (atBottom) setChatScrollTopProgrammatically(container, container.scrollHeight, true);
   }, { target: "manager" });
@@ -23852,6 +23931,10 @@ async function bootstrap(): Promise<void> {
   await syncNativeLanguage();
   syncViewModeFromSnapshot(snapshot);
   if (isMobilePlatform(snapshot.platform)) {
+    // 无键盘时的可视高度基准：innerHeight 在键盘弹起后也会变（WKWebView
+    // 布局视口跟随），拿它当参照会误判；改为在无可编辑焦点时捕获基准，
+    // 之后用基准与当前 visualViewport 高度差判定键盘。
+    let iosViewportBaseline = 0;
     const syncIosViewport = () => {
       const vv = window.visualViewport;
       if (!vv) return;
@@ -23862,7 +23945,18 @@ async function bootstrap(): Promise<void> {
             activeEl.tagName === "TEXTAREA" ||
             activeEl.isContentEditable)
       );
-      const keyboardVisible = hasEditableFocus && vv.height < window.innerHeight - 150;
+      if (!hasEditableFocus) {
+        // 只升不降：键盘收起动画中焦点先丢、高度未恢复时不能把基准
+        // 污染成收缩值；旋转时由 orientationchange 清零重捕获。
+        iosViewportBaseline = Math.max(iosViewportBaseline, vv.height);
+      } else if (iosViewportBaseline <= 0) {
+        iosViewportBaseline = Math.max(window.innerHeight, vv.height);
+      } else if (vv.height >= iosViewportBaseline) {
+        iosViewportBaseline = vv.height;
+      }
+      // 不再要求 hasEditableFocus：全量渲染重建 DOM 的瞬间焦点会短暂丢失，
+      // 若因此撤掉 ios-kb-open，布局会跳动且焦点恢复门控随之失效。
+      const keyboardVisible = iosViewportBaseline - vv.height > 150;
       if (keyboardVisible) {
         document.documentElement.classList.add("ios-kb-open");
         document.documentElement.style.setProperty("--ios-vv-height", `${Math.round(vv.height)}px`);
@@ -23886,6 +23980,7 @@ async function bootstrap(): Promise<void> {
     window.addEventListener("resize", handleRotateOrResize);
     window.addEventListener("pageshow", handleRotateOrResize);
     window.addEventListener("orientationchange", () => {
+      iosViewportBaseline = 0;
       handleRotateOrResize();
       window.setTimeout(handleRotateOrResize, 120);
       window.setTimeout(handleRotateOrResize, 350);

@@ -1035,6 +1035,76 @@
     assert!(!hark_ctx.contains("观点1"));
   }
 
+  #[test]
+  fn clean_reply_text_strips_trailing_site_disclaimers() {
+    let clean = SessionManager::clean_extracted_reply_text;
+    // ChatGPT Chinese footer, glued on and on its own line.
+    assert_eq!(
+      clean("结论是选方案一。ChatGPT 可能会出错。请核查重要信息。"),
+      "结论是选方案一。"
+    );
+    assert_eq!(
+      clean("结论是选方案一。\nChatGPT 可能会出错。请核查重要信息。"),
+      "结论是选方案一。"
+    );
+    // ChatGPT / Claude English footers.
+    assert_eq!(
+      clean("Pick option one.\nChatGPT can make mistakes. Check important info."),
+      "Pick option one."
+    );
+    assert_eq!(
+      clean("Pick option one. Claude can make mistakes. Please double-check responses."),
+      "Pick option one."
+    );
+    // Gemini Chinese and English footers, incl. the privacy tail line.
+    assert_eq!(
+      clean("这是整理好的清单。\nGemini 可能会犯错，因此请仔细核查回复内容"),
+      "这是整理好的清单。"
+    );
+    assert_eq!(
+      clean(
+        "Here is the list.\nGemini may display inaccurate info, including about people, so double-check its responses. Your privacy & Gemini Apps"
+      ),
+      "Here is the list."
+    );
+    // 豆包 / 千问 / DeepSeek style AI-generated footers.
+    assert_eq!(
+      clean("已经帮你写好了。\n内容由 AI 生成，请仔细甄别"),
+      "已经帮你写好了。"
+    );
+    assert_eq!(
+      clean("已经帮你写好了。以上内容由AI生成，仅供参考。"),
+      "已经帮你写好了。"
+    );
+    assert_eq!(
+      clean("已经帮你写好了。（本内容由AI生成，仅供参考）"),
+      "已经帮你写好了。"
+    );
+    assert_eq!(
+      clean("Done. This content is AI-generated and for reference only."),
+      "Done."
+    );
+
+    // The same wording mid-reply is content, not a footer.
+    assert_eq!(
+      clean("ChatGPT 可能会出错。请核查重要信息。这是我的结论。"),
+      "ChatGPT 可能会出错。请核查重要信息。这是我的结论。"
+    );
+    // Ordinary tail advice without a model/AI subject stays.
+    assert_eq!(
+      clean("这个方案可能会出错，要提前准备预案。"),
+      "这个方案可能会出错，要提前准备预案。"
+    );
+    assert_eq!(
+      clean("Anyone can make mistakes, so be kind."),
+      "Anyone can make mistakes, so be kind."
+    );
+    assert_eq!(
+      clean("You should double-check it before shipping."),
+      "You should double-check it before shipping."
+    );
+  }
+
   #[tokio::test]
   async fn page_error_state_tracks_excludes_group_members_and_clears_on_recovery_or_logout() {
     let temp_dir = std::env::temp_dir().join(format!("maam-page-err-test-{}", Uuid::new_v4()));

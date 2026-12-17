@@ -382,7 +382,47 @@ fn infer_attachment_mime(att: &crate::protocol_client::DirectUploadAttachment) -
 fn build_openai_user_content(
   user_prompt: &str,
   attachments: &[crate::protocol_client::DirectUploadAttachment],
+  supports_vision: bool,
 ) -> Value {
+  // Text-only members (e.g. GLM / Groq chat models) reject array content
+  // outright: GLM answers HTTP 400 "messages.content.type illegal (only
+  // 'text' accepted)" and Groq requires content to be a string. For them
+  // every attachment degrades to a plain-text placeholder merged into a
+  // single String, so the request stays valid and the model knows an
+  // attachment existed but was not sent.
+  if !supports_vision {
+    let mut text = user_prompt.to_string();
+    let mut placeholders: Vec<String> = Vec::new();
+    for att in attachments {
+      if att.data_base64.trim().is_empty() {
+        if let Some(lp) = att
+          .local_path
+          .as_deref()
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+        {
+          placeholders.push(format!("[附件路径: {} ({})]", att.name, lp));
+          continue;
+        }
+      }
+      let mime = infer_attachment_mime(att);
+      placeholders.push(format!(
+        "[附件「{}」（{}）：当前模型不支持查看附件内容，已省略]",
+        att.name, mime
+      ));
+    }
+    if !placeholders.is_empty() {
+      if !text.trim().is_empty() {
+        text.push_str("\n\n");
+      }
+      text.push_str(&placeholders.join("\n"));
+      text.push_str(
+        "\n（注：以上附件因当前模型未开启视觉/文件理解未随消息发送，请勿假装已看到附件内容；如任务依赖附件，请说明需要改用文字描述或切换支持视觉的模型。）",
+      );
+    }
+    return Value::String(text);
+  }
+
   let mut parts: Vec<Value> = Vec::new();
   if !user_prompt.trim().is_empty() {
     parts.push(serde_json::json!({
@@ -434,35 +474,136 @@ fn build_openai_user_content(
   }
 }
 
-pub async fn execute_openai_api_turn_with_attachments<F>(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApiErrorKind {
+  ContextLengthExceeded,
+  QuotaOrRateLimit,
+  Other,
+}
+
+struct OpenAiTurnError {
+  kind: ApiErrorKind,
+  message: String,
+}
+
+impl From<String> for OpenAiTurnError {
+  fn from(message: String) -> Self {
+    Self {
+      kind: ApiErrorKind::Other,
+      message,
+    }
+  }
+}
+
+/// Classify an OpenAI-compatible API error from its HTTP status plus the
+/// error code/type/message text. Quota and rate-limit signals win over
+/// context-length wording (a TPM 429 mentions tokens but must never be
+/// retried), and HTTP 413 counts as context-length-like because the
+/// pure-text retry drops base64 attachment payloads.
+fn classify_openai_api_error(status: u16, detail: &str) -> ApiErrorKind {
+  let lower = detail.to_ascii_lowercase();
+  const QUOTA_PATTERNS: [&str; 16] = [
+    "insufficient_quota",
+    "quota",
+    "rate limit",
+    "rate_limit",
+    "too many requests",
+    "insufficient balance",
+    "billing",
+    "额度",
+    "配额",
+    "余额不足",
+    "限流",
+    "请求过于频繁",
+    "速率限制",
+    "用量已达上限",
+    "已达用量上限",
+    "免费额度",
+  ];
+  if status == 429 || QUOTA_PATTERNS.iter().any(|p| lower.contains(p)) {
+    return ApiErrorKind::QuotaOrRateLimit;
+  }
+
+  const CONTEXT_PATTERNS: [&str; 20] = [
+    "context_length_exceeded",
+    "maximum context",
+    "context length",
+    "context window",
+    "context limit",
+    "too many tokens",
+    "token limit",
+    "prompt is too long",
+    "input is too long",
+    "messages are too long",
+    "上下文超限",
+    "超出上下文",
+    "超过上下文",
+    "上下文过长",
+    "上下文长度",
+    "输入过长",
+    "内容过长",
+    "token 超限",
+    "令牌超限",
+    "超出最大长度",
+  ];
+  let context_wording = lower.contains("context")
+    && ["exceed", "too long", "maximum", "limit"]
+      .iter()
+      .any(|p| lower.contains(p));
+  if status == 413 || context_wording || CONTEXT_PATTERNS.iter().any(|p| lower.contains(p)) {
+    return ApiErrorKind::ContextLengthExceeded;
+  }
+
+  ApiErrorKind::Other
+}
+
+/// Only a context-length failure earns exactly one truncated retry;
+/// quota / 429 failures are never retried blindly.
+fn should_retry_truncated(kind: ApiErrorKind, already_retried: bool) -> bool {
+  kind == ApiErrorKind::ContextLengthExceeded && !already_retried
+}
+
+/// Character budget for the truncated retry: half the original (so the
+/// retry is always materially smaller), capped so a huge history still
+/// lands well inside small-context models.
+fn retry_char_budget(original_chars: usize, cap: usize) -> usize {
+  (original_chars / 2).max(1).min(cap)
+}
+
+/// Keep the most recent part of the prompt (the actual question and the
+/// latest context live at the tail), aligned to a nearby line boundary.
+fn truncate_text_keep_tail(text: &str, max_chars: usize) -> String {
+  let total = text.chars().count();
+  if total <= max_chars {
+    return text.to_string();
+  }
+  let tail: String = text.chars().skip(total - max_chars).collect();
+  let aligned = match tail.find('\n') {
+    Some(pos) if tail[..pos].chars().count() <= 200 => tail[pos + 1..].to_string(),
+    _ => tail,
+  };
+  format!("[前文因超出模型上下文上限已省略，以下保留最近内容]\n{aligned}")
+}
+
+/// Keep the head of the system prompt (role and rules live up front).
+fn truncate_text_keep_head(text: &str, max_chars: usize) -> String {
+  if text.chars().count() <= max_chars {
+    return text.to_string();
+  }
+  let head: String = text.chars().take(max_chars).collect();
+  format!("{head}\n[后文因超出模型上下文上限已省略]")
+}
+
+async fn send_openai_chat_once<F>(
+  client: &reqwest::Client,
+  endpoint: &str,
   agent: &ExternalAgentRecord,
-  system_prompt: &str,
-  user_prompt: &str,
-  attachments: &[crate::protocol_client::DirectUploadAttachment],
-  mut on_progress: F,
-) -> Result<String, String>
+  messages: Vec<Value>,
+  on_progress: &mut F,
+) -> Result<String, OpenAiTurnError>
 where
   F: FnMut(String),
 {
-  let endpoint = build_openai_endpoint(&agent.base_url);
-  let client = crate::platform::new_reqwest_client_builder()
-    .connect_timeout(Duration::from_secs(15))
-    .timeout(Duration::from_secs(120))
-    .build()
-    .map_err(|e| format!("初始化 API HTTP 客户端失败: {e}"))?;
-
-  let mut messages = Vec::new();
-  if !system_prompt.trim().is_empty() {
-    messages.push(serde_json::json!({
-      "role": "system",
-      "content": system_prompt.trim()
-    }));
-  }
-  messages.push(serde_json::json!({
-    "role": "user",
-    "content": build_openai_user_content(user_prompt, attachments)
-  }));
-
   let mut body = serde_json::json!({
     "model": agent.model,
     "stream": true,
@@ -476,7 +617,7 @@ where
 
   let body_bytes = serde_json::to_vec(&body).map_err(|e| format!("序列化 API 请求失败: {e}"))?;
   let mut req = client
-    .post(&endpoint)
+    .post(endpoint)
     .header(reqwest::header::CONTENT_TYPE, "application/json")
     .body(body_bytes);
   if !agent.api_key.trim().is_empty() {
@@ -491,16 +632,32 @@ where
   let status = resp.status();
   if !status.is_success() {
     let raw_err = resp.text().await.unwrap_or_default();
-    let msg = serde_json::from_str::<Value>(&raw_err)
-      .ok()
-      .and_then(|v| {
-        v.get("error")
-          .and_then(|e| e.get("message"))
-          .and_then(|m| m.as_str())
-          .map(|s| s.to_string())
-      })
+    let parsed_err = serde_json::from_str::<Value>(&raw_err).ok();
+    let msg = parsed_err
+      .as_ref()
+      .and_then(|v| v.get("error"))
+      .and_then(|e| e.get("message"))
+      .and_then(|m| m.as_str())
+      .map(|s| s.to_string())
       .unwrap_or_else(|| raw_err.chars().take(240).collect());
-    return Err(format!("HTTP {}: {}", status.as_u16(), msg.trim()));
+    // The machine-readable code/type (e.g. "context_length_exceeded",
+    // "insufficient_quota") often classifies more reliably than prose.
+    let code_detail = parsed_err
+      .as_ref()
+      .and_then(|v| v.get("error"))
+      .map(|e| {
+        format!(
+          "{} {}",
+          e.get("code").map(|c| c.to_string()).unwrap_or_default(),
+          e.get("type").map(|t| t.to_string()).unwrap_or_default()
+        )
+      })
+      .unwrap_or_default();
+    let kind = classify_openai_api_error(status.as_u16(), &format!("{code_detail} {msg}"));
+    return Err(OpenAiTurnError {
+      kind,
+      message: format!("HTTP {}: {}", status.as_u16(), msg.trim()),
+    });
   }
 
   let content_type = resp
@@ -583,9 +740,92 @@ where
 
   let final_text = accumulated.trim().to_string();
   if final_text.is_empty() {
-    return Err("模型 API 未返回有效回复文本".to_string());
+    return Err("模型 API 未返回有效回复文本".to_string().into());
   }
   Ok(final_text)
+}
+
+pub async fn execute_openai_api_turn_with_attachments<F>(
+  agent: &ExternalAgentRecord,
+  system_prompt: &str,
+  user_prompt: &str,
+  attachments: &[crate::protocol_client::DirectUploadAttachment],
+  mut on_progress: F,
+) -> Result<String, String>
+where
+  F: FnMut(String),
+{
+  let endpoint = build_openai_endpoint(&agent.base_url);
+  let client = crate::platform::new_reqwest_client_builder()
+    .connect_timeout(Duration::from_secs(15))
+    .timeout(Duration::from_secs(120))
+    .build()
+    .map_err(|e| format!("初始化 API HTTP 客户端失败: {e}"))?;
+
+  let build_messages = |system: &str, user_content: Value| -> Vec<Value> {
+    let mut messages = Vec::new();
+    if !system.trim().is_empty() {
+      messages.push(serde_json::json!({
+        "role": "system",
+        "content": system.trim()
+      }));
+    }
+    messages.push(serde_json::json!({
+      "role": "user",
+      "content": user_content
+    }));
+    messages
+  };
+
+  let mut messages = build_messages(
+    system_prompt,
+    build_openai_user_content(user_prompt, attachments, agent.supports_vision),
+  );
+  let mut already_retried = false;
+
+  loop {
+    match send_openai_chat_once(&client, &endpoint, agent, messages, &mut on_progress).await {
+      Ok(text) => {
+        if already_retried {
+          return Ok(format!(
+            "（注：原上下文超出该模型上限，已省略较早内容、保留最近部分重新回答。）\n\n{text}"
+          ));
+        }
+        return Ok(text);
+      }
+      Err(err) if should_retry_truncated(err.kind, already_retried) => {
+        already_retried = true;
+        on_progress("上下文超出模型上限，已省略较早内容重试…".to_string());
+        let retry_system = truncate_text_keep_head(
+          system_prompt.trim(),
+          retry_char_budget(system_prompt.trim().chars().count(), 4000),
+        );
+        let retry_user = truncate_text_keep_tail(
+          user_prompt,
+          retry_char_budget(user_prompt.chars().count(), 12000),
+        );
+        // Pure-text retry: supports_vision=false forces a single String
+        // with attachment placeholders, dropping base64 payloads that
+        // may themselves be what blew the context budget.
+        messages = build_messages(
+          &retry_system,
+          build_openai_user_content(&retry_user, attachments, false),
+        );
+      }
+      Err(err) => {
+        return Err(match err.kind {
+          ApiErrorKind::ContextLengthExceeded => format!(
+            "{}（已截断前文重试仍超出上下文上限，请缩短问题或新开对话）",
+            err.message
+          ),
+          ApiErrorKind::QuotaOrRateLimit => {
+            format!("{}（额度/限流，未自动重试）", err.message)
+          }
+          ApiErrorKind::Other => err.message,
+        });
+      }
+    }
+  }
 }
 
 #[cfg(desktop)]
@@ -676,7 +916,7 @@ where
     }),
     serde_json::json!({
       "role": "user",
-      "content": build_openai_user_content(user_prompt, attachments)
+      "content": build_openai_user_content(user_prompt, attachments, agent.supports_vision)
     }),
   ];
 
@@ -1384,9 +1624,12 @@ where
 #[cfg(test)]
 mod tests {
   use super::{
-    build_cli_args_and_stdin, build_openai_endpoint, extract_openai_sse_delta,
-    normalize_external_agent_input,
+    build_cli_args_and_stdin, build_openai_endpoint, build_openai_user_content,
+    classify_openai_api_error, extract_openai_sse_delta, normalize_external_agent_input,
+    retry_char_budget, should_retry_truncated, truncate_text_keep_head, truncate_text_keep_tail,
+    ApiErrorKind,
   };
+  use crate::protocol_client::DirectUploadAttachment;
   use crate::storage::ExternalAgentKind;
 
   #[test]
@@ -1490,6 +1733,137 @@ mod tests {
     .expect("cli agent should succeed");
     assert_eq!(cli_ok.command, "claude");
     assert_eq!(cli_ok.account_key().provider_id.as_str(), "cli");
+  }
+
+  fn attachment(name: &str, mime: &str, b64: &str) -> DirectUploadAttachment {
+    DirectUploadAttachment {
+      name: name.to_string(),
+      mime_type: mime.to_string(),
+      data_base64: b64.to_string(),
+      size: b64.len(),
+      local_path: None,
+    }
+  }
+
+  #[test]
+  fn non_vision_attachments_degrade_to_plain_text_string() {
+    // GLM rejects array content ("only 'text' accepted") and Groq
+    // requires a string, so a text-only member must never receive
+    // image_url / file parts or base64 payloads.
+    let atts = vec![
+      attachment("截图.png", "image/png", "aGVsbG8="),
+      attachment("报告.pdf", "application/pdf", "d29ybGQ="),
+    ];
+    let content = build_openai_user_content("帮我看这张图和报告", &atts, false);
+    let text = content.as_str().expect("non-vision content must be a String");
+    assert!(text.contains("帮我看这张图和报告"));
+    assert!(text.contains("截图.png"));
+    assert!(text.contains("报告.pdf"));
+    assert!(text.contains("不支持查看附件内容"));
+    assert!(!text.contains("aGVsbG8="));
+    assert!(!text.contains("d29ybGQ="));
+    assert!(!text.contains("image_url"));
+
+    // Attachment-only message still yields a non-empty plain string.
+    let only_att = build_openai_user_content("", &atts[..1], false);
+    assert!(only_att.as_str().is_some_and(|t| t.contains("截图.png")));
+
+    // No attachments: plain prompt string either way.
+    assert_eq!(
+      build_openai_user_content("你好", &[], false).as_str(),
+      Some("你好")
+    );
+    assert_eq!(
+      build_openai_user_content("你好", &[], true).as_str(),
+      Some("你好")
+    );
+  }
+
+  #[test]
+  fn vision_attachments_keep_multimodal_array_parts() {
+    let atts = vec![attachment("截图.png", "image/png", "aGVsbG8=")];
+    let content = build_openai_user_content("看图", &atts, true);
+    let parts = content.as_array().expect("vision content must be an array");
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0]["type"].as_str(), Some("text"));
+    assert_eq!(parts[1]["type"].as_str(), Some("image_url"));
+    assert_eq!(
+      parts[1]["image_url"]["url"].as_str(),
+      Some("data:image/png;base64,aGVsbG8=")
+    );
+  }
+
+  #[test]
+  fn api_error_classification_context_vs_quota() {
+    use ApiErrorKind::*;
+    // Context-length failures (English, Chinese, machine code, 413).
+    assert_eq!(
+      classify_openai_api_error(
+        400,
+        "\"context_length_exceeded\" This model's maximum context length is 8192 tokens"
+      ),
+      ContextLengthExceeded
+    );
+    assert_eq!(
+      classify_openai_api_error(400, "输入过长，超出上下文长度限制"),
+      ContextLengthExceeded
+    );
+    assert_eq!(
+      classify_openai_api_error(413, "Payload Too Large"),
+      ContextLengthExceeded
+    );
+    // Quota / rate-limit failures never retry, even when tokens are
+    // mentioned (TPM limits) or the status is 429 with any wording.
+    assert_eq!(
+      classify_openai_api_error(429, "Rate limit reached: tokens per minute exceeded"),
+      QuotaOrRateLimit
+    );
+    assert_eq!(
+      classify_openai_api_error(429, "context length exceeded"),
+      QuotaOrRateLimit
+    );
+    assert_eq!(
+      classify_openai_api_error(400, "\"insufficient_quota\" You exceeded your current quota"),
+      QuotaOrRateLimit
+    );
+    assert_eq!(
+      classify_openai_api_error(403, "免费额度已用完"),
+      QuotaOrRateLimit
+    );
+    // Everything else is not retried either.
+    assert_eq!(
+      classify_openai_api_error(400, "messages[0].content must be a string"),
+      Other
+    );
+    assert_eq!(classify_openai_api_error(401, "Invalid API key"), Other);
+
+    assert!(should_retry_truncated(ContextLengthExceeded, false));
+    assert!(!should_retry_truncated(ContextLengthExceeded, true));
+    assert!(!should_retry_truncated(QuotaOrRateLimit, false));
+    assert!(!should_retry_truncated(Other, false));
+  }
+
+  #[test]
+  fn truncation_keeps_tail_for_user_and_head_for_system() {
+    let history = format!("旧背景{}\n最新问题：总结一下", "长".repeat(5000));
+    let kept = truncate_text_keep_tail(&history, 100);
+    assert!(kept.contains("最新问题：总结一下"));
+    assert!(kept.contains("已省略"));
+    assert!(kept.chars().count() < 200);
+
+    // Short text passes through untouched.
+    assert_eq!(truncate_text_keep_tail("短问题", 100), "短问题");
+    assert_eq!(truncate_text_keep_head("你是助手", 100), "你是助手");
+
+    let sys = format!("你是助手，规则一。{}", "细则".repeat(3000));
+    let kept_sys = truncate_text_keep_head(&sys, 100);
+    assert!(kept_sys.starts_with("你是助手，规则一。"));
+    assert!(kept_sys.contains("已省略"));
+
+    // Retry budget halves the original, capped.
+    assert_eq!(retry_char_budget(100_000, 12_000), 12_000);
+    assert_eq!(retry_char_budget(8_000, 12_000), 4_000);
+    assert_eq!(retry_char_budget(300, 12_000), 150);
   }
 
   #[cfg(desktop)]

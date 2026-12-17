@@ -22,6 +22,65 @@ const XIAODOU_WEB_ORIGIN: &str = "https://www.doubao.com";
 const XIAODOU_ACCOUNTS_ORIGIN: &str = "https://accounts.doubao.com";
 const XIAODOU_PASSPORT_APP_KEY: &str = "2094abfcccefaeaffd24c622475fba10";
 
+
+/// 群绑定 URL：conversation_id 在 path，section_id 存 query，
+/// 这样绑定一条 URL 就带齐续聊所需的两个 id（旧绑定无 query 也兼容）。
+pub fn parse_xiaodou_thread_url(thread_url: &str) -> Option<(String, Option<String>)> {
+  let parsed = url::Url::parse(thread_url.trim()).ok()?;
+  let segs: Vec<&str> = parsed.path_segments()?.filter(|p| !p.is_empty()).collect();
+  let conv = segs.last().map(|v| v.trim().to_string()).filter(|v| !v.is_empty() && v != "chat")?;
+  let section = parsed.query_pairs()
+    .find(|(k, v)| (k == "section_id" || k == "last_section_id") && !v.trim().is_empty() && v.trim() != "0")
+    .map(|(_, v)| v.trim().to_string());
+  Some((conv, section))
+}
+
+pub fn format_xiaodou_thread_url(conversation_id: &str, section_id: Option<&str>) -> String {
+  let conv = conversation_id.trim();
+  match section_id.map(str::trim).filter(|v| !v.is_empty() && *v != "0") {
+    Some(sec) => {
+      let q: String = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("section_id", sec).finish();
+      format!("{XIAODOU_WEB_ORIGIN}/chat/{conv}?{q}")
+    }
+    None => format!("{XIAODOU_WEB_ORIGIN}/chat/{conv}"),
+  }
+}
+
+/// 回拉消息双解析：条目可能是对象、JSON 字符串，或字段嵌在 message 里。
+fn normalize_recent_message(msg: &Value) -> Value {
+  let base = match msg {
+    Value::String(t) => serde_json::from_str::<Value>(t.trim()).unwrap_or(Value::Null),
+    other => other.clone(),
+  };
+  if let Some(inner) = base.get("message").filter(|m| m.is_object()) {
+    let mut merged = match &base { Value::Object(m) => m.clone(), _ => Default::default() };
+    if let Value::Object(inner_map) = inner {
+      for (k, v) in inner_map {
+        let empty = v.is_null() || v.as_str().is_some_and(|t| t.trim().is_empty());
+        if !empty { merged.insert(k.clone(), v.clone()); }
+      }
+    }
+    return Value::Object(merged);
+  }
+  base
+}
+
+fn msg_str_field(msg: &Value, keys: &[&str]) -> Option<String> {
+  keys.iter().find_map(|k| {
+    msg.get(k).and_then(|v| v.as_str().map(ToString::to_string)
+      .or_else(|| v.as_i64().map(|n| n.to_string())))
+      .map(|v| v.trim().to_string()).filter(|v| !v.is_empty() && v != "0")
+  })
+}
+
+fn section_id_for_conversation(messages: &[Value], conversation_id: &str) -> Option<String> {
+  if conversation_id.trim().is_empty() { return None; }
+  messages.iter().map(normalize_recent_message)
+    .find(|m| msg_str_field(m, &["conversation_id"]).as_deref() == Some(conversation_id.trim()))
+    .and_then(|m| msg_str_field(&m, &["section_id", "last_section_id"]))
+}
+
 #[derive(Debug, Clone)]
 pub struct XiaodouAccountStatus {
   #[allow(dead_code)]
@@ -619,6 +678,21 @@ fn extract_text_from_blocks(blocks: &[Value]) -> String {
 }
 
 fn extract_text_from_message_obj(msg: &Value) -> String {
+  // 双解析：content_block 数组 / JSON 字符串、content JSON 字符串 / 纯文本、
+  // 以及字段嵌在 message 里的形态都认。
+  let normalized;
+  let msg = if msg.get("message").is_some_and(|m| m.is_object())
+    || msg.as_str().is_some_and(|t| t.trim().starts_with('{'))
+  {
+    normalized = normalize_recent_message(msg);
+    &normalized
+  } else { msg };
+  if let Some(blocks_str) = msg.get("content_block").and_then(|v| v.as_str()) {
+    if let Ok(Value::Array(blocks)) = serde_json::from_str::<Value>(blocks_str.trim()) {
+      let txt = extract_text_from_blocks(&blocks);
+      if !txt.trim().is_empty() { return txt; }
+    }
+  }
   if let Some(blocks) = msg.get("content_block").and_then(|v| v.as_array()) {
     let txt = extract_text_from_blocks(blocks);
     if !txt.trim().is_empty() {
@@ -651,6 +725,9 @@ fn extract_text_from_message_obj(msg: &Value) -> String {
         return t.to_string();
       }
     }
+  }
+  if let Some(t) = msg.get("text").and_then(|v| v.as_str()).filter(|t| !t.trim().is_empty()) {
+    return t.to_string();
   }
   String::new()
 }
@@ -826,6 +903,7 @@ pub(crate) fn collect_xiaodou_media_from_value(
 pub struct XiaodouSseAccumulator {
   pub question_id: Option<String>,
   pub conversation_id: Option<String>,
+  pub section_id: Option<String>,
   block_order: Vec<String>,
   blocks: HashMap<String, XiaodouAccBlock>,
   full_texts: Vec<String>,
@@ -946,6 +1024,13 @@ impl XiaodouSseAccumulator {
       {
         self.question_id = Some(qid.to_string());
       }
+      if let Some(sec) = val.get("ack_client_meta")
+        .and_then(|m| m.get("section_id").or_else(|| m.get("last_section_id")))
+        .or_else(|| val.get("section_id"))
+        .and_then(|v| v.as_str()).map(str::trim).filter(|v| !v.is_empty() && *v != "0")
+      {
+        self.section_id = Some(sec.to_string());
+      }
       if let Some(cid) = val
         .get("ack_client_meta")
         .and_then(|m| m.get("conversation_id"))
@@ -990,6 +1075,12 @@ impl XiaodouSseAccumulator {
 
     if trimmed_ev == "FULL_MSG_NOTIFY" {
       let msg_obj = val.get("message").unwrap_or(&val);
+      if self.section_id.is_none() {
+        self.section_id = msg_str_field(msg_obj, &["section_id", "last_section_id"]);
+      }
+      if self.conversation_id.is_none() {
+        self.conversation_id = msg_str_field(msg_obj, &["conversation_id"]);
+      }
       if msg_obj.get("user_type").and_then(|v| v.as_i64()) == Some(2)
         || user_type.is_none()
       {
@@ -1179,65 +1270,93 @@ fn merge_full_and_block_texts(full_texts: &[String], blocks_text: &str) -> Strin
   out
 }
 
-fn find_assistant_replies_in_recent(
+/// 回拉气泡列表：按 conversation 过滤（防群/单聊串话）、时间窗/qid 双认、
+/// id+文本去重（纯链接第二气泡不被第一条提到链接吞掉）。
+fn extract_recent_bubbles(
   messages: &[Value],
   question_id: Option<&str>,
   started_sec: i64,
-) -> Option<(String, Vec<GroupMediaAttachment>)> {
-  // 本次提问之后的全部助手消息（多气泡逐条返回），按 create_time 排序去重拼接。
-  // 第二气泡的 reply_id 可能与第一条不同：只要落在本轮时间窗内就收，
-  // 不能只认 question_id。
-  let mut found: Vec<(i64, usize, String)> = Vec::new();
-  let mut media: Vec<GroupMediaAttachment> = Vec::new();
-  for (idx, msg) in messages.iter().enumerate() {
+  conversation_id: Option<&str>,
+) -> Vec<(Option<String>, String)> {
+  let target_conv = conversation_id.map(str::trim).filter(|v| !v.is_empty());
+  let mut found: Vec<(i64, usize, Option<String>, String)> = Vec::new();
+  for (idx, raw_msg) in messages.iter().enumerate() {
+    let msg = normalize_recent_message(raw_msg);
     if msg.get("user_type").and_then(|v| v.as_i64()) != Some(2) {
       continue;
     }
-    let reply_id = msg.get("reply_id").and_then(|v| v.as_str()).unwrap_or("");
-    let create_time = msg.get("create_time").and_then(|v| v.as_i64()).unwrap_or(0);
+    let reply_id = msg_str_field(&msg, &["reply_id"]).unwrap_or_default();
+    let create_time = msg.get("create_time").and_then(|v| v.as_i64())
+      .or_else(|| msg.get("create_time_ms").and_then(|v| v.as_i64()).map(|ms| ms / 1000))
+      .unwrap_or(0);
     let matches_qid = question_id.is_some_and(|q| !q.is_empty() && reply_id == q);
+    if let Some(target) = target_conv {
+      match msg_str_field(&msg, &["conversation_id"]) {
+        Some(cid) if cid != target => continue,
+        None if !matches_qid => continue,
+        _ => {}
+      }
+    }
     let matches_time = create_time >= started_sec.saturating_sub(2);
     if !matches_qid && !matches_time {
       continue;
     }
-    let txt = extract_text_from_message_obj(msg).trim().to_string();
-    let mut msg_media = Vec::new();
-    collect_xiaodou_media_from_value(msg, &mut msg_media, 0);
-    for item in msg_media {
-      if !media.iter().any(|m| m.url == item.url) {
-        media.push(item);
-      }
-    }
+    let txt = extract_text_from_message_obj(&msg).trim().to_string();
     if txt.is_empty() {
       continue;
     }
-    if found
-      .iter()
-      .any(|(_, _, t)| t.split("\n\n").any(|para| para.trim() == txt))
+    let bubble_id = msg_str_field(&msg, &["message_id", "msg_id", "id"])
+      .or_else(|| (!reply_id.is_empty()).then(|| format!("{reply_id}@{create_time}")));
+    if found.iter().any(|(_, _, id, t)| id == &bubble_id && t == &txt) {
+      continue;
+    }
+    // 纯链接且有 id：不同 id 的同链接是两条真气泡，不去重。
+    if (!xiaodou_is_pure_link(&txt) || bubble_id.is_none())
+      && found.iter().any(|(_, _, _, t)| t.split("\n\n").any(|para| para.trim() == txt))
     {
       continue;
     }
-    if !xiaodou_is_pure_link(&txt) && found.iter().any(|(_, _, t)| t.contains(&txt)) {
+    if !xiaodou_is_pure_link(&txt) && found.iter().any(|(_, _, _, t)| t.contains(&txt)) {
       continue;
     }
-    // 累计型条目（包含已收气泡全文）替换原条目，避免重复。
-    if let Some(slot) = found.iter_mut().find(|(_, _, t)| {
+    if let Some(slot) = found.iter_mut().find(|(_, _, _, t)| {
       !xiaodou_is_pure_link(t) && txt.len() > t.len() && txt.contains(t.as_str())
     }) {
-      slot.2 = txt;
+      slot.2 = bubble_id;
+      slot.3 = txt;
       continue;
     }
-    found.push((create_time, idx, txt));
+    found.push((create_time, idx, bubble_id, txt));
   }
-  if found.is_empty() && media.is_empty() {
+  found.sort_by_key(|(t, idx, _, _)| (*t, *idx));
+  found.into_iter().map(|(_, _, id, t)| (id, t)).collect()
+}
+
+fn find_assistant_replies_in_recent(
+  messages: &[Value],
+  question_id: Option<&str>,
+  started_sec: i64,
+  conversation_id: Option<&str>,
+) -> Option<(String, Vec<GroupMediaAttachment>)> {
+  let bubbles = extract_recent_bubbles(messages, question_id, started_sec, conversation_id);
+  let mut media: Vec<GroupMediaAttachment> = Vec::new();
+  let target_conv = conversation_id.map(str::trim).filter(|v| !v.is_empty());
+  for raw_msg in messages {
+    let msg = normalize_recent_message(raw_msg);
+    if msg.get("user_type").and_then(|v| v.as_i64()) != Some(2) { continue; }
+    if let Some(target) = target_conv {
+      if msg_str_field(&msg, &["conversation_id"]).is_some_and(|cid| cid != target) { continue; }
+    }
+    let mut msg_media = Vec::new();
+    collect_xiaodou_media_from_value(&msg, &mut msg_media, 0);
+    for item in msg_media {
+      if !media.iter().any(|m| m.url == item.url) { media.push(item); }
+    }
+  }
+  if bubbles.is_empty() && media.is_empty() {
     return None;
   }
-  found.sort_by_key(|(t, idx, _)| (*t, *idx));
-  let joined = found
-    .into_iter()
-    .map(|(_, _, t)| t)
-    .collect::<Vec<_>>()
-    .join("\n\n");
+  let joined = bubbles.into_iter().map(|(_, t)| t).collect::<Vec<_>>().join("\n\n");
   Some((joined, media))
 }
 
@@ -1389,7 +1508,7 @@ pub async fn send_and_stream_reply(
     Err(e) => return ProtocolOutcome::FallbackWebView(e),
   };
 
-  let conv = match pull_recent_conv(&client, cookie_header, 10).await {
+  let conv = match pull_recent_conv(&client, cookie_header, 30).await {
     ProtocolOutcome::Ok(c) => c,
     ProtocolOutcome::NeedsAuth(msg) => return ProtocolOutcome::NeedsAuth(msg),
     ProtocolOutcome::FallbackWebView(err) => return ProtocolOutcome::FallbackWebView(err),
@@ -1409,10 +1528,16 @@ pub async fn send_and_stream_reply(
   // Group isolation: resolve the conversation to write into.
   let (target_conv_id, target_section_id) = match dedicated_thread {
     None => (conv.conversation_id.clone(), conv.section_id.clone()),
-    Some(Some(url)) => (
-      url.rsplit('/').next().unwrap_or_default().trim().to_string(),
-      String::new(),
-    ),
+    Some(Some(url)) => match parse_xiaodou_thread_url(url) {
+      Some((cid, section)) => {
+        // 旧绑定没存 section_id 时，从最近会话里按 conversation 反查补上。
+        let section = section
+          .or_else(|| section_id_for_conversation(&conv.messages, &cid))
+          .unwrap_or_default();
+        (cid, section)
+      }
+      None => (String::new(), String::new()),
+    },
     Some(None) => (String::new(), String::new()),
   };
   let mut client_meta = serde_json::Map::new();
@@ -1661,6 +1786,7 @@ pub async fn send_and_stream_reply(
 
   let mut final_text = acc.combined_text();
   let mut collected_media = acc.media;
+  let mut pulled_section_id: Option<String> = None;
   // 流结束后无条件回拉最近会话补齐多气泡：不看 prompt/回复关键词猜
   // 有没有第二条。连续两轮回拉无增长、且至少等够约 2.5s 才停；
   // 有增长就重置稳定计数继续确认；总上限 12s（空回复 8s 后走兜底）。
@@ -1669,12 +1795,19 @@ pub async fn send_and_stream_reply(
     let mut stable_rounds: u32 = 0;
     loop {
       let mut grew = false;
-      match pull_recent_conv(&client, cookie_header, 10).await {
+      match pull_recent_conv(&client, cookie_header, 30).await {
         ProtocolOutcome::Ok(snap) => {
+          let pull_conv = acc.conversation_id.as_deref()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or(target_conv_id.as_str());
+          if pulled_section_id.is_none() && !pull_conv.is_empty() {
+            pulled_section_id = section_id_for_conversation(&snap.messages, pull_conv);
+          }
           if let Some((found_txt, found_media)) = find_assistant_replies_in_recent(
             &snap.messages,
             acc.question_id.as_deref(),
             started_sec,
+            (!pull_conv.is_empty()).then_some(pull_conv),
           ) {
             let merged = merge_reply_texts(&final_text, &found_txt);
             grew = merged != final_text;
@@ -1733,17 +1866,22 @@ pub async fn send_and_stream_reply(
   }
 
   if final_text.is_empty() && collected_media.is_empty() {
-    return ProtocolOutcome::FallbackWebView("小豆未返回有效文本内容".to_string());
+    return ProtocolOutcome::FallbackWebView(
+      "小豆这轮没有返回可显示的回复（可能还在生成，或被站点拦截）。点「同步回复」可不重发直接拉取原对话；点「前往查看」可到群聊专属对话确认。".to_string(),
+    );
   }
 
   let final_conv_id = acc
     .conversation_id
     .filter(|s| !s.is_empty())
     .unwrap_or(target_conv_id);
+  let final_section_id = acc.section_id.clone()
+    .or(pulled_section_id)
+    .or_else(|| (!target_section_id.is_empty()).then(|| target_section_id.clone()));
   let thread_url = if final_conv_id.is_empty() {
     None
   } else {
-    Some(format!("{XIAODOU_WEB_ORIGIN}/chat/{final_conv_id}"))
+    Some(format_xiaodou_thread_url(&final_conv_id, final_section_id.as_deref()))
   };
 
   ProtocolOutcome::Ok(ProtocolReply {
@@ -1751,6 +1889,39 @@ pub async fn send_and_stream_reply(
     media: collected_media,
     thread_url,
   })
+}
+
+
+/// 群聊 follow-up / 同步回拉：limit=30、按绑定 conversation 过滤，
+/// 返回 started_sec 之后的全部助手气泡。不发送、不触发远程回复。
+pub async fn fetch_group_history_bubbles(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  bound_thread_url: Option<&str>,
+  started_sec: i64,
+) -> ProtocolOutcome<Vec<(Option<String>, String)>> {
+  if extract_xiaodou_session(cookie_header).is_none() {
+    return ProtocolOutcome::NeedsAuth("缺少小豆（豆包）登录 Cookie".to_string());
+  }
+  let Some((conv_id, _section)) = bound_thread_url.and_then(parse_xiaodou_thread_url) else {
+    return ProtocolOutcome::FallbackWebView(
+      "尚未绑定小豆群聊专属对话，无法同步；请先在群里发一条消息建立绑定".to_string(),
+    );
+  };
+  let client = match build_protocol_http_client(proxy_url, 30) {
+    Ok(c) => c,
+    Err(e) => return ProtocolOutcome::FallbackWebView(e),
+  };
+  match pull_recent_conv(&client, cookie_header, 30).await {
+    ProtocolOutcome::Ok(snap) => ProtocolOutcome::Ok(extract_recent_bubbles(
+      &snap.messages, None, started_sec, Some(&conv_id),
+    )),
+    other => match other {
+      ProtocolOutcome::NeedsAuth(m) => ProtocolOutcome::NeedsAuth(m),
+      ProtocolOutcome::FallbackWebView(m) => ProtocolOutcome::FallbackWebView(m),
+      _ => ProtocolOutcome::FallbackWebView("同步小豆群聊历史失败，请稍后点「同步回复」重试".to_string()),
+    },
+  }
 }
 
 #[derive(Debug, Clone)]
@@ -2596,7 +2767,7 @@ mod tests {
       json!({ "user_type": 2, "reply_id": "q1", "create_time": 101, "content": "{\"text\":\"第二条链接\"}" }),
       json!({ "user_type": 2, "reply_id": "old", "create_time": 10, "content": "{\"text\":\"旧回复\"}" }),
     ];
-    let (txt, _) = find_assistant_replies_in_recent(&msgs, Some("q1"), 100).unwrap();
+    let (txt, _) = find_assistant_replies_in_recent(&msgs, Some("q1"), 100, None).unwrap();
     assert_eq!(txt, "第一条到了\n\n第二条链接");
     assert_eq!(merge_reply_texts("第一条到了", &txt), "第一条到了\n\n第二条链接");
     assert_eq!(merge_reply_texts(&txt, "第一条到了"), txt);
@@ -2673,7 +2844,7 @@ mod tests {
       json!({ "user_type": 2, "reply_id": "q1", "create_time": 100, "content": "{\"text\":\"链接是 https://example.com/x 单独发你\"}" }),
       json!({ "user_type": 2, "reply_id": "q2-different", "create_time": 100, "content": "{\"text\":\"https://example.com/x\"}" }),
     ];
-    let (txt, _) = find_assistant_replies_in_recent(&msgs, Some("q1"), 100).unwrap();
+    let (txt, _) = find_assistant_replies_in_recent(&msgs, Some("q1"), 100, None).unwrap();
     assert_eq!(
       txt,
       "链接是 https://example.com/x 单独发你\n\nhttps://example.com/x"
@@ -2683,7 +2854,7 @@ mod tests {
       json!({ "user_type": 2, "reply_id": "q1", "create_time": 100, "content": "{\"text\":\"第一条\"}" }),
       json!({ "user_type": 2, "reply_id": "q2", "create_time": 100, "content": "{\"text\":\"第二条\"}" }),
     ];
-    let (txt, _) = find_assistant_replies_in_recent(&msgs_same_sec, Some("q1"), 100).unwrap();
+    let (txt, _) = find_assistant_replies_in_recent(&msgs_same_sec, Some("q1"), 100, None).unwrap();
     assert_eq!(txt, "第一条\n\n第二条");
   }
 
@@ -2914,6 +3085,43 @@ mod tests {
       let parsed = crate::browser_bridge::parse_browser_action(&combined);
       assert!(parsed.is_some());
     }
+  }
+
+
+  #[test]
+  fn xiaodou_thread_url_roundtrips_section_id() {
+    let url = format_xiaodou_thread_url("conv123", Some("sec 9"));
+    assert_eq!(url, "https://www.doubao.com/chat/conv123?section_id=sec+9");
+    assert_eq!(
+      parse_xiaodou_thread_url(&url),
+      Some(("conv123".to_string(), Some("sec 9".to_string())))
+    );
+    // 旧绑定无 query 仍可解析。
+    assert_eq!(
+      parse_xiaodou_thread_url("https://www.doubao.com/chat/conv123"),
+      Some(("conv123".to_string(), None))
+    );
+  }
+
+  #[test]
+  fn recent_bubbles_filter_by_conversation_and_dual_parse() {
+    let msgs = vec![
+      // 群对话：content_block 数组形态
+      json!({ "user_type": 2, "conversation_id": "group1", "section_id": "s1", "reply_id": "q1", "create_time": 100,
+        "content_block": [{ "block_type": 10000, "content": { "text_block": { "text": "第一条" } } }] }),
+      // 单聊同时间窗：必须被 conversation 过滤掉
+      json!({ "user_type": 2, "conversation_id": "direct1", "reply_id": "q9", "create_time": 101,
+        "content": "{\"text\":\"单聊内容不能串进群\"}" }),
+      // 群对话第二气泡：字段嵌在 message 里 + content JSON 字符串
+      json!({ "message": { "user_type": 2, "conversation_id": "group1", "reply_id": "q2", "create_time": 102,
+        "content": "{\"text\":\"https://example.com/x\"}" } }),
+      // JSON 字符串条目
+      json!(r#"{"user_type":2,"conversation_id":"group1","reply_id":"q3","create_time":103,"content":"{\"text\":\"第三条\"}"}"#),
+    ];
+    let bubbles = extract_recent_bubbles(&msgs, Some("q1"), 100, Some("group1"));
+    let texts: Vec<&str> = bubbles.iter().map(|(_, t)| t.as_str()).collect();
+    assert_eq!(texts, vec!["第一条", "https://example.com/x", "第三条"]);
+    assert_eq!(section_id_for_conversation(&msgs, "group1").as_deref(), Some("s1"));
   }
 
   #[test]

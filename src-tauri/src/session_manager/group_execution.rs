@@ -22,7 +22,341 @@ pub(super) fn usage_limit_notice(member_label: &str, kind: &str, detail: &str) -
   }
 }
 
+fn protocol_is_pure_link(text: &str) -> bool {
+  let t = text.trim();
+  (t.starts_with("https://") || t.starts_with("http://")) && !t.chars().any(char::is_whitespace)
+}
+
+/// 纯链接只认整段相等去重：第一气泡提到链接、第二气泡单独发同一链接时保留。
+fn protocol_text_covered_by(existing: &[String], needle: &str) -> bool {
+  let n = needle.trim();
+  if n.is_empty() { return true; }
+  if existing.iter().any(|e| e.split("\n\n").any(|para| para.trim() == n)) {
+    return true;
+  }
+  !protocol_is_pure_link(n) && existing.iter().any(|e| e.contains(n))
+}
+
+/// 从历史回拉气泡里挑出本地还没有的新气泡：id+文本去重，
+/// 累计型气泡只补未覆盖段落，纯链接放宽（见上）。
+pub(super) fn protocol_followup_new_bubbles(
+  existing: &[String],
+  bubbles: &[(Option<String>, String)],
+) -> Vec<(Option<String>, String)> {
+  let mut seen_id_text: HashSet<String> = HashSet::new();
+  let mut known: Vec<String> = existing.to_vec();
+  let mut out = Vec::new();
+  for (id, raw) in bubbles {
+    let text = raw.trim().to_string();
+    if text.is_empty() { continue; }
+    if let Some(mid) = id {
+      if !seen_id_text.insert(format!("{mid}\u{1}{text}")) { continue; }
+    }
+    // 有 id 的气泡只与本地原有文本比对：不同 id 的同文本气泡（如两次
+    // 单独发同一链接）是两条真气泡，不能被先补入的那条吞掉；
+    // 无 id 时才与已补入文本去重。
+    let covered_base: &[String] = if id.is_some() { existing } else { &known };
+    if protocol_text_covered_by(covered_base, &text) { continue; }
+    // 部分覆盖（累计气泡）：只补未覆盖的段落。
+    let paras: Vec<&str> = text.split("\n\n").map(str::trim).filter(|p| !p.is_empty()).collect();
+    let fresh: Vec<&str> = paras.iter().copied()
+      .filter(|para| !protocol_text_covered_by(covered_base, para)).collect();
+    if fresh.is_empty() { continue; }
+    let emit = if fresh.len() == paras.len() { text.clone() } else { fresh.join("\n\n") };
+    known.push(emit.clone());
+    out.push((id.clone(), emit));
+  }
+  out
+}
+
+/// 仅 context 上限才自动新开对话续答一次；额度/限流/图片等一律不重试。
+pub(super) fn context_limit_should_retry(kind: &str, already_retried: bool) -> bool {
+  kind == "context" && !already_retried
+}
+
+pub(super) fn format_context_recovery_prompt(
+  recent: &[(String, String)],
+  raw_user_content: &str,
+  stage_instruction: Option<&str>,
+) -> String {
+  let mut lines = vec![
+    "（系统说明：上一段群聊专属对话已达上下文上限，现已自动新开对话。以下为此前群聊的摘要性上下文，请承接语境直接继续回答，不要提及切换对话本身。）".to_string(),
+  ];
+  for (speaker, content) in recent.iter().rev().take(12).collect::<Vec<_>>().into_iter().rev() {
+    let snippet: String = content.trim().chars().take(500).collect();
+    if !snippet.is_empty() {
+      lines.push(format!("{speaker}：{snippet}"));
+    }
+  }
+  if let Some(stage) = stage_instruction.map(str::trim).filter(|v| !v.is_empty()) {
+    lines.push(format!("本轮任务要求：{}", stage.chars().take(1500).collect::<String>()));
+  }
+  lines.push(format!("用户本轮问题：{}", raw_user_content.trim()));
+  lines.join("\n\n")
+}
+
+fn protocol_watcher_registry(
+) -> &'static std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>> {
+  static REG: std::sync::OnceLock<std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>> =
+    std::sync::OnceLock::new();
+  REG.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn fresh_web_entry_url(provider_id: &ProviderId, fallback: &str) -> String {
+  match provider_id.as_str() {
+    "chatgpt" | "codex" => "https://chatgpt.com/".to_string(),
+    "claude" => "https://claude.ai/new".to_string(),
+    "gemini" => "https://gemini.google.com/app".to_string(),
+    "deepseek" => "https://chat.deepseek.com/".to_string(),
+    "kimi" => "https://kimi.moonshot.cn/".to_string(),
+    "qwen" => "https://www.qianwen.com/".to_string(),
+    "grok" => "https://grok.com/".to_string(),
+    _ => fallback.to_string(),
+  }
+}
+
+fn urls_same_thread(a: &str, b: &str) -> bool {
+  let norm = |u: &str| u.trim().trim_end_matches('/').split('#').next().unwrap_or("").to_string();
+  !a.trim().is_empty() && norm(a) == norm(b)
+}
+
 impl SessionManager {
+
+  pub(super) fn cancel_group_protocol_watcher(&self, group_id: &str, member_key: &AccountKey) {
+    let key = format!("{group_id}:{}:{}", member_key.provider_id.as_str(), member_key.uuid);
+    if let Ok(mut map) = protocol_watcher_registry().lock() {
+      if let Some(tx) = map.remove(&key) { let _ = tx.send(true); }
+    }
+  }
+
+  /// Muse/小豆群聊 follow-up watcher（仿 Cue/Dot）：本轮 Done 后继续
+  /// 回拉群专属会话历史，第二气泡迟到时作为 reply_to 本轮的独立消息补入。
+  #[allow(clippy::too_many_arguments)]
+  pub(super) fn spawn_group_protocol_followup_watcher(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: String,
+    member_key: AccountKey,
+    initial_msg_id: String,
+    bound_thread_url: Option<String>,
+    turn_started_ms: u64,
+    proxy_url: Option<Url>,
+    cookie_header: String,
+    hop_depth: u8,
+  ) {
+    if bound_thread_url.as_deref().is_none_or(|u| u.trim().is_empty()) { return; }
+    let watcher_key = format!("{group_id}:{}:{}", member_key.provider_id.as_str(), member_key.uuid);
+    let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+    if let Ok(mut map) = protocol_watcher_registry().lock() {
+      if let Some(old) = map.insert(watcher_key.clone(), cancel_tx.clone()) {
+        let _ = old.send(true);
+      }
+    }
+    let mgr = Arc::clone(self);
+    let app_h = app.clone();
+    tauri::async_runtime::spawn(async move {
+      let hard_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
+      let mut idle_deadline =
+        (tokio::time::Instant::now() + std::time::Duration::from_secs(180)).min(hard_deadline);
+      loop {
+        tokio::select! {
+          _ = tokio::time::sleep(std::time::Duration::from_secs(8)) => {}
+          _ = cancel_rx.changed() => { if *cancel_rx.borrow() { break; } }
+        }
+        if *cancel_rx.borrow() { break; }
+        let now = tokio::time::Instant::now();
+        if now >= hard_deadline || now >= idle_deadline { break; }
+        // 本地已有文本（本轮 + 已补气泡）与消息存活检查。
+        let existing: Option<Vec<String>> = {
+          let locked = mgr.inner.lock().await;
+          locked.store.group_chats.iter().find(|g| g.id == group_id).and_then(|g| {
+            if !g.messages.iter().any(|m| m.id == initial_msg_id) { return None; }
+            Some(g.messages.iter()
+              .filter(|m| m.id == initial_msg_id
+                || m.reply_to_id.as_deref() == Some(initial_msg_id.as_str()))
+              .map(|m| m.content.clone()).collect())
+          })
+        };
+        let Some(existing) = existing else { break; };
+        let hint = existing.join("\n\n");
+        let bubbles = if member_key.provider_id.is_muse() {
+          crate::protocol_muse::fetch_group_history_bubbles(
+            proxy_url.as_ref(), &cookie_header, bound_thread_url.as_deref(), &hint,
+          ).await
+        } else {
+          crate::protocol_xiaodou::fetch_group_history_bubbles(
+            proxy_url.as_ref(), &cookie_header, bound_thread_url.as_deref(),
+            (turn_started_ms / 1000) as i64,
+          ).await
+        };
+        let bubbles = match bubbles {
+          crate::protocol_client::ProtocolOutcome::Ok(b) => b,
+          crate::protocol_client::ProtocolOutcome::NeedsAuth(_) => break,
+          _ => continue,
+        };
+        if *cancel_rx.borrow() { break; }
+        let fresh = protocol_followup_new_bubbles(&existing, &bubbles);
+        if fresh.is_empty() { continue; }
+        let mut cleaned = Vec::new();
+        for (rid, text) in fresh {
+          let (clean, _media) = mgr.process_reply_text_and_media(
+            text, Vec::new(), &member_key.provider_id, proxy_url.as_ref(), &cookie_header,
+          ).await;
+          if !clean.trim().is_empty() { cleaned.push((rid, clean)); }
+        }
+        if cleaned.is_empty() { continue; }
+        let emitted = {
+          let mut locked = mgr.inner.lock().await;
+          let alias = Self::resolve_member_alias_locked(&locked, &member_key)
+            .unwrap_or_else(|| member_key.uuid.chars().take(6).collect());
+          let Some(g) = locked.store.group_chats.iter_mut().find(|g| g.id == group_id) else { break; };
+          if !g.messages.iter().any(|m| m.id == initial_msg_id) { break; }
+          let mut mutated = false;
+          for (rid, clean) in cleaned {
+            let suffix = rid.clone().unwrap_or_else(|| {
+              use std::hash::{Hash, Hasher};
+              let mut h = std::collections::hash_map::DefaultHasher::new();
+              clean.hash(&mut h);
+              format!("{:x}", h.finish())
+            });
+            let msg_id = format!("proto-grp-{initial_msg_id}-{suffix}");
+            if g.messages.iter().any(|m| m.id == msg_id) { continue; }
+            g.messages.push(GroupChatMessage {
+              id: msg_id,
+              role: "assistant".to_string(),
+              sender: Some(member_key.clone()),
+              sender_name: alias.clone(),
+              content: clean,
+              created_at_ms: now_ms(),
+              status: GroupReplyStatus::Done,
+              targets: Vec::new(),
+              error: None,
+              stage_label: None,
+              hop_depth,
+              auto_routed_channel: None,
+              media: Vec::new(),
+              pending_approval: None,
+              remote_id: rid,
+              note_actions: Vec::new(),
+              reply_to_id: Some(initial_msg_id.clone()),
+              task: None,
+            });
+            mutated = true;
+          }
+          if mutated {
+            locked.persist_or_notify(MessageWrites::All);
+            Some(Self::snapshot_from_locked(&locked))
+          } else { None }
+        };
+        if let Some(snap) = emitted {
+          mgr.emit_snapshot(&app_h, &snap);
+          idle_deadline =
+            (tokio::time::Instant::now() + std::time::Duration::from_secs(180)).min(hard_deadline);
+        }
+      }
+      if let Ok(mut map) = protocol_watcher_registry().lock() {
+        if map.get(&watcher_key).is_some_and(|tx| tx.same_channel(&cancel_tx)) {
+          map.remove(&watcher_key);
+        }
+      }
+    });
+  }
+
+  /// 指挥官每轮结论摘要同步回单聊：只注入本地单聊记录（确定性 id 幂等），
+  /// 不向远程会话发任何消息、不触发回复。单聊下次提问时本地历史会带上它。
+  pub(super) async fn inject_group_summary_to_direct(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: &str,
+    commander_key: &AccountKey,
+    user_msg_id: &str,
+    round: u8,
+    summary: &str,
+  ) {
+    if !(commander_key.provider_id.is_muse() || commander_key.provider_id.is_xiaodou()) {
+      return;
+    }
+    let summary = summary.trim();
+    if summary.is_empty() { return; }
+    let base_key = base_account_key(commander_key);
+    let summary_id = format!("group-summary-{group_id}-{user_msg_id}-r{round}");
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      let group_name = locked.store.group_chats.iter().find(|g| g.id == group_id)
+        .map(|g| g.name.clone()).unwrap_or_else(|| "群聊".to_string());
+      let content = format!("【群聊「{group_name}」本轮结论摘要】\n{summary}");
+      let alias = Self::resolve_member_alias_locked(&locked, commander_key)
+        .unwrap_or_else(|| "指挥官".to_string());
+      let pos = locked.store.cue_direct_chats.iter().position(|c| {
+        c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &base_key.provider_id
+          && c.account_uuid == base_key.uuid
+      }).unwrap_or_else(|| {
+        locked.store.cue_direct_chats.push(CueDirectChatRecord {
+          provider_id: Some(base_key.provider_id.clone()),
+          account_uuid: base_key.uuid.clone(),
+          thread_url: None,
+          last_remote_event_id: None,
+          active_topic_id: None,
+          active_topic_title: None,
+          archived_topics: Vec::new(),
+          messages: Vec::new(),
+        });
+        locked.store.cue_direct_chats.len() - 1
+      });
+      let chat = &mut locked.store.cue_direct_chats[pos];
+      if let Some(existing) = chat.messages.iter_mut().find(|m| m.id == summary_id) {
+        if existing.content == content { return; }
+        existing.content = content;
+      } else {
+        chat.messages.push(GroupChatMessage {
+          id: summary_id,
+          role: "assistant".to_string(),
+          sender: Some(base_key.clone()),
+          sender_name: alias,
+          content,
+          created_at_ms: now_ms(),
+          status: GroupReplyStatus::Done,
+          targets: Vec::new(),
+          error: None,
+          stage_label: Some("群聊摘要同步".to_string()),
+          hop_depth: 0,
+          auto_routed_channel: None,
+          media: Vec::new(),
+          pending_approval: None,
+          remote_id: None,
+          note_actions: Vec::new(),
+          reply_to_id: None,
+          task: None,
+        });
+      }
+      if locked.persist_metadata().is_err() { return; }
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+  }
+
+  pub(super) async fn build_context_recovery_prompt(
+    &self,
+    group_id: &str,
+    msg_id: &str,
+    raw_user_content: &str,
+    stage_instruction: Option<&str>,
+  ) -> String {
+    let recent = {
+      let locked = self.inner.lock().await;
+      locked.store.group_chats.iter().find(|g| g.id == group_id)
+        .map(|g| g.messages.iter()
+          .filter(|m| m.id != msg_id && !m.content.trim().is_empty()
+            && matches!(m.status, GroupReplyStatus::Done))
+          .map(|m| {
+            let speaker = if m.role == "user" { "用户".to_string() } else { m.sender_name.clone() };
+            (speaker, m.content.clone())
+          }).collect::<Vec<_>>())
+        .unwrap_or_default()
+    };
+    format_context_recovery_prompt(&recent, raw_user_content, stage_instruction)
+  }
+
   #[allow(clippy::too_many_arguments)]
   pub(super) async fn try_protocol_member_turn(
     self: &Arc<Self>,
@@ -366,6 +700,7 @@ impl SessionManager {
         },
       }
     } else if member_key.provider_id.is_xiaodou() {
+      self.cancel_group_protocol_watcher(group_id, member_key);
       crate::protocol_xiaodou::send_and_stream_reply(
         proxy_url.as_ref(),
         &cookie_header,
@@ -420,6 +755,7 @@ impl SessionManager {
         },
       }
     } else {
+      self.cancel_group_protocol_watcher(group_id, member_key);
       // Muse 群聊走群专属旁聊 session，不写单聊主会话。
       let group_title = {
         let locked = self.inner.lock().await;
@@ -575,13 +911,26 @@ impl SessionManager {
               );
             }
           }
-        } else if member_key.provider_id.is_xiaodou() {
-          let mgr_q = Arc::clone(self);
-          let app_q = app.clone();
-          let key_q = member_key.clone();
-          tauri::async_runtime::spawn(async move {
-            let _ = mgr_q.refresh_lightweight_account_status(&app_q, key_q, false).await;
-          });
+        } else if member_key.provider_id.is_xiaodou() || member_key.provider_id.is_muse() {
+          self.spawn_group_protocol_followup_watcher(
+            app,
+            group_id.to_string(),
+            member_key.clone(),
+            msg_id.to_string(),
+            reply_thread_url.or(bound_thread_url),
+            turn_started_ms,
+            proxy_url.clone(),
+            cookie_header.clone(),
+            hop_depth,
+          );
+          if member_key.provider_id.is_xiaodou() {
+            let mgr_q = Arc::clone(self);
+            let app_q = app.clone();
+            let key_q = member_key.clone();
+            tauri::async_runtime::spawn(async move {
+              let _ = mgr_q.refresh_lightweight_account_status(&app_q, key_q, false).await;
+            });
+          }
         }
         Some(Some(clean_text))
       }
@@ -652,8 +1001,15 @@ impl SessionManager {
           || cfg!(not(desktop))
           || member_key.provider_id.is_cue()
           || member_key.provider_id.is_xiaodou()
+          || member_key.provider_id.is_muse()
           || member_key.provider_id.is_dot()
         {
+          // Muse/小豆桌面端也不回落 WebView：那会把群消息写进单聊记录。
+          let reason = if (member_key.provider_id.is_muse() || member_key.provider_id.is_xiaodou())
+            && !reason.contains("同步回复")
+          {
+            format!("{reason}。已避免回落网页单聊以免污染记录；可点「同步回复」拉取群专属对话，或重试。")
+          } else { reason };
           self
             .update_group_message_state(
               app,
@@ -965,9 +1321,11 @@ impl SessionManager {
               hop_depth,
             )
             .await;
-          if proto_done.is_none() && (member_key.provider_id.is_cue() || member_key.provider_id.is_xiaodou()) {
+          if proto_done.is_none() && (member_key.provider_id.is_cue() || member_key.provider_id.is_xiaodou() || member_key.provider_id.is_muse()) {
             let msg = if member_key.provider_id.is_cue() {
               "Cue 原生协议调用未能启动，请检查账号凭据后重试"
+            } else if member_key.provider_id.is_muse() {
+              "Muse 原生协议调用未能启动，已避免回落网页单聊；请检查账号 Cookie 后重试，或点「同步回复」拉取群专属会话"
             } else {
               "小豆原生协议调用未能启动，请检查账号 Cookie 后重试"
             };
@@ -1011,6 +1369,7 @@ impl SessionManager {
                   fallback_stage_instruction,
                   attachment,
                   hop_depth,
+                  None,
                 )
                 .await
             } else {
@@ -1054,6 +1413,7 @@ impl SessionManager {
                   stage_instruction,
                   attachment,
                   hop_depth,
+                  None,
                 )
                 .await
             } else {
@@ -1697,6 +2057,8 @@ impl SessionManager {
     fallback_stage_instruction: Option<&str>,
     attachment: Option<&GroupAttachment>,
     hop_depth: u8,
+    // Some((摘要续答 prompt, 旧绑定 URL)) = context 上限后自动新开对话续答（仅一次）
+    context_retry: Option<(String, Option<String>)>,
   ) -> Option<String> {
     if !self
       .update_group_message_state(
@@ -1732,9 +2094,57 @@ impl SessionManager {
         }
       };
 
-    self
-      .prepare_group_member_thread(group_id, member_key, &wv)
-      .await;
+    if let Some((_, old_bound)) = &context_retry {
+      // context 续答（桌面）：强制新对话并确认不在旧线程/日常对话，
+      // 确认不了人话报错，绝不把摘要写进旧对话。
+      let (app_data_dir, entry_fallback) = {
+        let locked = self.inner.lock().await;
+        let fallback = resolve_provider(&member_key.provider_id)
+          .map(|spec| spec.info.entry_url).unwrap_or_default();
+        (locked.app_data_dir.clone(), fallback)
+      };
+      let host = wv.url().ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
+      let mut adapter = site_adapters::resolve_adapter_for_host(&app_data_dir, &host);
+      if member_key.provider_id.as_str() == "chatgpt" || member_key.provider_id.as_str() == "codex" {
+        adapter.new_chat_url = None;
+        adapter.new_chat_selectors.clear();
+      }
+      let fresh_url = fresh_web_entry_url(&member_key.provider_id, &entry_fallback);
+      let prepare_js = build_prepare_fresh_thread_js(&adapter, Some(&fresh_url));
+      let mut confirmed_fresh = false;
+      for _ in 0..14 {
+        match Self::eval_json_callback(&wv, &prepare_js).await {
+          Some(res) => match res.get("state").and_then(|v| v.as_str()).unwrap_or("") {
+            "fresh" => {
+              let cur = res.get("url").and_then(|v| v.as_str()).unwrap_or("");
+              if old_bound.as_deref().is_some_and(|old| urls_same_thread(cur, old)) {
+                tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+              } else {
+                confirmed_fresh = true;
+                break;
+              }
+            }
+            "clicked" | "navigated" => {
+              tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+            }
+            _ => tokio::time::sleep(std::time::Duration::from_millis(750)).await,
+          },
+          None => tokio::time::sleep(std::time::Duration::from_millis(750)).await,
+        }
+      }
+      if !confirmed_fresh {
+        self.update_group_message_state(
+          app, group_id, msg_id, GroupReplyStatus::Error, Some(String::new()),
+          Some(Some("上下文已达上限，自动新开对话未能确认，为避免写进该账号日常对话已取消续答；请手动新开群聊或换成员继续".to_string())),
+          true,
+        ).await;
+        return None;
+      }
+    } else {
+      self
+        .prepare_group_member_thread(group_id, member_key, &wv)
+        .await;
+    }
 
     {
       Self::wake_and_settle_group_webview(&wv).await;
@@ -1810,6 +2220,9 @@ impl SessionManager {
         }
       }
 
+      if let Some((summary_prompt, _)) = &context_retry {
+        effective_prompt_text = summary_prompt.clone();
+      }
       if let Err(error) = self.store_group_submission(
         group_id, msg_id, None, true, Some(&effective_prompt_text),
       ).await {
@@ -1854,6 +2267,26 @@ impl SessionManager {
           .filter(|error| !error.trim().is_empty())
           .unwrap_or("向该账号发送消息失败")
           .to_string();
+        if status_str == "usage_limit"
+          && context_limit_should_retry(
+            send_res.get("limitKind").and_then(|v| v.as_str()).unwrap_or("message"),
+            context_retry.is_some(),
+          )
+        {
+          let summary = self.build_context_recovery_prompt(group_id, msg_id, raw_user_content, stage_instruction).await;
+          let old_bound = {
+            let locked = self.inner.lock().await;
+            locked.store.group_chats.iter().find(|g| g.id == group_id)
+              .and_then(|g| g.thread_bindings.iter().find(|tb| &tb.member == member_key))
+              .map(|tb| tb.thread_url.clone())
+              .or_else(|| wv.url().ok().map(|u| u.to_string()))
+          };
+          return Box::pin(self.execute_webview_member_turn(
+            app, group_id, member_key, msg_id, user_msg_id, raw_user_content,
+            stage_instruction, fallback_stage_instruction, attachment, hop_depth,
+            Some((summary, old_bound)),
+          )).await;
+        }
         let err_msg = if status_str == "usage_limit" {
           let label = {
             let locked = self.inner.lock().await;
@@ -2074,6 +2507,16 @@ impl SessionManager {
               )
               .await;
             let final_text = clean_text;
+            if let Some((_, Some(old_bound))) = &context_retry {
+              if wv.url().ok().is_some_and(|u| urls_same_thread(u.as_str(), old_bound)) {
+                self.update_group_message_state(
+                  app, group_id, msg_id, GroupReplyStatus::Error, Some(final_text),
+                  Some(Some("上下文已达上限，自动新开对话未能确认（页面仍停在旧对话），已取消绑定新对话；请手动新开群聊或换成员继续".to_string())),
+                  true,
+                ).await;
+                return None;
+              }
+            }
             self
               .persist_group_thread_binding(
                 app,
@@ -2219,6 +2662,25 @@ impl SessionManager {
             }
           }
           "usage_limit" => {
+            if context_limit_should_retry(
+              res.get("limitKind").and_then(|v| v.as_str()).unwrap_or("message"),
+              context_retry.is_some(),
+            ) {
+              let _ = self.store_group_submission(group_id, msg_id, None, false, None).await;
+              let summary = self.build_context_recovery_prompt(group_id, msg_id, raw_user_content, stage_instruction).await;
+              let old_bound = {
+                let locked = self.inner.lock().await;
+                locked.store.group_chats.iter().find(|g| g.id == group_id)
+                  .and_then(|g| g.thread_bindings.iter().find(|tb| &tb.member == member_key))
+                  .map(|tb| tb.thread_url.clone())
+                  .or_else(|| wv.url().ok().map(|u| u.to_string()))
+              };
+              return Box::pin(self.execute_webview_member_turn(
+                app, group_id, member_key, msg_id, user_msg_id, raw_user_content,
+                stage_instruction, fallback_stage_instruction, attachment, hop_depth,
+                Some((summary, old_bound)),
+              )).await;
+            }
             let label = {
               let locked = self.inner.lock().await;
               Self::find_group_member_account_locked(&locked, member_key)
@@ -2751,6 +3213,12 @@ impl SessionManager {
 
     let mut pending_plan =
       crate::group_orchestrator::parse_commander_plan(&first_reply, &workers, &actual_cmd_key);
+    if matches!(pending_plan, crate::group_orchestrator::CommanderPlan::FinalAnswer(_)) {
+      // 指挥官直接给出最终答复（无派单）：结论摘要同步回单聊本地记录。
+      self.inject_group_summary_to_direct(
+        &app, &group_id, &actual_cmd_key, &user_msg_id, 0, &first_reply,
+      ).await;
+    }
 
     for round in start_round..=max_rounds {
       let tasks = match pending_plan {
@@ -2951,6 +3419,9 @@ impl SessionManager {
         }
       }
 
+      self.inject_group_summary_to_direct(
+        &app, &group_id, &actual_cmd_key, &user_msg_id, round, &synth_reply,
+      ).await;
       if round >= max_rounds {
         break;
       }
@@ -2989,6 +3460,7 @@ impl SessionManager {
     stage_instruction: Option<&str>,
     attachment: Option<&GroupAttachment>,
     hop_depth: u8,
+    context_retry: Option<(String, Option<String>)>,
   ) -> Option<String> {
     if !self
       .update_group_message_state(
@@ -3042,8 +3514,12 @@ impl SessionManager {
     };
 
     let uuid = account.uuid.clone();
-    let bound_url = bound_url
-      .filter(|u| Url::parse(u).is_ok_and(|parsed| parsed.scheme() == "https"));
+    let context_old_url = context_retry.as_ref().and_then(|(_, old)| old.clone());
+    let bound_url = if context_retry.is_some() {
+      None // context 续答：强制新对话，不回旧线程
+    } else {
+      bound_url.filter(|u| Url::parse(u).is_ok_and(|parsed| parsed.scheme() == "https"))
+    };
     let has_bound_thread = bound_url.is_some();
     // No bound group thread yet: open the provider's new-chat page, not
     // whatever conversation the site would restore into the entry URL.
@@ -3102,6 +3578,10 @@ impl SessionManager {
     else {
       return None;
     };
+    let prompt_text = match &context_retry {
+      Some((summary_prompt, _)) => summary_prompt.clone(),
+      None => prompt_text,
+    };
     let _ = attachment;
 
     let host = Url::parse(&entry_url)
@@ -3128,8 +3608,13 @@ impl SessionManager {
           Some((res, _)) => {
             match res.get("state").and_then(|v| v.as_str()).unwrap_or("") {
               "fresh" => {
-                confirmed_fresh = true;
-                break;
+                let cur = res.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                if context_old_url.as_deref().is_some_and(|old| urls_same_thread(cur, old)) {
+                  tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+                } else {
+                  confirmed_fresh = true;
+                  break;
+                }
               }
               "clicked" | "navigated" => {
                 tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
@@ -3203,6 +3688,24 @@ impl SessionManager {
         .filter(|e| !e.trim().is_empty())
         .unwrap_or("向该账号发送消息失败，请前往单聊确认状态")
         .to_string();
+      if status_str == "usage_limit"
+        && context_limit_should_retry(
+          send_res.get("limitKind").and_then(|v| v.as_str()).unwrap_or("message"),
+          context_retry.is_some(),
+        )
+      {
+        let summary = self.build_context_recovery_prompt(group_id, msg_id, raw_user_content, stage_instruction).await;
+        let old_bound = {
+          let locked = self.inner.lock().await;
+          locked.store.group_chats.iter().find(|g| g.id == group_id)
+            .and_then(|g| g.thread_bindings.iter().find(|tb| &tb.member == member_key))
+            .map(|tb| tb.thread_url.clone())
+        };
+        return Box::pin(self.execute_mobile_webview_member_turn(
+          app, group_id, member_key, msg_id, user_msg_id, raw_user_content,
+          stage_instruction, attachment, hop_depth, Some((summary, old_bound)),
+        )).await;
+      }
       let err_msg = if status_str == "usage_limit" {
         let label = if account.alias.trim().is_empty() { member_key.provider_id.as_str() } else { account.alias.as_str() };
         usage_limit_notice(label, send_res.get("limitKind").and_then(|v| v.as_str()).unwrap_or("message"), &raw_err)
@@ -3308,6 +3811,15 @@ impl SessionManager {
           } else {
             String::new()
           };
+          if context_retry.is_some()
+            && cur_url.as_deref().is_some_and(|u| {
+              context_old_url.as_deref().is_some_and(|old| urls_same_thread(u, old))
+            })
+          {
+            fail(Arc::clone(self), app.clone(), group_id.to_string(), msg_id.to_string(), GroupReplyStatus::Error,
+              "上下文已达上限，自动新开对话未能确认（页面仍停在旧对话），已取消续答以免写进日常对话；请手动新开群聊或换成员继续".to_string()).await;
+            return None;
+          }
           if let Some(url) = cur_url.filter(|u| {
             adapter
               .thread_url_patterns
@@ -3332,6 +3844,23 @@ impl SessionManager {
           return Some(final_text);
         }
         "usage_limit" => {
+          if context_limit_should_retry(
+            res.get("limitKind").and_then(|v| v.as_str()).unwrap_or("message"),
+            context_retry.is_some(),
+          ) {
+            let _ = self.store_group_submission(group_id, msg_id, None, false, None).await;
+            let summary = self.build_context_recovery_prompt(group_id, msg_id, raw_user_content, stage_instruction).await;
+            let old_bound = {
+              let locked = self.inner.lock().await;
+              locked.store.group_chats.iter().find(|g| g.id == group_id)
+                .and_then(|g| g.thread_bindings.iter().find(|tb| &tb.member == member_key))
+                .map(|tb| tb.thread_url.clone())
+            };
+            return Box::pin(self.execute_mobile_webview_member_turn(
+              app, group_id, member_key, msg_id, user_msg_id, raw_user_content,
+              stage_instruction, attachment, hop_depth, Some((summary, old_bound)),
+            )).await;
+          }
           let label = if account.alias.trim().is_empty() { member_key.provider_id.as_str() } else { account.alias.as_str() };
           let notice = usage_limit_notice(label, res.get("limitKind").and_then(|v| v.as_str()).unwrap_or("message"), err_opt.as_deref().unwrap_or(""));
           fail(Arc::clone(self), app.clone(), group_id.to_string(), msg_id.to_string(), GroupReplyStatus::Error, notice).await;
@@ -3366,4 +3895,49 @@ impl SessionManager {
     None
   }
 
+}
+
+#[cfg(test)]
+mod protocol_followup_tests {
+  use super::*;
+
+  #[test]
+  fn followup_bubbles_keep_pure_link_second_bubble_and_dedupe_id_text() {
+    let existing = vec!["链接是 https://example.com/x 单独发你".to_string()];
+    let bubbles = vec![
+      (Some("m1".to_string()), "链接是 https://example.com/x 单独发你".to_string()),
+      (Some("m2".to_string()), "https://example.com/x".to_string()),
+      (Some("m2".to_string()), "https://example.com/x".to_string()),
+      (Some("m3".to_string()), "https://example.com/x".to_string()),
+    ];
+    let fresh = protocol_followup_new_bubbles(&existing, &bubbles);
+    // m2 纯链接保留；同 id+文本重复去掉；不同 id 的同链接气泡保留。
+    assert_eq!(fresh.len(), 2);
+    assert_eq!(fresh[0].1, "https://example.com/x");
+  }
+
+  #[test]
+  fn followup_bubbles_only_append_uncovered_paragraphs() {
+    let existing = vec!["第一条".to_string()];
+    let bubbles = vec![(None, "第一条\n\n第二条".to_string())];
+    let fresh = protocol_followup_new_bubbles(&existing, &bubbles);
+    assert_eq!(fresh, vec![(None, "第二条".to_string())]);
+  }
+
+  #[test]
+  fn context_retry_only_for_context_kind_once() {
+    assert!(context_limit_should_retry("context", false));
+    assert!(!context_limit_should_retry("context", true));
+    for kind in ["message", "daily", "rate", "image"] {
+      assert!(!context_limit_should_retry(kind, false));
+    }
+    let prompt = format_context_recovery_prompt(
+      &[("用户".to_string(), "旧问题".to_string())],
+      "新问题",
+      Some("只答结论"),
+    );
+    assert!(prompt.contains("旧问题") && prompt.contains("新问题") && prompt.contains("只答结论"));
+    assert!(urls_same_thread("https://chatgpt.com/c/abc/", "https://chatgpt.com/c/abc"));
+    assert!(!urls_same_thread("https://chatgpt.com/c/abc", "https://chatgpt.com/c/def"));
+  }
 }

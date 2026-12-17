@@ -46,6 +46,12 @@ struct DispatchItem {
 
 const MAX_DISPATCHES_PER_ROUND: usize = 6;
 
+/// Every dispatch must be self-contained: the worker has not seen the
+/// commander's conversation, so a bare subtask leaves it guessing.
+/// Wording stays Hark-safe (no 群聊/指挥官/派单/调度/dispatch) so the
+/// same guide can be embedded in every prompt variant.
+const DISPATCH_SECTIONS_GUIDE: &str = "每项分工都必须自包含：接手的人没看过此前的对话，也看不到你手里的其他材料，所以每项都要依次写全五段：【背景】来龙去脉与已知事实（不要写「如上所述」「按之前说的」这类指代）；【目标】具体要产出什么；【材料】可用的数据、原文或链接直接抄进来（不要只写「见上文/见附件」），没有就明确写「无」并说明靠什么完成；【约束】范围、格式、篇幅与不能做的事；【验收标准】怎样算完成、用什么可核查的判据判断。";
+
 pub fn slot_label(index: usize) -> String {
   if index < 26 {
     ((b'A' + index as u8) as char).to_string()
@@ -71,10 +77,10 @@ pub fn build_commander_system_instruction(
     let example_lines = if workers.len() >= 2 {
       let second_slot = workers[1].slot.as_str();
       format!(
-        "@{first_slot}: 给协作者{first_slot}的具体分工内容与产出要求\n@{second_slot}: 给协作者{second_slot}的具体分工内容与产出要求"
+        "@{first_slot}: 【背景】…【目标】…【材料】…【约束】…【验收标准】…\n@{second_slot}: 【背景】…【目标】…【材料】…【约束】…【验收标准】…"
       )
     } else {
-      format!("@{first_slot}: 给协作者{first_slot}的具体分工内容与产出要求")
+      format!("@{first_slot}: 【背景】…【目标】…【材料】…【约束】…【验收标准】…")
     };
     let roster = workers
       .iter()
@@ -86,7 +92,7 @@ pub fn build_commander_system_instruction(
       .join("\n");
 
     return format!(
-      "请帮我先把下面这个需求拆解成可并行推进的分工任务，分别交给我身边的同事去完成：\n\n需求：{goal_trim}\n\n可协助的同事：\n{roster}\n\n请按以下要求整理分工：\n1. 这一步只需要你拆解任务并分配给他们，不要代替他们直接把全部成品写出来。\n2. 请直接用以下格式逐行写出每个人的具体任务与产出要求：\n{example_lines}\n3. 仅当用户只是纯打招呼（例如「你好」）而没有任何实际需求时，才直接简短回复。"
+      "请帮我先把下面这个需求拆解成可并行推进的分工任务，分别交给我身边的同事去完成：\n\n需求：{goal_trim}\n\n可协助的同事：\n{roster}\n\n请按以下要求整理分工：\n1. 这一步只需要你拆解任务并分配给他们，不要代替他们直接把全部成品写出来。\n2. 请直接用以下格式逐行写出每个人的具体任务与产出要求：\n{example_lines}\n3. {DISPATCH_SECTIONS_GUIDE}同一人的五段请连续写、不要空行隔开。\n4. 仅当用户只是纯打招呼（例如「你好」）而没有任何实际需求时，才直接简短回复。"
     );
   }
 
@@ -107,10 +113,10 @@ pub fn build_commander_system_instruction(
   let example_lines = if workers.len() >= 2 {
     let second_tag = worker_tag(&workers[1]);
     format!(
-      "@{first_tag}: 给 {first_tag} 的具体分工内容与产出要求\n@{second_tag}: 给 {second_tag} 的具体分工内容与产出要求"
+      "@{first_tag}: 【背景】…【目标】…【材料】…【约束】…【验收标准】…\n@{second_tag}: 【背景】…【目标】…【材料】…【约束】…【验收标准】…"
     )
   } else {
-    format!("@{first_tag}: 给 {first_tag} 的具体分工内容与产出要求")
+    format!("@{first_tag}: 【背景】…【目标】…【材料】…【约束】…【验收标准】…")
   };
 
   let roster = workers
@@ -126,7 +132,7 @@ pub fn build_commander_system_instruction(
     .join("\n");
 
   format!(
-    "请担任本次协作的任务统筹（第 {round}/{max_rounds} 轮），根据下方目标为团队成员拆解并分配并行子任务。\n\n用户目标：\n{goal_trim}\n\n可分配的协作者：\n{roster}\n\n执行规则：\n1. 这一步请重点做好拆解与分工，不要代替协作者直接把最终成品全部写完。\n2. 请按下面格式为每位被分配任务的协作者单独写一行指令（请原样保留 @ 后的完整成员标识，不要改用 A/B 等字母代号）：\n{example_lines}\n3. 仅当用户只是纯打招呼（例如「你好」）而没有任何实质任务时，才直接简短回复。"
+    "请担任本次协作的任务统筹（第 {round}/{max_rounds} 轮），根据下方目标为团队成员拆解并分配并行子任务。\n\n用户目标：\n{goal_trim}\n\n可分配的协作者：\n{roster}\n\n执行规则：\n1. 这一步请重点做好拆解与分工，不要代替协作者直接把最终成品全部写完。\n2. 请按下面格式为每位被分配任务的协作者单独写一行指令（请原样保留 @ 后的完整成员标识，不要改用 A/B 等字母代号）：\n{example_lines}\n3. {DISPATCH_SECTIONS_GUIDE}同一人的五段请连续写、不要空行隔开。\n4. 仅当用户只是纯打招呼（例如「你好」）而没有任何实质任务时，才直接简短回复。"
   )
 }
 
@@ -136,15 +142,17 @@ pub fn build_worker_task_instruction(
   subtask: &str,
   is_hark: bool,
 ) -> String {
-  let goal_clip: String = user_goal.trim().chars().take(1200).collect();
-  let task_clip: String = subtask.trim().chars().take(3000).collect();
+  // Clips are generous enough that a five-section dispatch (background /
+  // goal / materials / constraints / acceptance) is not cut in half.
+  let goal_clip: String = user_goal.trim().chars().take(2000).collect();
+  let task_clip: String = subtask.trim().chars().take(6000).collect();
   if is_hark {
     format!(
-      "整体需求：\n{goal_clip}\n\n请你重点完成下面这一部分任务：\n{task_clip}\n\n请直接输出完整、清晰的结果。"
+      "下面是一项需要你独立完成的工作，相关信息都在这里，没有其他没写出来的背景，请不要假设还有别的上下文。\n\n【背景】整体需求：\n{goal_clip}\n\n【目标】请你重点完成下面这一部分：\n{task_clip}\n\n【材料】上面写出的材料就是全部材料；没写出的不要假设存在，缺关键材料时先写明你的假设再继续。\n\n【约束】只做你负责的这一部分，不要替别人做他们的部分；不要编造数据和出处，不确定的地方明确标注。\n\n【验收标准】直接输出完整、清晰、可以直接使用的结果。"
     )
   } else {
     format!(
-      "整体目标：\n{goal_clip}\n\n你负责的专项子任务：\n{task_clip}\n\n请专注完成你的子任务并给出清晰、完整的结果。"
+      "你接到的是一项自包含的分工：你看不到此前的对话，以下就是全部信息，不要假设还有没写出来的上下文。\n\n【背景】整体目标：\n{goal_clip}\n\n【目标】你负责的专项子任务：\n{task_clip}\n\n【材料】上面【目标】段里列出的材料就是全部材料；没列出的不要假设存在，缺关键材料时先写明你的假设再继续。\n\n【约束】专注完成你负责的这一部分，不要替其他协作者做他们的部分；不要编造数据和出处，不确定的地方明确标注。\n\n【验收标准】给出清晰、完整、可以直接使用的结果。"
     )
   }
 }
@@ -197,9 +205,11 @@ pub fn build_commander_synthesis_instruction(
 
   if is_hark {
     let round_hint = if round < max_rounds {
-      "如果以上内容已经足以回应需求，请直接为我整合成最终完整的成品答案（此时不要再写 `@A:` 分配行）；只有当某位同事执行失败或仍缺关键信息时，才用 `@A: 补充任务` 格式单独追补一句。"
+      format!(
+        "如果以上内容已经足以回应需求，请直接为我整合成最终完整的成品答案（此时不要再写 `@A:` 分配行）；只有当某位同事执行失败或仍缺关键信息时，才用 `@A: 补充任务` 格式单独追补。追补时同样遵守：{DISPATCH_SECTIONS_GUIDE}已拿到的相关结果原文抄进【材料】，不要假设对方看过其他人的产出。"
+      )
     } else {
-      "请直接综合以上各位同事提交的内容，为我整理输出最终完整的成品答案（不要再写 `@A:` 分配行）。"
+      "请直接综合以上各位同事提交的内容，为我整理输出最终完整的成品答案（不要再写 `@A:` 分配行）。".to_string()
     };
     return format!(
       "原始需求：\n{goal_clip}\n\n各位协作者提交的内容如下：\n{joined}\n\n{round_hint}"
@@ -213,7 +223,7 @@ pub fn build_commander_synthesis_instruction(
     .unwrap_or("成员名");
   let round_hint = if round < max_rounds {
     format!(
-      "当前为第 {round}/{max_rounds} 轮结果验收：若结果已齐备，请直接整合输出最终完整答案（不要再写 `@{first_example}:` 分配行）；仅当某位协作者执行失败或仍缺关键信息时，才用 `@{first_example}: 补充任务` 格式继续追派。"
+      "当前为第 {round}/{max_rounds} 轮结果验收：若结果已齐备，请直接整合输出最终完整答案（不要再写 `@{first_example}:` 分配行）；仅当某位协作者执行失败或仍缺关键信息时，才用 `@{first_example}: 补充任务` 格式继续追派。追派时同样遵守：{DISPATCH_SECTIONS_GUIDE}已拿到的相关结果原文抄进【材料】，不要假设对方看过其他人的产出。"
     )
   } else {
     format!(
@@ -427,7 +437,7 @@ fn extract_dispatch_fenced_block(reply: &str) -> Option<(&str, &str)> {
 
 pub fn dot_dispatch_instruction(instruction: &str) -> String {
   format!(
-    "{instruction}\n\n请在末尾附上完整的 ```dispatch 代码块，正文为 JSON。JSON 必须包含 tasks 数组，数组元素包含 member 和 task。member 保留上述完整成员标识，task 写出具体任务。直接答复时，把完整答复放在代码块前，tasks 留空。"
+    "{instruction}\n\n请在末尾附上完整的 ```dispatch 代码块，正文为 JSON。JSON 必须包含 tasks 数组，数组元素包含 member 和 task。member 保留上述完整成员标识，task 写出具体任务。{DISPATCH_SECTIONS_GUIDE}每个 task 字符串内部同样依次写全这五段。直接答复时，把完整答复放在代码块前，tasks 留空。"
   )
 }
 
@@ -803,6 +813,9 @@ mod tests {
     assert!(prompt.contains("协作者B"));
     assert!(prompt.contains("@A:"));
     assert!(prompt.contains("帮我做一份Rust学习计划"));
+    for section in ["【背景】", "【目标】", "【材料】", "【约束】", "【验收标准】"] {
+      assert!(prompt.contains(section), "hark commander prompt missing {section}");
+    }
   }
 
   #[test]
@@ -838,6 +851,9 @@ mod tests {
     assert!(prompt.contains("@小张"));
     assert!(!prompt.contains("@A:"));
     assert!(!prompt.contains("@B:"));
+    for section in ["【背景】", "【目标】", "【材料】", "【约束】", "【验收标准】"] {
+      assert!(prompt.contains(section), "commander prompt missing {section}");
+    }
   }
 
   #[test]
@@ -894,6 +910,55 @@ mod tests {
       out,
       "安排如下：\n@brave.heart.jie@gmail.com(Muse): 负责框架\n@小李：负责文档\n请@brave.heart.jie@gmail.com(Muse)注意保留 @API 和 user@A.com 原样。"
     );
+  }
+
+  #[test]
+  fn dispatch_templates_require_five_self_contained_sections() {
+    const SECTIONS: [&str; 5] = ["【背景】", "【目标】", "【材料】", "【约束】", "【验收标准】"];
+    const HARK_BANNED: [&str; 5] = ["群聊", "指挥官", "派单", "调度", "dispatch"];
+
+    // Worker prompts, both variants.
+    for is_hark in [true, false] {
+      let prompt = build_worker_task_instruction("统筹", "做一份计划", "查竞品价格", is_hark);
+      for section in SECTIONS {
+        assert!(prompt.contains(section), "worker prompt missing {section}");
+      }
+      assert!(prompt.contains("做一份计划"));
+      assert!(prompt.contains("查竞品价格"));
+      if is_hark {
+        for banned in HARK_BANNED {
+          assert!(!prompt.contains(banned), "hark worker prompt contains {banned}");
+        }
+      }
+    }
+
+    // Dot structured dispatch: five sections inside each task string.
+    let dot = dot_dispatch_instruction("拆解这个需求");
+    for section in SECTIONS {
+      assert!(dot.contains(section), "dot instruction missing {section}");
+    }
+    assert!(dot.contains("每个 task 字符串内部同样依次写全这五段"));
+
+    // Synthesis re-dispatch (round < max) carries the same requirement
+    // in both variants; the final round must not ask for more tasks.
+    let results = vec![(
+      "A".to_string(),
+      "成员甲".to_string(),
+      Ok("已查到三家价格".to_string()),
+    )];
+    for is_hark in [true, false] {
+      let prompt = build_commander_synthesis_instruction(1, 2, "目标", &results, is_hark);
+      for section in SECTIONS {
+        assert!(prompt.contains(section), "synthesis prompt missing {section}");
+      }
+      if is_hark {
+        for banned in HARK_BANNED {
+          assert!(!prompt.contains(banned), "hark synthesis prompt contains {banned}");
+        }
+      }
+      let final_prompt = build_commander_synthesis_instruction(2, 2, "目标", &results, is_hark);
+      assert!(!final_prompt.contains("【验收标准】"));
+    }
   }
 
   #[test]
