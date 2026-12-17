@@ -122,6 +122,14 @@ pub enum MobileSessionEvent {
     raw_json: String,
     approved_by_user: bool,
   },
+  #[serde(rename_all = "camelCase")]
+  WebReplyReceived {
+    provider_id: String,
+    uuid: String,
+    switch_seq: u64,
+    view_instance_id: u64,
+    snippet: String,
+  },
 }
 
 #[cfg(mobile)]

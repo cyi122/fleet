@@ -3257,6 +3257,59 @@ impl SessionManager {
           });
         }
       }
+      MobileSessionEvent::WebReplyReceived {
+        provider_id,
+        uuid,
+        switch_seq: _,
+        view_instance_id: _,
+        snippet,
+      } => {
+        // 网页成员单聊新回复（移动端注入脚本检测）：走与 API 成员相同的通知通道。
+        // notify_ai_reply 内部已处理「正在看同一会话不弹 / 仅后台提醒」等规则。
+        let Some(pid) = ProviderId::parse(&provider_id) else {
+          return;
+        };
+        let Some(norm_uuid) = normalize_uuid(&uuid) else {
+          return;
+        };
+        let (short_name, alias) = {
+          let locked = self.inner.lock().await;
+          let short = resolve_provider(&pid)
+            .map(|spec| spec.info.short_name)
+            .unwrap_or_else(|| pid.as_str().to_string());
+          let alias = locked
+            .store
+            .accounts
+            .iter()
+            .find(|a| a.provider_id == pid && a.uuid == norm_uuid)
+            .map(|a| a.alias.clone())
+            .unwrap_or_default();
+          (short, alias)
+        };
+        let title = if alias.is_empty() {
+          short_name
+        } else {
+          format!("{short_name} · {alias}")
+        };
+        let body = if snippet.trim().is_empty() {
+          self
+            .notification_text("网页会话收到新回复", "New reply in the web session")
+            .to_string()
+        } else {
+          snippet
+        };
+        self
+          .notify_ai_reply(
+            app,
+            "direct",
+            title,
+            body,
+            Some(pid.as_str().to_string()),
+            Some(norm_uuid.clone()),
+            None,
+          )
+          .await;
+      }
       MobileSessionEvent::ExternalAuthUnavailable {
         switch_seq,
         view_instance_id,

@@ -2235,6 +2235,74 @@ async function openExternalUrlWithFallback(url: string): Promise<void> {
   }
 }
 
+// ---- 检查更新：GitHub Releases latest，失败静默 ----
+const APP_VERSION = "0.2.0";
+const UPDATE_CHECK_URL =
+  "https://api.github.com/repos/cyi122/multi-agent-account-manager/releases/latest";
+const UPDATE_RELEASES_URL =
+  "https://github.com/cyi122/multi-agent-account-manager/releases";
+let updateCheckDone = false;
+
+function compareVersions(a: string, b: string): number {
+  const pa = a.replace(/^v/i, "").split(".").map((n) => parseInt(n, 10) || 0);
+  const pb = b.replace(/^v/i, "").split(".").map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const d = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (d !== 0) return d;
+  }
+  return 0;
+}
+
+function showUpdatePrompt(latestVersion: string, releaseUrl: string): void {
+  document.querySelector("#update-prompt-overlay")?.remove();
+  const overlay = document.createElement("div");
+  overlay.id = "update-prompt-overlay";
+  overlay.style.cssText =
+    "position:fixed;inset:0;z-index:9999;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.45);padding:24px;box-sizing:border-box";
+  overlay.innerHTML = `
+    <div style="background:var(--surface,#fff);color:var(--text,#111);border-radius:16px;padding:20px;max-width:340px;width:100%;box-shadow:0 12px 40px rgba(0,0,0,.25)">
+      <div style="font-size:17px;font-weight:600;margin-bottom:8px">${tHtml("发现新版本")}</div>
+      <div style="font-size:14px;opacity:.8;margin-bottom:18px">${escapeHtml(t("舰队 {0} 已发布（当前 {1}），去下载页更新。升级覆盖前记得先导出加密备份。", latestVersion, APP_VERSION))}</div>
+      <div style="display:flex;gap:10px;justify-content:flex-end">
+        <button id="update-prompt-later" type="button" style="padding:9px 16px;border-radius:10px;border:1px solid rgba(128,128,128,.4);background:transparent;color:inherit">${tHtml("稍后")}</button>
+        <button id="update-prompt-go" type="button" style="padding:9px 16px;border-radius:10px;border:none;background:#0a84ff;color:#fff;font-weight:600">${tHtml("去下载")}</button>
+      </div>
+    </div>`;
+  document.body.appendChild(overlay);
+  overlay.querySelector("#update-prompt-later")?.addEventListener("click", () => overlay.remove());
+  overlay.addEventListener("click", (e) => { if (e.target === overlay) overlay.remove(); });
+  overlay.querySelector("#update-prompt-go")?.addEventListener("click", () => {
+    overlay.remove();
+    void openExternalUrlWithFallback(releaseUrl);
+  });
+}
+
+async function checkForUpdate(manual: boolean): Promise<void> {
+  try {
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => ctrl.abort(), 8000);
+    const res = await fetch(UPDATE_CHECK_URL, {
+      headers: { Accept: "application/vnd.github+json" },
+      signal: ctrl.signal,
+    });
+    window.clearTimeout(timer);
+    if (!res.ok) throw new Error(String(res.status));
+    const data = (await res.json()) as { tag_name?: string; html_url?: string };
+    const latest = (data.tag_name ?? "").replace(/^v/i, "");
+    if (latest && compareVersions(latest, APP_VERSION) > 0) {
+      showUpdatePrompt(latest, data.html_url || UPDATE_RELEASES_URL);
+    } else if (manual && snapshot) {
+      snapshot.notice = t("已是最新版本（{0}）", APP_VERSION);
+      render();
+    }
+  } catch {
+    if (manual && snapshot) {
+      snapshot.notice = t("检查更新失败，请稍后再试");
+      render();
+    }
+  }
+}
+
 let hoverPrewarmTimer: number | null = null;
 
 function clearHoverPrewarmTimer(): void {
@@ -10513,6 +10581,14 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             </span>
             <span class="me-cell-arrow">›</span>
           </button>
+          <button id="check-update-mobile-btn" class="me-cell" type="button">
+            <span class="me-cell-icon">${ICON_REFRESH}</span>
+            <span class="me-cell-main">
+              <span class="me-cell-label">${tHtml("检查更新")}</span>
+              <span class="me-cell-sub">${tHtml("当前版本")} ${APP_VERSION}</span>
+            </span>
+            <span class="me-cell-arrow">›</span>
+          </button>
           <button id="open-brain-mobile-btn" class="me-cell" type="button">
             <span class="me-cell-icon">${ICON_BRAIN}</span>
             <span class="me-cell-main">
@@ -16677,6 +16753,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector("#open-backup-mobile-btn")?.addEventListener("click", () => {
     void openSyncModal("file");
   });
+  document.querySelector("#check-update-mobile-btn")?.addEventListener("click", () => {
+    void checkForUpdate(true);
+  });
 
   document.querySelector("#sync-account-picker-toggle")?.addEventListener("click", () => {
     if (modal.kind !== "sync") return;
@@ -22526,6 +22605,10 @@ function groupModalVisualSignature(s: ManagerSnapshot): string {
 }
 
 async function bootstrap(): Promise<void> {
+  if (!updateCheckDone) {
+    updateCheckDone = true;
+    window.setTimeout(() => { void checkForUpdate(false); }, 4000);
+  }
   document.addEventListener(
     "compositionstart",
     () => {

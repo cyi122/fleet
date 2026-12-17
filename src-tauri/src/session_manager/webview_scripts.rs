@@ -4310,13 +4310,13 @@ pub(super) fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> 
         || /(?:[:：\-—*•]|^(?:#{1,6}\s+|\d+[.、]\s*)[^\n。！？.!?]{1,28})$/.test(lastLine);
       const hintsContinuation = /(下一条|单独发|马上发|随后发|接着发|第一条|第二条|分两条|两条消息|链接如下|一条到了)/.test(job.lastText.slice(-120)) || /(分两条|两条消息|第二条|单独发)/.test(job.promptText || '');
       const neededStableMs = hintsContinuation
-        ? 20000
+        ? 45000
         : isAsyncAgent
         ? (looksIncomplete ? 9000 : (job.lastText.length < 40 ? 6000 : 4500))
         : (looksIncomplete ? 6000 : (job.lastText.length < 24 ? 6000 : 4000));
       const quietFallbackMs = Math.max(neededStableMs + 1500, isAsyncAgent ? 7500 : 4200);
       const noDomFallbackMs = Math.max(neededStableMs + 2000, isAsyncAgent ? 9000 : 4800);
-      const hardStableCapMs = isAsyncAgent ? 30000 : 22000;
+      const hardStableCapMs = hintsContinuation ? 60000 : (isAsyncAgent ? 30000 : 22000);
       if (
         (!effectiveGenerating && stableMs >= neededStableMs)
         || (!isGenerating && stableMs >= quietFallbackMs)

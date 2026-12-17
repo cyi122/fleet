@@ -425,6 +425,17 @@ final class AccountSessionCoordinator {
       "approvedByUser": approvedByUser,
     ])
   }
+
+  func emitWebReplyReceived(spec: MobileAccountSessionSpec, snippet: String) {
+    sendEvent(switchSeq: spec.switchSeq, viewInstanceId: spec.viewInstanceId, [
+      "kind": "webReplyReceived",
+      "providerId": spec.providerId,
+      "uuid": spec.uuid,
+      "switchSeq": spec.switchSeq,
+      "viewInstanceId": spec.viewInstanceId,
+      "snippet": snippet,
+    ])
+  }
 }
 
 final class AccountWebViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
@@ -489,6 +500,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
   deinit {
     probeTimer?.invalidate()
     mainWebView?.configuration.userContentController.removeScriptMessageHandler(forName: "diehaoDesktop")
+    mainWebView?.configuration.userContentController.removeScriptMessageHandler(forName: "maamWebReply")
     cancelAllDownloads()
     AccountSessionCoordinator.shared.detachController(self)
   }
@@ -648,6 +660,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     pendingDismiss = false
     probeTimer?.invalidate()
     mainWebView?.configuration.userContentController.removeScriptMessageHandler(forName: "diehaoDesktop")
+    mainWebView?.configuration.userContentController.removeScriptMessageHandler(forName: "maamWebReply")
     mainWebView?.removeFromSuperview()
     mainWebView = nil
 
@@ -701,6 +714,10 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     config.userContentController.add(WeakScriptMessageProxy(self), name: "diehaoDesktop")
     config.userContentController.addUserScript(
       WKUserScript(source: Self.hookInitScript, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+    )
+    config.userContentController.add(WeakScriptMessageProxy(self), name: "maamWebReply")
+    config.userContentController.addUserScript(
+      WKUserScript(source: Self.webReplyTrackerScript, injectionTime: .atDocumentEnd, forMainFrameOnly: true)
     )
     if let tzScript = spec.timezoneInitScript, !tzScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
       config.userContentController.addUserScript(
@@ -865,6 +882,11 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
   }
 
   func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+    if message.name == "maamWebReply" {
+      let snippet = (message.body as? String) ?? ""
+      AccountSessionCoordinator.shared.emitWebReplyReceived(spec: currentSpec, snippet: snippet)
+      return
+    }
     guard message.name == "diehaoDesktop" else { return }
     guard let bodyStr = message.body as? String,
           let data = bodyStr.data(using: .utf8),
@@ -1015,7 +1037,9 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       return
     }
     if AccountSessionCoordinator.shared.isGoogleOAuthHost(url) && !currentSpec.allowedHosts.contains("*") {
-      if currentSpec.providerId != "muse" {
+      // 网页成员（ChatGPT/Claude/Gemini 等）登录常走 Google OAuth：
+      // 放行在内置窗口完成，登录态留在舰队内；被 Google 拦截时用户可改邮箱密码或导入 Cookie。
+      if false {
         if webView === popupWebView {
           closePopupWebView()
         }
@@ -1381,6 +1405,109 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     cfg.allowFailover = false
     return cfg
   }
+
+  // 网页成员单聊回复检测（移动端）：用户发送后监听页面忙碌状态与最后一条
+  // 助手消息，回复稳定后经 maamWebReply 通道上报，由 Rust 走 ai-reply-notify 通知。
+  // 边界：仅在该会话 WebView 存活且 App 未被系统挂起时有效；长后台不保活。
+  private static let webReplyTrackerScript = #"""
+  (() => {
+    try {
+      if (window.__maamMobileReplyTracker) return;
+      const state = { pending: false, sentAt: 0, sentNorm: '', baseline: '', sawBusy: false, busyGoneAt: 0, lastMutAt: 0 };
+      window.__maamMobileReplyTracker = state;
+      const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+      const composerText = () => {
+        const els = document.querySelectorAll('textarea, [contenteditable="true"], [role="textbox"]');
+        for (const el of els) {
+          const v = norm(typeof el.value === 'string' ? el.value : (el.innerText || el.textContent || ''));
+          if (v) return v;
+        }
+        return '';
+      };
+      const snippet = () => {
+        try {
+          const root = document.querySelector('main, [role="main"]') || document.body;
+          const sels = '[data-message-author-role="assistant"], [data-role="assistant"], [data-testid*="assistant" i], [data-testid="message-bubble"], [data-testid="message-text"], article, [class*="markdown" i], [class*="prose" i]';
+          const nodes = Array.from(root.querySelectorAll(sels));
+          for (let i = nodes.length - 1; i >= 0; i--) {
+            const el = nodes[i];
+            if (el.closest && el.closest('nav, aside, header, footer, form, [data-message-author-role="user"], [data-role="user"]')) continue;
+            const txt = norm(el.innerText || el.textContent || '');
+            if (txt && txt.length >= 2) return txt.slice(0, 160);
+          }
+        } catch (_) {}
+        return '';
+      };
+      const isBusy = () => {
+        try {
+          const btns = document.querySelectorAll('button');
+          for (const b of btns) {
+            const lbl = norm((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || ''));
+            if (/停止|stop|cancel|中断/i.test(lbl)) return true;
+          }
+        } catch (_) {}
+        return false;
+      };
+      const arm = () => {
+        const txt = composerText();
+        state.pending = true;
+        state.sentAt = Date.now();
+        state.sentNorm = txt;
+        state.baseline = snippet();
+        state.sawBusy = false;
+        state.busyGoneAt = 0;
+        state.lastMutAt = Date.now();
+      };
+      document.addEventListener('click', (e) => {
+        try {
+          const btn = e.target && e.target.closest ? e.target.closest('button') : null;
+          if (!btn) return;
+          const lbl = norm((btn.getAttribute('aria-label') || '') + ' ' + (btn.innerText || ''));
+          if (/发送|send|submit|提问/i.test(lbl) || btn.getAttribute('type') === 'submit') arm();
+        } catch (_) {}
+      }, true);
+      document.addEventListener('keydown', (e) => {
+        try {
+          if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) arm();
+        } catch (_) {}
+      }, true);
+      const startObs = () => {
+        try {
+          if (!document.documentElement) return;
+          new MutationObserver(() => { if (state.pending) state.lastMutAt = Date.now(); })
+            .observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+        } catch (_) {}
+      };
+      if (document.documentElement) startObs();
+      else document.addEventListener('DOMContentLoaded', startObs, { once: true });
+      setInterval(() => {
+        try {
+          if (!state.pending) return;
+          if (window.__maamGroupJobs && Object.keys(window.__maamGroupJobs).length > 0) { state.pending = false; return; }
+          const p = (location.pathname || '').toLowerCase();
+          if (p.includes('/login') || p.includes('/signin')) { state.pending = false; return; }
+          const now = Date.now();
+          if (now - state.sentAt > 300000) { state.pending = false; return; }
+          if (isBusy()) { state.sawBusy = true; state.busyGoneAt = 0; return; }
+          const cur = snippet();
+          const isNew = cur && cur !== state.baseline && cur !== state.sentNorm;
+          let done = false;
+          if (state.sawBusy) {
+            if (!state.busyGoneAt) state.busyGoneAt = now;
+            if (now - state.busyGoneAt >= 1200 && now - state.lastMutAt >= 900) done = true;
+          } else if (isNew && now - state.sentAt >= 2000 && now - state.lastMutAt >= 1600) {
+            done = true;
+          }
+          if (done) {
+            state.pending = false;
+            const body = isNew ? cur : '';
+            try { window.webkit.messageHandlers.maamWebReply.postMessage(body); } catch (_) {}
+          }
+        } catch (_) {}
+      }, 700);
+    } catch (_) {}
+  })();
+  """#
 
   private static let hookInitScript = #"""
 (() => {

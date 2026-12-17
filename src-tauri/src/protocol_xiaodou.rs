@@ -827,7 +827,7 @@ pub struct XiaodouSseAccumulator {
   pub conversation_id: Option<String>,
   block_order: Vec<String>,
   blocks: HashMap<String, XiaodouAccBlock>,
-  full_text: String,
+  full_texts: Vec<String>,
   pub media: Vec<GroupMediaAttachment>,
   pub finished: bool,
   pub error_code: Option<i64>,
@@ -891,8 +891,9 @@ impl XiaodouSseAccumulator {
   }
 
   pub fn combined_text(&self) -> String {
-    if !self.full_text.trim().is_empty() {
-      return self.full_text.trim().to_string();
+    if !self.full_texts.is_empty() {
+      // 多条完整消息（多气泡）按到达顺序拼接，不再后条覆盖前条。
+      return self.full_texts.join("\n\n").trim().to_string();
     }
     let mut joined = String::new();
     for id in &self.block_order {
@@ -997,8 +998,17 @@ impl XiaodouSseAccumulator {
       {
         collect_xiaodou_media_from_value(msg_obj, &mut self.media, 0);
         let txt = extract_text_from_message_obj(msg_obj);
-        if !txt.trim().is_empty() {
-          self.full_text = txt;
+        let txt = txt.trim().to_string();
+        if !txt.is_empty() {
+          // 追加/去重：与已有条目相同或被包含则跳过；包含已有短条目则替换之；
+          // 否则作为新的一条气泡追加。
+          if self.full_texts.iter().any(|t| t == &txt || t.contains(&txt)) {
+            // duplicate / already covered
+          } else if let Some(pos) = self.full_texts.iter().position(|t| txt.contains(t.as_str())) {
+            self.full_texts[pos] = txt;
+          } else {
+            self.full_texts.push(txt);
+          }
         }
       }
       return self.combined_text() != before;
@@ -1112,11 +1122,15 @@ impl XiaodouSseAccumulator {
   }
 }
 
-fn find_assistant_reply_in_recent(
+fn find_assistant_replies_in_recent(
   messages: &[Value],
   question_id: Option<&str>,
   started_sec: i64,
 ) -> Option<(String, Vec<GroupMediaAttachment>)> {
+  // 本次提问之后的全部助手消息（多气泡逐条返回），按 create_time 排序去重拼接，
+  // 不再只取第一条。
+  let mut found: Vec<(i64, String)> = Vec::new();
+  let mut media: Vec<GroupMediaAttachment> = Vec::new();
   for msg in messages {
     if msg.get("user_type").and_then(|v| v.as_i64()) != Some(2) {
       continue;
@@ -1125,16 +1139,71 @@ fn find_assistant_reply_in_recent(
     let create_time = msg.get("create_time").and_then(|v| v.as_i64()).unwrap_or(0);
     let matches_qid = question_id.is_some_and(|q| !q.is_empty() && reply_id == q);
     let matches_time = create_time >= started_sec.saturating_sub(2);
-    if matches_qid || matches_time {
-      let txt = extract_text_from_message_obj(msg);
-      let mut recent_media = Vec::new();
-      collect_xiaodou_media_from_value(msg, &mut recent_media, 0);
-      if !txt.trim().is_empty() || !recent_media.is_empty() {
-        return Some((txt.trim().to_string(), recent_media));
+    if !matches_qid && !matches_time {
+      continue;
+    }
+    let txt = extract_text_from_message_obj(msg).trim().to_string();
+    let mut msg_media = Vec::new();
+    collect_xiaodou_media_from_value(msg, &mut msg_media, 0);
+    for item in msg_media {
+      if !media.iter().any(|m| m.url == item.url) {
+        media.push(item);
       }
     }
+    if txt.is_empty() {
+      continue;
+    }
+    if found.iter().any(|(_, t)| t == &txt || t.contains(&txt)) {
+      continue;
+    }
+    if let Some(slot) = found.iter_mut().find(|(_, t)| txt.contains(t.as_str())) {
+      slot.1 = txt;
+      continue;
+    }
+    found.push((create_time, txt));
   }
-  None
+  if found.is_empty() && media.is_empty() {
+    return None;
+  }
+  found.sort_by_key(|(t, _)| *t);
+  let joined = found
+    .into_iter()
+    .map(|(_, t)| t)
+    .collect::<Vec<_>>()
+    .join("\n\n");
+  Some((joined, media))
+}
+
+/// 把回拉到的完整文本与流式已抓文本合并：互含取长者，否则把缺失的段落追加。
+fn merge_reply_texts(streamed: &str, pulled: &str) -> String {
+  let streamed = streamed.trim();
+  let pulled = pulled.trim();
+  if pulled.is_empty() {
+    return streamed.to_string();
+  }
+  if streamed.is_empty() || pulled.contains(streamed) {
+    return pulled.to_string();
+  }
+  if streamed.contains(pulled) {
+    return streamed.to_string();
+  }
+  let mut out = streamed.to_string();
+  for part in pulled.split("\n\n") {
+    let part = part.trim();
+    if !part.is_empty() && !out.contains(part) {
+      out.push_str("\n\n");
+      out.push_str(part);
+    }
+  }
+  out
+}
+
+fn hints_multi_bubble(prompt: &str, reply_tail: &str) -> bool {
+  const HINTS: [&str; 10] = [
+    "分两条", "两条消息", "第二条", "单独发", "下一条", "马上发", "随后发", "接着发",
+    "第一条", "链接如下",
+  ];
+  HINTS.iter().any(|h| prompt.contains(h) || reply_tail.contains(h))
 }
 
 pub async fn send_and_stream_reply(
@@ -1346,23 +1415,44 @@ pub async fn send_and_stream_reply(
 
   let mut final_text = acc.combined_text();
   let mut collected_media = acc.media;
-  if final_text.is_empty() {
-    for _ in 0..3 {
-      tokio::time::sleep(Duration::from_secs(1)).await;
-      if let ProtocolOutcome::Ok(snap) = pull_recent_conv(&client, cookie_header, 6).await {
+  // 流结束后回拉最近会话补齐多气泡：SSE_REPLY_END 只结束第一条，
+  // 第二条可能随后才落到会话里。普通单条只立即回拉一次（无等待）并去重合并，
+  // 不重复、不明显拖慢；带多条意图时多等几轮，给第二条落库时间。
+  {
+    let tail_start = final_text.char_indices().rev().nth(120).map(|(i, _)| i).unwrap_or(0);
+    let multi = hints_multi_bubble(prompt, &final_text[tail_start..]);
+    let attempts = if multi || final_text.is_empty() { 4 } else { 1 };
+    for attempt in 0..attempts {
+      if attempt > 0 {
+        tokio::time::sleep(Duration::from_millis(900)).await;
+      }
+      if let ProtocolOutcome::Ok(snap) = pull_recent_conv(&client, cookie_header, 10).await {
         if let Some((found_txt, found_media)) =
-          find_assistant_reply_in_recent(&snap.messages, acc.question_id.as_deref(), started_sec)
+          find_assistant_replies_in_recent(&snap.messages, acc.question_id.as_deref(), started_sec)
         {
-          if !found_txt.is_empty() {
-            final_text = found_txt;
-          }
+          let merged = merge_reply_texts(&final_text, &found_txt);
+          let grew = merged != final_text;
+          final_text = merged;
           for item in found_media {
             if !collected_media.iter().any(|m| m.url == item.url) {
               collected_media.push(item);
             }
           }
+          if !multi && !final_text.is_empty() {
+            break;
+          }
+          if multi && grew && attempt >= 1 {
+            // 第二条已补回，再多等一轮确认没有第三条后由循环上限收尾
+            continue;
+          }
+          if !final_text.is_empty() && attempt >= 2 && !grew {
+            break;
+          }
+        } else if !final_text.is_empty() && !multi {
           break;
         }
+      } else if !final_text.is_empty() && !multi {
+        break;
       }
     }
   }
@@ -2167,6 +2257,33 @@ mod tests {
     let (qt, qp, _) = parse_quota_summary(&sample);
     assert_eq!(qt.as_deref(), Some("已限额"));
     assert_eq!(qp, Some(100));
+  }
+
+  #[test]
+  fn full_msg_notify_appends_second_bubble_instead_of_overwriting() {
+    let mut acc = XiaodouSseAccumulator::new();
+    let first = json!({ "message": { "user_type": 2, "content": "{\"text\":\"第一条到了\"}" } });
+    let second = json!({ "message": { "user_type": 2, "content": "{\"text\":\"https://example.com\"}" } });
+    assert!(acc.push_event("FULL_MSG_NOTIFY", &first.to_string()));
+    assert!(acc.push_event("FULL_MSG_NOTIFY", &second.to_string()));
+    assert_eq!(acc.combined_text(), "第一条到了\n\nhttps://example.com");
+    // 重复通知不重复追加
+    assert!(!acc.push_event("FULL_MSG_NOTIFY", &second.to_string()));
+    assert_eq!(acc.combined_text(), "第一条到了\n\nhttps://example.com");
+  }
+
+  #[test]
+  fn recent_pullback_joins_all_bubbles_and_merge_dedupes() {
+    let msgs = vec![
+      json!({ "user_type": 2, "reply_id": "q1", "create_time": 100, "content": "{\"text\":\"第一条到了\"}" }),
+      json!({ "user_type": 2, "reply_id": "q1", "create_time": 101, "content": "{\"text\":\"第二条链接\"}" }),
+      json!({ "user_type": 2, "reply_id": "old", "create_time": 10, "content": "{\"text\":\"旧回复\"}" }),
+    ];
+    let (txt, _) = find_assistant_replies_in_recent(&msgs, Some("q1"), 100).unwrap();
+    assert_eq!(txt, "第一条到了\n\n第二条链接");
+    assert_eq!(merge_reply_texts("第一条到了", &txt), "第一条到了\n\n第二条链接");
+    assert_eq!(merge_reply_texts(&txt, "第一条到了"), txt);
+    assert_eq!(merge_reply_texts("单条回复", "单条回复"), "单条回复");
   }
 
   #[test]
