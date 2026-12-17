@@ -599,6 +599,12 @@ body,
   border-radius: 8px;
 }
 
+/* 官方图标多为内嵌圆角方块图块（四周透明留白）：按 --logo-scale 放大填满
+   头像容器，圆形裁切时不再露出方块边/白角；底色由渲染处按图块底色给。 */
+.avatar-photo.is-logo {
+  transform: scale(var(--logo-scale, 1));
+}
+
 .avatar.muse {
   background: #e6f0ff;
   color: #0064e0;
@@ -13882,12 +13888,13 @@ body.wx-col-resizing * {
 .api-guide-note { font-size: 12px; opacity: .65; }
 
 
-.group-controls-toggle{display:flex;align-items:center;justify-content:center;width:44px;height:14px;margin:0 auto;border:none;border-radius:999px;background:transparent;cursor:pointer;padding:0;-webkit-tap-highlight-color:transparent}
+.group-controls-toggle{display:flex;align-items:center;justify-content:center;width:56px;height:20px;margin:0 auto;border:none;border-radius:999px;background:transparent;cursor:pointer;padding:0;-webkit-tap-highlight-color:transparent}
 .group-controls-toggle:active{background:rgba(120,135,160,.12)}
 .group-controls-chevron{width:7px;height:7px;border-right:2px solid #9aa5b8;border-bottom:2px solid #9aa5b8;transform:rotate(-135deg) translate(-1px,-1px);transition:transform .32s cubic-bezier(.4,0,.2,1)}
 .group-controls-toggle.is-open .group-controls-chevron{transform:rotate(45deg) translate(-1px,-1px)}
-.group-controls-wrap{overflow:hidden;max-height:420px;opacity:1;transform:translateY(0);transition:max-height .38s cubic-bezier(.4,0,.2,1),opacity .28s ease,transform .38s cubic-bezier(.4,0,.2,1)}
-.group-controls-wrap.is-closed{max-height:0;opacity:0;transform:translateY(6px);pointer-events:none}
+.group-controls-wrap{overflow:hidden;max-height:420px;opacity:1;transform:translateY(0);transition:max-height .38s cubic-bezier(.4,0,.2,1),opacity .28s ease,transform .38s cubic-bezier(.4,0,.2,1),margin .38s cubic-bezier(.4,0,.2,1)}
+/* 收起必须真正归零：负 margin 抵消 composer 的 flex gap，箭头贴回输入栏上方 */
+.group-controls-wrap.is-closed{max-height:0;opacity:0;transform:translateY(6px);pointer-events:none;margin-top:-8px;margin-bottom:-8px}
 
 
 /* 拖动排序性能：拖动期间关毛玻璃/阴影/过渡，避免逐帧重绘卡顿 */
@@ -14189,8 +14196,12 @@ body.wx-col-resizing * {
   display: inline-flex; align-items: center; justify-content: center;
   box-shadow: 0 8px 20px rgba(80,80,220,.3);
 }
-/* 控制面板（保留：模式/谁当队长/轮次，首次进群默认展开） */
-.wx-mobile .group-controls-wrap { max-height: 520px; }
+/* 控制面板（保留：模式/谁当队长/轮次，首次进群默认展开）
+   注意：展开高度只能挂在 .is-open 上。曾写成 .wx-mobile .group-controls-wrap，
+   特异性与 .group-controls-wrap.is-closed 相同且位置更靠后，收起的 max-height:0
+   被 520px 覆盖，面板收起后留大片空白（2026-12-17 真机截图）。 */
+.wx-mobile .group-controls-wrap.is-open { max-height: 520px; }
+.wx-mobile .group-controls-wrap.is-closed { max-height: 0; opacity: 0; pointer-events: none; }
 .wx-mobile .group-workflow-bar {
   display: flex; flex-direction: column; gap: 10px;
   background: rgba(255,255,255,.72); border: 1px solid rgba(255,255,255,.7);
@@ -14451,3 +14462,36 @@ body.wx-col-resizing * {
 .wx-mobile .me-cell { padding: 13px 16px; }
 .wx-mobile .group-composer .direct-attach-btn { width: 34px; height: 34px; min-width: 34px; flex: 0 0 34px; }
 .wx-mobile .composer-input-box { gap: 4px; }
+
+/* 官方头像统一：wx 头像 logo 缩放填满圆形，组长 chip 带头像 */
+.wx-avatar-img.is-logo { transform: scale(var(--logo-scale, 1)); }
+.wx-chat-avatar, .wx-contact-avatar, .wx-drawer-grid-avatar { overflow: visible; }
+.wx-chat-avatar > .wx-avatar-img, .wx-contact-avatar > .wx-avatar-img { border-radius: inherit; }
+.workflow-commander-chip { display: inline-flex; align-items: center; gap: 6px; }
+.workflow-commander-chip .avatar.mini { width: 20px; height: 20px; flex: 0 0 20px; font-size: 10px; }
+.dash-acc-cell, .dash-alert-info { display: flex; align-items: center; gap: 8px; }
+
+/* 模型模糊搜索下拉（向上弹出避键盘）+ 推荐标签 */
+.model-suggest-wrap { position: relative; flex: 1 1 auto; display: flex; min-width: 0; }
+.model-suggest-wrap > input { flex: 1 1 auto; min-width: 0; width: 100%; }
+.model-suggest-drop {
+  position: absolute; left: 0; right: 0; bottom: calc(100% + 6px); z-index: 80;
+  max-height: 240px; overflow-y: auto; border-radius: 14px; padding: 6px;
+  background: var(--surface, #fff); border: 1px solid rgba(0,0,0,.08);
+  box-shadow: 0 12px 36px rgba(0,0,0,.18);
+}
+.model-suggest-item {
+  display: block; width: 100%; text-align: left; padding: 10px 12px; border: 0;
+  background: transparent; border-radius: 10px; font-size: 15px; color: inherit;
+}
+.model-suggest-item:active { background: rgba(0,113,227,.12); }
+.model-recommend-tag {
+  margin-top: 8px; font-size: 13px; color: #b7791f;
+  background: rgba(255,193,7,.14); border-radius: 10px; padding: 7px 10px;
+}
+
+.vault-key-text { word-break: break-all; font-family: ui-monospace, monospace; font-size: 12px; }
+
+/* 未读角标压过状态点，确保可见 */
+.wx-unread-badge { z-index: 6 !important; }
+.mobile-nav-icon { position: relative; }

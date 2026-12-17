@@ -342,6 +342,16 @@ type ModalMode =
   | { kind: "delete-group"; group: GroupChatRecord }
   | { kind: "notes-mobile"; query: string }
   | {
+      kind: "api-vault";
+      editingId: string | null;
+      nameDraft: string;
+      keyDraft: string;
+      noteDraft: string;
+      baseUrlDraft: string;
+      shownIds: Record<string, boolean>;
+      error?: string;
+    }
+  | {
       kind: "note-editor";
       noteId: string | null;
       titleDraft: string;
@@ -1226,10 +1236,21 @@ function incrementUnreadForTarget(key: string): void {
 
 function clearUnreadForActiveSelection(state: ManagerSnapshot | null): boolean {
   if (!state) return false;
+  // 只在真正在看该会话时清未读：移动端停在消息列表/我页时 activeAccount
+  // 仍有值，回前台就清会造成「响了通知却没未读角标」。
+  const isMobile = isMobilePlatform(state.platform);
   if (viewMode === "groups" && state.activeGroupId) {
+    if (isMobile && mobileGroupListOpen) return false;
     return clearUnreadForTarget(unreadKeyForGroup(state.activeGroupId));
   }
   if (viewMode === "provider" && state.activeAccount) {
+    if (isMobile) {
+      const viewingDirect =
+        modal.kind === "cue-auth" &&
+        modal.providerId === state.activeAccount.providerId &&
+        modal.uuid === state.activeAccount.uuid;
+      if (!viewingDirect) return false;
+    }
     return clearUnreadForTarget(
       unreadKeyForAccount(state.activeAccount.providerId, state.activeAccount.uuid)
     );
@@ -1240,6 +1261,44 @@ function clearUnreadForActiveSelection(state: ManagerSnapshot | null): boolean {
 function renderUnreadBadgeHtml(count: number, cls = "wx-unread-badge"): string {
   if (count <= 0) return "";
   return `<span class="${cls}">${count > 99 ? "99+" : count}</span>`;
+}
+
+// ---- API 保险箱：只存 API key，纯本地（localStorage），不设锁 ----
+type ApiVaultEntry = {
+  id: string;
+  name: string;
+  key: string;
+  note: string;
+  baseUrl: string;
+  createdAtMs: number;
+};
+const API_VAULT_STORAGE_KEY = "fleet_api_vault_v1";
+function loadApiVault(): ApiVaultEntry[] {
+  try {
+    const raw = localStorage.getItem(API_VAULT_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as unknown;
+      if (Array.isArray(parsed)) {
+        return parsed.filter(
+          (e): e is ApiVaultEntry =>
+            Boolean(e) && typeof e === "object" &&
+            typeof (e as ApiVaultEntry).id === "string" &&
+            typeof (e as ApiVaultEntry).key === "string"
+        );
+      }
+    }
+  } catch {}
+  return [];
+}
+function saveApiVault(entries: ApiVaultEntry[]): void {
+  try {
+    localStorage.setItem(API_VAULT_STORAGE_KEY, JSON.stringify(entries));
+  } catch {}
+}
+function maskApiKey(key: string): string {
+  const k = key.trim();
+  if (k.length <= 8) return "••••";
+  return `${k.slice(0, 4)}••••${k.slice(-4)}`;
 }
 
 let cueStageBusy = false;
@@ -1473,6 +1532,7 @@ const BRAIN_MODEL_PRESETS: Array<{
   baseUrl: string;
   model: string;
   supportsVision: boolean;
+  recommend?: string;
 }> = [
   {
     presetId: "magpie",
@@ -1488,6 +1548,7 @@ const BRAIN_MODEL_PRESETS: Array<{
     name: "内置大脑",
     baseUrl: "https://api.openai.com/v1",
     model: "gpt-5",
+    recommend: "推理强",
     supportsVision: true,
   },
   {
@@ -1496,6 +1557,7 @@ const BRAIN_MODEL_PRESETS: Array<{
     name: "内置大脑",
     baseUrl: "https://openrouter.ai/api/v1",
     model: "anthropic/claude-sonnet-4.5",
+    recommend: "免费模型多",
     supportsVision: true,
   },
   {
@@ -1504,6 +1566,7 @@ const BRAIN_MODEL_PRESETS: Array<{
     name: "内置大脑",
     baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
     model: "gemini-flash-latest",
+    recommend: "免费额度多 · 速度快",
     supportsVision: true,
   },
   {
@@ -1512,6 +1575,7 @@ const BRAIN_MODEL_PRESETS: Array<{
     name: "内置大脑",
     baseUrl: "https://api.deepseek.com/v1",
     model: "deepseek-chat",
+    recommend: "推理强 · 低价",
     supportsVision: false,
   },
   {
@@ -1520,6 +1584,7 @@ const BRAIN_MODEL_PRESETS: Array<{
     name: "内置大脑",
     baseUrl: "https://api.anthropic.com/v1",
     model: "claude-sonnet-4-5",
+    recommend: "推理强",
     supportsVision: true,
   },
   {
@@ -1528,6 +1593,7 @@ const BRAIN_MODEL_PRESETS: Array<{
     name: "内置大脑",
     baseUrl: "https://api.groq.com/openai/v1",
     model: "openai/gpt-oss-120b",
+    recommend: "免费 · 速度最快",
     supportsVision: false,
   },
   {
@@ -1536,6 +1602,7 @@ const BRAIN_MODEL_PRESETS: Array<{
     name: "内置大脑",
     baseUrl: "https://api-inference.modelscope.cn/v1",
     model: "Qwen/Qwen3.5-35B-A3B",
+    recommend: "免费魔粒 · 中文强",
     supportsVision: false,
   },
   {
@@ -1544,6 +1611,16 @@ const BRAIN_MODEL_PRESETS: Array<{
     name: "内置大脑",
     baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
     model: "qwen-plus",
+    recommend: "免费额度 · 中文强 · 上下文长",
+    supportsVision: true,
+  },
+  {
+    presetId: "bailian",
+    label: "百炼·推荐·免费额度",
+    name: "百炼",
+    baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    model: "qwen-plus",
+    recommend: "推荐 · 每模型免费额度 100 万 Token · 中文强",
     supportsVision: true,
   },
   {
@@ -1552,6 +1629,7 @@ const BRAIN_MODEL_PRESETS: Array<{
     name: "内置大脑",
     baseUrl: "https://api.moonshot.cn/v1",
     model: "kimi-k2-0711-preview",
+    recommend: "上下文长 · 中文强",
     supportsVision: false,
   },
   {
@@ -1560,6 +1638,7 @@ const BRAIN_MODEL_PRESETS: Array<{
     name: "内置大脑",
     baseUrl: "https://open.bigmodel.cn/api/paas/v4",
     model: "glm-4-flash",
+    recommend: "免费 · 中文强",
     supportsVision: false,
   },
   {
@@ -1568,6 +1647,7 @@ const BRAIN_MODEL_PRESETS: Array<{
     name: "内置大脑",
     baseUrl: "http://127.0.0.1:11434/v1",
     model: "qwen2.5vl:7b",
+    recommend: "本地免费",
     supportsVision: true,
   },
 ];
@@ -1582,6 +1662,7 @@ const EXTERNAL_AGENT_PRESETS: Array<{
   command: string;
   args: string;
   supportsVision: boolean;
+  recommend?: string;
 }> = [
   {
     presetId: "openai",
@@ -1590,6 +1671,7 @@ const EXTERNAL_AGENT_PRESETS: Array<{
     name: "GPT",
     baseUrl: "https://api.openai.com/v1",
     model: "gpt-5",
+    recommend: "推理强",
     command: "",
     args: "",
     supportsVision: true,
@@ -1601,6 +1683,7 @@ const EXTERNAL_AGENT_PRESETS: Array<{
     name: "DeepSeek",
     baseUrl: "https://api.deepseek.com/v1",
     model: "deepseek-chat",
+    recommend: "推理强 · 低价",
     command: "",
     args: "",
     supportsVision: false,
@@ -1612,6 +1695,7 @@ const EXTERNAL_AGENT_PRESETS: Array<{
     name: "OpenRouter-Claude",
     baseUrl: "https://openrouter.ai/api/v1",
     model: "anthropic/claude-sonnet-4.5",
+    recommend: "免费模型多",
     command: "",
     args: "",
     supportsVision: true,
@@ -1623,6 +1707,7 @@ const EXTERNAL_AGENT_PRESETS: Array<{
     name: "Gemini",
     baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
     model: "gemini-flash-latest",
+    recommend: "免费额度多 · 速度快",
     command: "",
     args: "",
     supportsVision: true,
@@ -1634,6 +1719,7 @@ const EXTERNAL_AGENT_PRESETS: Array<{
     name: "Claude",
     baseUrl: "https://api.anthropic.com/v1",
     model: "claude-sonnet-4-5",
+    recommend: "推理强",
     command: "",
     args: "",
     supportsVision: true,
@@ -1645,6 +1731,7 @@ const EXTERNAL_AGENT_PRESETS: Array<{
     name: "Groq",
     baseUrl: "https://api.groq.com/openai/v1",
     model: "openai/gpt-oss-120b",
+    recommend: "免费 · 速度最快",
     command: "",
     args: "",
     supportsVision: false,
@@ -1656,6 +1743,7 @@ const EXTERNAL_AGENT_PRESETS: Array<{
     name: "魔塔",
     baseUrl: "https://api-inference.modelscope.cn/v1",
     model: "Qwen/Qwen3.5-35B-A3B",
+    recommend: "免费魔粒 · 中文强",
     command: "",
     args: "",
     supportsVision: false,
@@ -1667,6 +1755,19 @@ const EXTERNAL_AGENT_PRESETS: Array<{
     name: "通义",
     baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
     model: "qwen-plus",
+    recommend: "免费额度 · 中文强 · 上下文长",
+    command: "",
+    args: "",
+    supportsVision: true,
+  },
+  {
+    presetId: "bailian",
+    label: "百炼·推荐·免费额度",
+    kind: "openai_api",
+    name: "百炼",
+    baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    model: "qwen-plus",
+    recommend: "推荐 · 每模型免费额度 100 万 Token · 中文强",
     command: "",
     args: "",
     supportsVision: true,
@@ -1678,6 +1779,7 @@ const EXTERNAL_AGENT_PRESETS: Array<{
     name: "Kimi",
     baseUrl: "https://api.moonshot.cn/v1",
     model: "kimi-k2-0711-preview",
+    recommend: "上下文长 · 中文强",
     command: "",
     args: "",
     supportsVision: false,
@@ -1689,6 +1791,7 @@ const EXTERNAL_AGENT_PRESETS: Array<{
     name: "GLM",
     baseUrl: "https://open.bigmodel.cn/api/paas/v4",
     model: "glm-4-flash",
+    recommend: "免费 · 中文强",
     command: "",
     args: "",
     supportsVision: false,
@@ -1700,6 +1803,7 @@ const EXTERNAL_AGENT_PRESETS: Array<{
     name: "硅基流动",
     baseUrl: "https://api.siliconflow.cn/v1",
     model: "deepseek-ai/DeepSeek-V3",
+    recommend: "免费小模型",
     command: "",
     args: "",
     supportsVision: false,
@@ -1711,6 +1815,7 @@ const EXTERNAL_AGENT_PRESETS: Array<{
     name: "Grok",
     baseUrl: "https://api.x.ai/v1",
     model: "grok-4",
+    recommend: "推理强",
     command: "",
     args: "",
     supportsVision: true,
@@ -1722,6 +1827,7 @@ const EXTERNAL_AGENT_PRESETS: Array<{
     name: "Mistral",
     baseUrl: "https://api.mistral.ai/v1",
     model: "mistral-large-latest",
+    recommend: "免费额度",
     command: "",
     args: "",
     supportsVision: false,
@@ -1733,6 +1839,7 @@ const EXTERNAL_AGENT_PRESETS: Array<{
     name: "火山方舟",
     baseUrl: "https://ark.cn-beijing.volces.com/api/v3",
     model: "doubao-seed-1-6-250615",
+    recommend: "免费额度 · 中文强",
     command: "",
     args: "",
     supportsVision: true,
@@ -1744,6 +1851,7 @@ const EXTERNAL_AGENT_PRESETS: Array<{
     name: "MiniMax",
     baseUrl: "https://api.minimaxi.com/v1",
     model: "MiniMax-M1",
+    recommend: "上下文长",
     command: "",
     args: "",
     supportsVision: false,
@@ -1755,6 +1863,7 @@ const EXTERNAL_AGENT_PRESETS: Array<{
     name: "NVIDIA",
     baseUrl: "https://integrate.api.nvidia.com/v1",
     model: "meta/llama-3.3-70b-instruct",
+    recommend: "免费额度",
     command: "",
     args: "",
     supportsVision: false,
@@ -1777,6 +1886,7 @@ const EXTERNAL_AGENT_PRESETS: Array<{
     name: "Ollama-Qwen",
     baseUrl: "http://127.0.0.1:11434/v1",
     model: "qwen2.5vl:7b",
+    recommend: "本地免费",
     command: "",
     args: "",
     supportsVision: true,
@@ -1804,6 +1914,126 @@ const EXTERNAL_AGENT_PRESETS: Array<{
     supportsVision: false,
   },
 ];
+
+
+// 内置模型候选：未拉取列表时模糊搜索也有得选（按预设/域名匹配）。
+const BUILTIN_MODEL_CANDIDATES: Record<string, string[]> = {
+  glm: ["glm-4-flash", "glm-4.7-flash", "glm-4-flashx", "glm-4-plus", "glm-4-air", "glm-4-long", "glm-4v-flash"],
+  groq: ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b", "llama-3.3-70b-versatile", "llama-3.1-8b-instant"],
+  gemini: ["gemini-flash-latest", "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro"],
+  dashscope: ["qwen-plus", "qwen-max", "qwen-turbo", "qwen3-max", "qwen3-coder-plus", "qwq-plus"],
+  bailian: ["qwen-plus", "qwen-max", "qwen-turbo", "qwen3-max", "qwen3-coder-plus", "deepseek-v3", "glm-4.7"],
+  deepseek: ["deepseek-chat", "deepseek-reasoner"],
+  kimi: ["kimi-k2-0711-preview", "moonshot-v1-128k", "moonshot-v1-32k", "moonshot-v1-8k"],
+  openai: ["gpt-5", "gpt-5-mini", "gpt-4o", "gpt-4o-mini"],
+  claude: ["claude-sonnet-4-5", "claude-haiku-4-5", "claude-opus-4-5"],
+  openrouter: ["anthropic/claude-sonnet-4.5", "deepseek/deepseek-chat-v3.1:free", "qwen/qwen3-coder:free", "google/gemini-2.0-flash-exp:free"],
+  modelscope: ["Qwen/Qwen3.5-35B-A3B", "Qwen/Qwen3-32B", "deepseek-ai/DeepSeek-V3.2", "ZhipuAI/GLM-4.7"],
+  siliconflow: ["deepseek-ai/DeepSeek-V3", "Qwen/Qwen3-32B", "THUDM/GLM-4-9B-0414"],
+  xai: ["grok-4", "grok-4-fast", "grok-3-mini"],
+  mistral: ["mistral-large-latest", "mistral-small-latest", "codestral-latest"],
+  volcengine: ["doubao-seed-1-6-250615", "doubao-1-5-pro-32k-250115", "deepseek-v3-250324"],
+  minimax: ["MiniMax-M1", "MiniMax-Text-01"],
+  nvidia: ["meta/llama-3.3-70b-instruct", "deepseek-ai/deepseek-r1", "qwen/qwen3-235b-a22b"],
+  ollama: ["qwen2.5vl:7b", "qwen3:8b", "llama3.1:8b", "deepseek-r1:7b"],
+};
+
+function builtinModelsFor(presetId: string, baseUrl: string): string[] {
+  if (BUILTIN_MODEL_CANDIDATES[presetId]) return BUILTIN_MODEL_CANDIDATES[presetId];
+  const u = baseUrl.toLowerCase();
+  const byHost: Array<[string, string]> = [
+    ["bigmodel", "glm"], ["groq.com", "groq"], ["generativelanguage", "gemini"],
+    ["dashscope", "bailian"], ["deepseek", "deepseek"], ["moonshot", "kimi"],
+    ["api.openai.com", "openai"], ["anthropic", "claude"], ["openrouter", "openrouter"],
+    ["modelscope", "modelscope"], ["siliconflow", "siliconflow"], ["api.x.ai", "xai"],
+    ["mistral", "mistral"], ["volces", "volcengine"], ["minimaxi", "minimax"],
+    ["nvidia", "nvidia"], ["11434", "ollama"],
+  ];
+  for (const [host, key] of byHost) {
+    if (u.includes(host)) return BUILTIN_MODEL_CANDIDATES[key] ?? [];
+  }
+  return [];
+}
+
+function fuzzyModelMatches(query: string, candidates: string[]): string[] {
+  const q = query.trim().toLowerCase();
+  const seen = new Set<string>();
+  const uniq = candidates.filter((c) => {
+    const k = c.toLowerCase();
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+  if (!q) return uniq.slice(0, 12);
+  const scored: Array<{ m: string; score: number }> = [];
+  for (const m of uniq) {
+    const low = m.toLowerCase();
+    let score = -1;
+    if (low === q) score = 100;
+    else if (low.startsWith(q)) score = 80;
+    else if (low.includes(q)) score = 60;
+    else {
+      // 子序列模糊匹配，如 glmflash -> glm-4-flash
+      let i = 0;
+      for (const ch of low) if (ch === q[i]) i += 1;
+      if (i === q.length) score = 30;
+    }
+    if (score >= 0) scored.push({ m, score });
+  }
+  return scored.sort((a, b) => b.score - a.score || a.m.length - b.m.length).slice(0, 12).map((x) => x.m);
+}
+
+// 拉取后默认选推荐款：预设模型在列表里优先，其次 flash/free 等免费档。
+function pickRecommendedModel(models: string[], presetModel: string): string {
+  if (models.length === 0) return "";
+  const exact = models.find((m) => m.toLowerCase() === presetModel.toLowerCase());
+  if (exact) return exact;
+  const pref = models.find((m) => /flash|free|turbo|mini|lite/i.test(m));
+  return pref ?? models[0];
+}
+
+// 输入框模糊搜索下拉：DOM 直挂（不走 render，保焦点），向上弹出避键盘。
+function attachModelSuggest(
+  input: HTMLInputElement | null,
+  getCandidates: () => string[],
+  onPick: (model: string) => void
+): void {
+  if (!input || input.dataset.suggestBound === "1") return;
+  input.dataset.suggestBound = "1";
+  const wrap = document.createElement("span");
+  wrap.className = "model-suggest-wrap";
+  input.parentNode?.insertBefore(wrap, input);
+  wrap.appendChild(input);
+  const drop = document.createElement("div");
+  drop.className = "model-suggest-drop";
+  drop.style.display = "none";
+  wrap.appendChild(drop);
+  const hide = () => { drop.style.display = "none"; };
+  const show = () => {
+    const q = input.value.trim();
+    if (!q) { hide(); return; }
+    const matches = fuzzyModelMatches(q, getCandidates()).filter(
+      (m) => m.toLowerCase() !== q.toLowerCase()
+    );
+    if (matches.length === 0) { hide(); return; }
+    drop.innerHTML = matches
+      .map((m) => `<button type="button" class="model-suggest-item" data-model="${escapeHtml(m)}">${escapeHtml(m)}</button>`)
+      .join("");
+    drop.style.display = "block";
+    drop.querySelectorAll<HTMLButtonElement>(".model-suggest-item").forEach((btn) => {
+      btn.addEventListener("pointerdown", (ev) => {
+        ev.preventDefault();
+        const picked = btn.dataset.model ?? "";
+        input.value = picked;
+        onPick(picked);
+        hide();
+      });
+    });
+  };
+  input.addEventListener("input", show);
+  input.addEventListener("focus", show);
+  input.addEventListener("blur", () => window.setTimeout(hide, 150));
+}
 
 const ICON_REFRESH = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/></svg>`;
 const ICON_EDIT = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>`;
@@ -3560,9 +3790,13 @@ function renderGroupAvatarGrid(
   const cells = members
     .map((m) => {
       const meta = resolveMemberMeta(state, m);
-      const avUrl = resolveAccountAvatarUrl(meta.acc);
-      if (avUrl) {
-        return `<span class="wx-gg-cell"><img src="${escapeHtml(avUrl)}" alt="" /></span>`;
+      const ggLogo = meta.acc?.avatarUrl
+        ? { src: meta.acc.avatarUrl }
+        : (meta.acc ? providerMemberLogo(meta.acc.providerId) : undefined) ??
+          apiMemberLogo(meta.alias);
+      if (ggLogo) {
+        const sc = "scale" in ggLogo && ggLogo.scale ? ` style="--logo-scale:${ggLogo.scale}"` : "";
+        return `<span class="wx-gg-cell"><img src="${escapeHtml(ggLogo.src)}" alt="" class="wx-avatar-img is-logo"${sc} /></span>`;
       }
       const ch = Array.from((meta.alias || "A").trim())[0] || "A";
       const pid = m.providerId;
@@ -4145,10 +4379,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
       html: `
         <div class="wx-chat-row ${active ? "active" : ""} ${switching ? "switching" : ""} ${pinned ? "pinned" : ""} ${presence.state === "limited" ? "is-limited" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}" ${canDragChatRow(pinned) ? `draggable="true"` : ""}>
           <div class="wx-chat-avatar ${isAlertSub ? "warn" : ""}">
-            ${(() => {
-              const av = resolveAccountAvatarUrl(acc);
-              return av ? `<img src="${escapeHtml(av)}" alt="" class="wx-avatar-img" />` : `<span>${escapeHtml(computeAvatarText(acc))}</span>`;
-            })()}
+            ${renderWxAvatarInner(acc, acc.alias)}
             <span class="wx-micro-badge">${renderProviderLogo(prov, "wx-micro-logo")}</span>
             ${unread > 0 ? renderUnreadBadgeHtml(unread) : renderPresencePip(presence)}
           </div>
@@ -4211,7 +4442,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
       html: `
         <div class="wx-chat-row ${active ? "active" : ""} ${pinned ? "pinned" : ""}" data-desktop-ext-id="${escapeHtml(ext.id)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}" ${canDragChatRow(pinned) ? `draggable="true"` : ""}>
           <div class="wx-chat-avatar wx-ext-avatar">
-            <span>${escapeHtml(Array.from(ext.name.trim())[0] || "A")}</span>
+            ${renderWxAvatarInner(undefined, ext.name, ext.kind)}
             ${active ? `<span class="wx-online-pip"></span>` : ""}
             ${renderUnreadBadgeHtml(unread)}
           </div>
@@ -4380,10 +4611,7 @@ function renderDesktopContactsTab(
                             return `
                               <div class="wx-contact-row account-row ${active ? "active" : ""} ${switching ? "switching" : ""} ${presence.state === "limited" ? "is-limited" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}" ${canReorderAccs ? `draggable="true"` : ""}>
                                 <div class="wx-contact-avatar ${isAlertSub ? "warn" : ""}">
-                                  ${(() => {
-                                    const av = resolveAccountAvatarUrl(acc);
-                                    return av ? `<img src="${escapeHtml(av)}" alt="" class="wx-avatar-img" />` : `<span>${escapeHtml(computeAvatarText(acc))}</span>`;
-                                  })()}
+                                  ${renderWxAvatarInner(acc, acc.alias)}
                                   ${renderPresencePip(presence)}
                                 </div>
                                 <div class="wx-contact-meta">
@@ -4449,7 +4677,7 @@ function renderDesktopContactsTab(
                         return `
                           <div class="wx-contact-row ${active ? "active" : ""}" data-desktop-ext-id="${escapeHtml(e.id)}">
                             <div class="wx-contact-avatar wx-ext-avatar">
-                              <span>${escapeHtml(Array.from(e.name.trim())[0] || "A")}</span>
+                              ${renderWxAvatarInner(undefined, e.name, e.kind)}
                               ${active ? `<span class="wx-online-pip"></span>` : ""}
                             </div>
                             <div class="wx-contact-meta">
@@ -4623,7 +4851,7 @@ function renderDesktopPoolsTab(state: ManagerSnapshot, query: string): string {
                  .map(
                    (a) => `
                  <div class="wx-contact-row" data-provider-id="${escapeHtml(a.providerId)}" data-switch-uuid="${escapeHtml(a.uuid)}">
-                   <div class="wx-contact-avatar"><span>${escapeHtml(computeAvatarText(a))}</span></div>
+                   <div class="wx-contact-avatar">${renderWxAvatarInner(a, a.alias)}</div>
                    <div class="wx-contact-meta">
                      <div class="wx-contact-name">${escapeHtml(a.alias)}</div>
                      <div class="wx-contact-sub">${escapeHtml(a.proxyUrl || "")}</div>
@@ -4816,16 +5044,12 @@ function renderDesktopDetailDrawer(
                 const memberAttr = isExternalProviderId(m.providerId)
                   ? `data-desktop-ext-id="${escapeHtml(m.uuid)}"`
                   : `data-provider-id="${escapeHtml(m.providerId)}" data-switch-uuid="${escapeHtml(m.uuid)}"`;
-                const ch = Array.from((meta.alias || "A").trim())[0] || "A";
                 const accRec = !isExternalProviderId(m.providerId) ? findAccountRecord(state, m) : undefined;
                 const mPresence = accRec ? resolveAccountPresence(state, accRec) : null;
                 return `
                   <button class="wx-drawer-grid-item" ${memberAttr} title="${escapeHtml(`${meta.alias} (${meta.providerShort})${role ? ` · ${role}` : ""}`)}" type="button">
                     <span class="wx-drawer-grid-avatar">
-                      ${(() => {
-                        const av = resolveAccountAvatarUrl(accRec);
-                        return av ? `<img src="${escapeHtml(av)}" alt="" class="wx-avatar-img" />` : `<span>${escapeHtml(ch.toUpperCase())}</span>`;
-                      })()}
+                      ${renderWxAvatarInner(accRec, meta.alias, meta.ext?.kind)}
                       ${mPresence ? renderPresencePip(mPresence) : ""}
                     </span>
                     <span class="wx-drawer-grid-name">${escapeHtml(meta.alias)}</span>
@@ -5460,27 +5684,56 @@ const API_MEMBER_LOGOS: Record<string, string> = {
   ollama: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAMAAAD04JH5AAAAXVBMVEVHcEz////////////////////////6+voyMjIeHh7///////////////////////8EBAQAAAD///8AAADc3Ny7u7vMzMzs7OxXV1dFRUWoqKhmZmaKioqZmZl3d3cywY57AAAAEnRSTlMAD0Ai6IvV/P7+t2WiVr3AO5Risg4zAAAIUElEQVR4nMVb52KrOgxuEoihGT03YZn1/o95wZbAQzIr5/T71RJjybK2zdfXdpwul/Mtvj+vkXgNENH1eY9v58tlx1zbcbnF31dF2IW4fse3v8vE6RxHJG2Diyg+n/4S9ds9ChNHRPfH53m4xNd11DWu8Uf34nT+3kJd4/k5MTx2kB/x/fgI+fMm2du4no+T37l6xPOgLsQrFZ9HFB8g/zhMXrGwex/uC05nLcR9F3lH+URZrubHG7tHGW+W+EXeS9nUq1go60bKPreeRbet9GN7zuatIItl+oXUY5vSerxNF08/Nv3kjVjkoJiGJjYHPxsc48k2ftG851mzMP1s5vXd2Dv2vZqDi+P76reBKsyANMd29m/XlU7p4lh/mZqTvm3tcpBbQ1N7E17RKg5c+iiApl4Wgaj0mLohRbCKg5MXe/SuVuLVLooABNAiJ4k74LqoBycv+MCk9bAXOD0rAGBRTG95RrOoiT/erHpSOf/p7uwM0BYleEnuwWCNYfqx9wLYoFp2xiwLAT5AWWpPWeKIoEe6+ZOCYSuisLPsHrSoLROzlNsIeOUzEX6zaVtfaBCSY8AUuzCkYSMQnqnkS4tVaga0aqX4W1nUXVcXk06khpUIQ3IOrhz9O7UqvegexJFMyypzw0E3iglb6j2jhQOY/OBMBtvWnEdIWGPWGj5fke0yW1ivjtcXQafLdP7VGGJ9vbQWdq3tnfXGdJokekq9XQ05aUTR9y3QIIkMND5hF0gyt9hxQNiiFwIAKHSNfpmB3mKAsRjCEp70SIgEyEBrS71qBkh7P3DXNQNeNAB8exrIDHQkYDIgc22AZZFLlgHWZ7giYOuvimGgygyjEYVkGGCDt+MMHtw4ULsa/kMdSGp3XI52aesAbQUjLFP0g/AEyw8UsN0JERBLEEJamC/ysdsKzLwAUJJFV8261pABuZxtNK26whYdAVMLOBN4mWn2BGr9ioPEHxtI4w1DuPCjMBqaYDPzLWMHzAki4wSZZfHbCv5/hbAUJnfo56EGPN+XBqSaedz2/OA5Qw2oYGm6mFSpYbguSKdxABmQAeZGZB6gIGb6SVeMyBeKwyzPx2Hd/KLkS2rIC058H6TCWZqFkpDgZDJKvpKJTuEwMDneZEVV7qNAheC19hy2gWL38jUmIbD8azvgdkCALvW7W0UCTYgboDKjCzd/t8KUF4BGxDlkMfoiohhRAJte6kiEAZOwtngLqABU40GzX0YdFsGoBEwkBhfApVSrEXYGQ0x2+zGIpUJ0LaBOZzbyemF1sD2sgRollBL0r4MWcm6Iq+83w+gvEDhzRlDa6fgB5EFR3jgj0Nkf3wxZD10mc0E85kLhQlYPc2dD4MuyBU8ZlOWdaAop1H4gK2prEpH3lUzTNJFVb3exi9pabhXyBD9cRaIZMLJ65VXTyZoyJ1OqCuRBOT9zy4Pp8ZULRS4D6JcESV7FLKA5tRVXMRB9MRvobgH2YNU8UxU0ZF9z/pXk5sB5u4JbIL7o515tWxkMgH9P+3rQwCwr6t74ERPjWXjSYcgGx4Brhpjj5XM/1tD+bI5c2FqfDEh3L9lcmmPAdUSQnaWYJ7lZSqmlUKAOzHlY2BGxDLycnmQ5teAUgdZTHd0nllMrbyLYOtrkMsB5EQhGs91VaSpRxGS50eMWJWk6p5GQknBBRbAZIYRjg1Sp2oOjZCpYXpnn5VAI4H/qJzE6SCP4wt5xeVXEt0Yk+WaWzpox5pwymS2sBi0g1hFolLCVOSi7zLyn2KoV7rmIwRzSh2Wwec2Tr8vw+MVmvjafQGt00rfq7TocmIPo2gPugdIcq31rTbWlF2OAMCbvXQbQLfKZdcxm5TP71pSWBJSUWvsFa3S3oAFjQsJXhtDxt/fP1AE9xAg7ng6gEPmM4cwXRmhAts0rK5hWOarhbOGKOVvaraOmLoaklEvLsaxyihql+fOzspjyAP1CZa+HnmTGkJazLULm4E09rgixaatxo25OKLKB70BpBtLznis6lTejbtb66qZjCNciiPniFIpzP48A595YoikaNZyoZLUhpIym3fjyvGQtGL3bu2kHdF3bYrYiqdH6J1oJVHnOhCNo0VIv+s04DbKSL0MJURRo0WgVoLsjoiZYSDpalFa320EcaFI1QQPOauf0qKo5d6uVgG7bnwNtumAu+xqv6hRd3zdV1fR9WwSu+BAlDgLadHRAtE9KDiBwcoIHmKQh/gsG8NCEbFb/Awbm6xSUHfwDBubTS+rAYkkJP8CAcaOFCEiLRz5rwZrh0zgzIlxB4PR9DwNEJWGe2xExGerzw1cKS06U9n0a/9Ck4N37Jhh3Hmw4dwg8S4SM8HCjEnr+niTdexy+FjQBH74Beho/hfLO7z0tgEL/aKPuTavA06XvX+HBzOcY/YpWJepWm+cOIeAGzimXAYmltwryOpUnAgj1B9wx9mtcVSYvsXw9XEWB3tNCuzQEyB5dLySYu1RuXpB9iIHU1QD2orPjDMCED7hj+tiHvcrlWgI0Rw8YIhQXtgxDd82t3Kg8LADamQQvWcfey1SxsR5Ej2zhirXRvW+4OLoFvTvJwpVOIzBDBXYwGuWOJ1y+Xj1lqGADx+hjLMBlLF/rnW+1he+CrYZVGm66Wr10EWklemOadfThcrv4UF5uHL2svdyuNRHOaI6nZHonxZbr/eoDB8HlcnsZ2PKBw4D40wxs/tzo9lkGdnx29if9HAPpn+30B/x33BFqf/bfLvKjED7gB7q9ywchHPaEye7lgxAOfu53P7J8jV/+4HHEL3/yOeD0CFw6Zcl/9vvj3/3sV+H0WP/h8+1vfXz9q59+A3714/eJCebz/z1L/x9nyJVUF0lU2AAAAABJRU5ErkJggg==",
 };
 
-function apiMemberLogo(name: string): string | undefined {
+type MemberLogoSpec = { src: string; scale?: number; bg?: string };
+
+// 官方图标多为内嵌圆角方块图块（四周透明留白，如 Muse/小豆/Cue/GLM）：
+// 圆形头像里直接 object-fit:cover 会露出方块边。scale 按图块占画布比例
+// 放大到填满容器，bg 用图块底色兜住圆角外圈，裁切后是完整圆形。
+const PROVIDER_MEMBER_LOGO_TILE: Record<string, { scale: number; bg: string }> = {
+  muse: { scale: 1.18, bg: "#ffffff" },
+  xiaodou: { scale: 1.18, bg: "#6ba5fc" },
+  cue: { scale: 1.26, bg: "#ffffff" },
+  gemini: { scale: 1.08, bg: "#ffffff" },
+};
+
+function providerMemberLogo(providerId: string): MemberLogoSpec | undefined {
+  const cfg = PROVIDER_LOGOS[providerId];
+  if (!cfg) return undefined;
+  const tile = PROVIDER_MEMBER_LOGO_TILE[providerId];
+  return { src: cfg.src, scale: tile?.scale, bg: tile?.bg };
+}
+
+function apiMemberLogo(name: string): MemberLogoSpec | undefined {
   const n = name.toLowerCase();
-  if (n.includes("groq")) return API_MEMBER_LOGOS.groq;
-  if (n.includes("glm") || n.includes("zhipu") || n.includes("智谱")) return API_MEMBER_LOGOS.glm;
-  if (n.includes("openrouter")) return API_MEMBER_LOGOS.openrouter;
-  if (n.includes("modelscope") || n.includes("魔塔")) return API_MEMBER_LOGOS.modelscope;
-  if (n.includes("cloudflare")) return API_MEMBER_LOGOS.cloudflare;
-  if (n.includes("silicon") || n.includes("硅基")) return API_MEMBER_LOGOS.siliconflow;
-  if (n.includes("xai") || n.includes("grok")) return API_MEMBER_LOGOS.xai;
-  if (n.includes("mistral")) return API_MEMBER_LOGOS.mistral;
-  if (n.includes("minimax")) return API_MEMBER_LOGOS.minimax;
-  if (n.includes("volc") || n.includes("火山") || n.includes("ark")) return API_MEMBER_LOGOS.volcengine;
-  if (n.includes("nvidia") || n.includes("nim")) return API_MEMBER_LOGOS.nvidia;
-  if (n.includes("claude") || n.includes("anthropic")) return API_MEMBER_LOGOS.anthropic;
-  if (n.includes("ollama")) return API_MEMBER_LOGOS.ollama;
-  if (n.includes("gpt") || n.includes("openai") || n.includes("codex")) return API_MEMBER_LOGOS.openai;
-  if (n.includes("gemini")) return PROVIDER_LOGOS.gemini.src;
-  if (n.includes("deepseek")) return PROVIDER_LOGOS.deepseek.src;
-  if (n.includes("kimi") || n.includes("moonshot")) return PROVIDER_LOGOS.kimi.src;
-  if (n.includes("qwen") || n.includes("通义") || n.includes("dashscope")) return PROVIDER_LOGOS.qwen.src;
+  if (n.includes("muse")) return providerMemberLogo("muse");
+  if (n.includes("xiaodou") || n.includes("小豆") || n.includes("doubao") || n.includes("豆包"))
+    return providerMemberLogo("xiaodou");
+  if (n.includes("groq")) return { src: API_MEMBER_LOGOS.groq };
+  if (n.includes("glm") || n.includes("zhipu") || n.includes("智谱"))
+    return { src: API_MEMBER_LOGOS.glm, scale: 1.12, bg: "#2d2d2d" };
+  if (n.includes("openrouter")) return { src: API_MEMBER_LOGOS.openrouter };
+  if (n.includes("modelscope") || n.includes("魔塔")) return { src: API_MEMBER_LOGOS.modelscope };
+  if (n.includes("cloudflare")) return { src: API_MEMBER_LOGOS.cloudflare };
+  if (n.includes("silicon") || n.includes("硅基")) return { src: API_MEMBER_LOGOS.siliconflow };
+  if (n.includes("xai") || n.includes("grok")) return { src: API_MEMBER_LOGOS.xai };
+  if (n.includes("mistral")) return { src: API_MEMBER_LOGOS.mistral };
+  if (n.includes("minimax")) return { src: API_MEMBER_LOGOS.minimax };
+  if (n.includes("volc") || n.includes("火山") || n.includes("ark")) return { src: API_MEMBER_LOGOS.volcengine };
+  if (n.includes("nvidia") || n.includes("nim")) return { src: API_MEMBER_LOGOS.nvidia };
+  if (n.includes("claude") || n.includes("anthropic")) return { src: API_MEMBER_LOGOS.anthropic };
+  if (n.includes("ollama")) return { src: API_MEMBER_LOGOS.ollama };
+  if (n.includes("gpt") || n.includes("openai") || n.includes("codex")) return { src: API_MEMBER_LOGOS.openai };
+  if (n.includes("gemini")) return providerMemberLogo("gemini");
+  if (n.includes("deepseek")) return providerMemberLogo("deepseek");
+  if (n.includes("kimi") || n.includes("moonshot")) return providerMemberLogo("kimi");
+  if (n.includes("qwen") || n.includes("通义") || n.includes("dashscope") || n.includes("百炼") || n.includes("bailian")) return providerMemberLogo("qwen");
   return undefined;
+}
+
+function memberLogoNode(logo: MemberLogoSpec, extraClass: string): string {
+  const bgAttr = logo.bg ? ` style="background:${logo.bg}"` : "";
+  const scaleAttr = logo.scale ? ` style="--logo-scale:${logo.scale}"` : "";
+  return `<div class="avatar has-photo ${escapeHtml(extraClass)}"${bgAttr}><img src="${escapeHtml(logo.src)}" class="avatar-photo is-logo"${scaleAttr} alt="" draggable="false" /></div>`;
 }
 
 function renderMemberAvatarNode(
@@ -5493,19 +5746,49 @@ function renderMemberAvatarNode(
   if (externalKind) {
     const logo = apiMemberLogo(fallbackName);
     if (logo) {
-      return `<div class="avatar has-photo ${escapeHtml(extraClass)}"><img src="${logo}" class="avatar-photo" alt="" draggable="false" /></div>`;
+      return memberLogoNode(logo, extraClass);
     }
     const extCls = externalKind === "openai_api" ? "ext-api" : "ext-cli";
     const badge = externalKind === "openai_api" ? "API" : "CLI";
     return `<div class="avatar ${extCls} ${escapeHtml(extraClass)}">${badge}</div>`;
   }
-  const avUrl = resolveAccountAvatarUrl(acc);
-  if (avUrl) {
-    return `<div class="avatar has-photo ${escapeHtml(extraClass)}"><img src="${escapeHtml(avUrl)}" class="avatar-photo" alt="" draggable="false" /></div>`;
+  if (acc?.avatarUrl) {
+    return `<div class="avatar has-photo ${escapeHtml(extraClass)}"><img src="${escapeHtml(acc.avatarUrl)}" class="avatar-photo" alt="" draggable="false" /></div>`;
+  }
+  // 网页成员没有抓到账号头像时用官方图标（此前只认 avatarUrl，Muse 显示
+  // 邮箱首字母 C、小豆显示别名首字括号）；账号已移除时按名字兜底匹配。
+  const logo =
+    (acc ? providerMemberLogo(acc.providerId) : undefined) ?? apiMemberLogo(fallbackName);
+  if (logo) {
+    return memberLogoNode(logo, extraClass);
   }
   const cls = acc ? acc.providerId : "custom";
-  const initial = Array.from((acc?.alias || fallbackName).trim())[0]?.toUpperCase() || "#";
+  const initial =
+    Array.from((acc?.alias || fallbackName).trim()).find((ch) => /[\p{L}\p{N}]/u.test(ch))?.toUpperCase() ||
+    "#";
   return `<div class="avatar ${cls} ${escapeHtml(extraClass)}">${escapeHtml(initial)}</div>`;
+}
+
+
+// 主页/联系人/群格等 wx 头像统一官方化：账号头像 > 官方 logo > 字母。
+function renderWxAvatarInner(
+  acc: AccountRecord | undefined,
+  fallbackName: string,
+  externalKind?: ExternalAgentKind
+): string {
+  if (acc?.avatarUrl) {
+    return `<img src="${escapeHtml(acc.avatarUrl)}" alt="" class="wx-avatar-img" draggable="false" />`;
+  }
+  const logo =
+    (acc ? providerMemberLogo(acc.providerId) : undefined) ?? apiMemberLogo(fallbackName);
+  if (logo) {
+    const scaleAttr = logo.scale ? ` style="--logo-scale:${logo.scale}"` : "";
+    return `<img src="${escapeHtml(logo.src)}" alt="" class="wx-avatar-img is-logo" draggable="false"${scaleAttr} />`;
+  }
+  const initial =
+    Array.from((acc?.alias || fallbackName).trim()).find((ch) => /[\p{L}\p{N}]/u.test(ch))?.toUpperCase() ||
+    (externalKind === "openai_api" ? "API" : externalKind === "local_cli" ? "CLI" : "#");
+  return `<span>${escapeHtml(initial)}</span>`;
 }
 
 function effectiveSwitchingKey(state: ManagerSnapshot): AccountKey | null {
@@ -5542,15 +5825,6 @@ function renderCategoryIcon(
   }
   const initial = Array.from(cat.label.trim())[0]?.toUpperCase() || "A";
   return `<span class="group-provider-tag">${escapeHtml(initial)}</span>`;
-}
-
-function computeAvatarText(acc: AccountRecord): string {
-  if (acc.autoAlias) {
-    return "@";
-  }
-  const clean = acc.alias.trim();
-  const first = Array.from(clean)[0];
-  return first ? first.toUpperCase() : "#";
 }
 
 function splitQuotaValue(raw: string): { main: string; note: string | null } {
@@ -6565,7 +6839,7 @@ function currentProvider(state: ManagerSnapshot): ProviderInfo {
 
 function renderUpdateModal(): string {
   const res = updateState.result;
-  const curVer = res ? res.currentVersion : "...";
+  const curVer = res ? res.currentVersion : APP_VERSION;
   const hasUpdate = Boolean(res?.hasUpdate);
   const title = hasUpdate
     ? t("发现新版本 v{0}", escapeHtml(res!.latestVersion))
@@ -6583,7 +6857,9 @@ function renderUpdateModal(): string {
         ${res.size ? `<span class="update-size-label">${escapeHtml(formatBytes(res.size))}</span>` : ""}
       </div>
     `
-    : `<div class="modal-desc">${tHtml("正在连接 GitHub Releases 检查版本信息...")}</div>`;
+    : updateState.error
+      ? `<div class="update-version-row"><span class="update-version-pill">${tHtml("当前 v{0}", escapeHtml(curVer))}</span></div>`
+      : `<div class="modal-desc">${tHtml("正在连接 GitHub Releases 检查版本信息...")}</div>`;
 
   let bodyHtml = "";
   if (updateState.checking && !res) {
@@ -6632,7 +6908,10 @@ function renderUpdateModal(): string {
     bodyHtml += `<div class="update-outcome-box">${escapeHtml(tBackend(updateState.outcomeMessage))}</div>`;
   }
   if (updateState.error) {
-    bodyHtml += `<div class="update-error-box">${escapeHtml(tBackend(updateState.error))}</div>`;
+    const humanErr = /403|GitHub API/.test(updateState.error)
+      ? t("暂时连不上 GitHub，没查到最新版本。可以点「去 GitHub 看看」手动确认，或稍后再试。")
+      : tBackend(updateState.error);
+    bodyHtml += `<div class="update-error-box">${escapeHtml(humanErr)}</div>`;
   }
 
   const canInstall = hasUpdate && Boolean(res?.downloadUrl);
@@ -6654,9 +6933,7 @@ function renderUpdateModal(): string {
         updateState.checking ? t("检查中...") : t("重新检查")
       }</button>`;
 
-  const pageBtn = res?.releasePageUrl
-    ? `<button id="update-open-page-btn" class="btn" type="button">${tHtml("发布页")}</button>`
-    : "";
+  const pageBtn = `<button id="update-open-page-btn" class="btn" type="button">${updateState.error ? tHtml("去 GitHub 看看") : tHtml("发布页")}</button>`;
 
   return `
     <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
@@ -8247,7 +8524,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     )
       .map(
         (p) =>
-          `<button class="skill-preset-chip ${bModal.providerPresetDraft === p.presetId ? "active" : ""}" data-brain-preset-id="${escapeHtml(p.presetId)}" type="button" ${saving ? "disabled" : ""}>${escapeHtml(t(p.label))}</button>`
+          `<button class="skill-preset-chip ${bModal.providerPresetDraft === p.presetId ? "active" : ""}" data-brain-preset-id="${escapeHtml(p.presetId)}" type="button" title="${escapeHtml(p.recommend ? t("推荐模型 {0} · {1}", p.model, p.recommend) : "")}" ${saving ? "disabled" : ""}>${p.presetId === "bailian" ? "★ " : ""}${escapeHtml(t(p.label))}</button>`
       )
       .join("");
     const selectableRemoteOrSharedBrains = localBrainCandidates.filter(
@@ -8325,6 +8602,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <input id="brain-model-input" class="modal-input" maxlength="120" placeholder="${tHtml("例如 gpt-4o / claude-sonnet-4 / qwen2.5vl:7b")}" value="${escapeHtml(bModal.modelDraft)}" ${saving ? "disabled" : ""} />
           <button id="brain-fetch-models-btn" class="mini-btn" type="button" ${saving || fetchingModels ? "disabled" : ""}>${fetchingModels ? t("拉取中...") : t("拉取模型")}</button>
         </div>
+        ${(() => { const pr = BRAIN_MODEL_PRESETS.find((x) => x.presetId === bModal.providerPresetDraft); return pr?.recommend ? `<div class="model-recommend-tag">★ ${escapeHtml(t("推荐模型 {0} · {1}", pr.model, pr.recommend))}</div>` : ""; })()}
         ${modelOptionsHtml}
       </div>
       <label class="modal-check-row ext-cap-check">
@@ -8568,13 +8846,85 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       </div>
     `;
   }
+  if (modal.kind === "api-vault") {
+    const vModal = modal;
+    const entries = loadApiVault();
+    const memberKeys = (state.externalAgents ?? []).filter(
+      (e) => e.kind === "openai_api" && e.apiKey.trim()
+    );
+    const entryHtml = (e: ApiVaultEntry) => `
+      <div class="ext-agent-card">
+        <div class="ext-agent-main">
+          ${renderMemberAvatarNode(state, undefined, e.name, "mini", "openai_api")}
+          <div class="ext-agent-meta">
+            <div class="ext-agent-name">${escapeHtml(e.name)}</div>
+            <div class="ext-agent-sub vault-key-text">${escapeHtml(vModal.shownIds[e.id] ? e.key : maskApiKey(e.key))}</div>
+            ${e.note ? `<div class="ext-agent-sub">${escapeHtml(e.note)}</div>` : ""}
+            ${e.baseUrl ? `<div class="ext-agent-sub">${escapeHtml(e.baseUrl)}</div>` : ""}
+          </div>
+        </div>
+        <div class="skill-card-ops">
+          <button class="mini-btn" data-vault-toggle-id="${escapeHtml(e.id)}" type="button">${vModal.shownIds[e.id] ? tHtml("隐藏") : tHtml("查看")}</button>
+          <button class="mini-btn primary-text" data-vault-copy-id="${escapeHtml(e.id)}" type="button">${tHtml("复制")}</button>
+          <button class="mini-btn" data-vault-edit-id="${escapeHtml(e.id)}" type="button">${tHtml("编辑")}</button>
+          <button class="mini-btn danger-text" data-vault-del-id="${escapeHtml(e.id)}" type="button">${tHtml("删除")}</button>
+        </div>
+      </div>`;
+    const memberHtml = memberKeys
+      .filter((e) => !entries.some((v) => v.key === e.apiKey))
+      .map(
+        (e) => `
+      <div class="ext-agent-card">
+        <div class="ext-agent-main">
+          ${renderMemberAvatarNode(state, undefined, e.name, "mini", e.kind)}
+          <div class="ext-agent-meta">
+            <div class="ext-agent-name">${escapeHtml(e.name)}</div>
+            <div class="ext-agent-sub vault-key-text">${escapeHtml(maskApiKey(e.apiKey))} · ${escapeHtml(e.model)}</div>
+          </div>
+        </div>
+        <div class="skill-card-ops">
+          <button class="mini-btn primary-text" data-vault-import-ext-id="${escapeHtml(e.id)}" type="button">${tHtml("存入保险箱")}</button>
+        </div>
+      </div>`
+      )
+      .join("");
+    return `
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
+        <div class="modal-card group-knowledge-modal-card">
+          <div class="modal-title">${tHtml("API 保险箱")}</div>
+          <div class="modal-desc">${tHtml("所有 API Key 放在一起随时查看复制。纯本地保存、不设密码、不会上传；添加成员时可直接选用。")}</div>
+          <div class="ext-agent-list">
+            ${entries.length === 0 ? `<div class="group-picker-empty">${tHtml("保险箱还是空的，在下面添加第一把 Key。")}</div>` : entries.map(entryHtml).join("")}
+          </div>
+          ${memberHtml ? `<div class="skill-presets-label">${tHtml("已添加成员的 Key（未存入）：")}</div><div class="ext-agent-list">${memberHtml}</div>` : ""}
+          <div class="skill-editor-box">
+            <div class="ext-form-head">
+              <span class="skill-editor-title">${vModal.editingId ? t("编辑 Key") : t("添加 Key")}</span>
+            </div>
+            <input id="vault-name-input" class="modal-input" maxlength="40" placeholder="${tHtml("名称（如：百炼 / Groq / 智谱）")}" value="${escapeHtml(vModal.nameDraft)}" />
+            <input id="vault-key-input" class="modal-input" maxlength="512" placeholder="${tHtml("API Key")}" value="${escapeHtml(vModal.keyDraft)}" />
+            <input id="vault-url-input" class="modal-input" maxlength="260" placeholder="${tHtml("Base URL（选填，添加成员时自动带入）")}" value="${escapeHtml(vModal.baseUrlDraft)}" />
+            <input id="vault-note-input" class="modal-input" maxlength="120" placeholder="${tHtml("备注（选填，如：免费额度 100 万，2027-03-18 到期）")}" value="${escapeHtml(vModal.noteDraft)}" />
+            <div class="skill-editor-actions">
+              ${vModal.editingId ? `<button id="vault-cancel-edit-btn" class="mini-btn" type="button">${tHtml("取消编辑")}</button>` : ""}
+              <button id="vault-save-btn" class="mini-btn primary-text" type="button">${vModal.editingId ? t("更新") : t("+ 存入保险箱")}</button>
+            </div>
+          </div>
+          ${vModal.error ? `<div class="update-error-box" role="alert">${escapeHtml(vModal.error)}</div>` : ""}
+          <div class="modal-footer">
+            <button id="modal-cancel-btn" class="btn primary" type="button">${tHtml("完成")}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
   if (modal.kind === "external-agents") {
     const eModal = modal;
     const saving = Boolean(eModal.saving);
     const agents = state.externalAgents ?? [];
     const presetsHtml = EXTERNAL_AGENT_PRESETS.map(
       (p, idx) =>
-        `<button class="skill-preset-chip" data-ext-preset-idx="${idx}" type="button" ${saving ? "disabled" : ""}>+ ${escapeHtml(t(p.label))}</button>`
+        `<button class="skill-preset-chip ${eModal.providerPresetDraft === p.presetId ? "active" : ""}" data-ext-preset-idx="${idx}" type="button" title="${escapeHtml(p.recommend ? t("推荐模型 {0} · {1}", p.model, p.recommend) : "")}" ${saving ? "disabled" : ""}>${p.presetId === "bailian" ? "★" : "+"} ${escapeHtml(t(p.label))}</button>`
     ).join("");
     const listHtml =
       agents.length === 0
@@ -8638,6 +8988,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <input id="ext-agent-model-input" class="modal-input" maxlength="120" placeholder="${tHtml("模型名称（例如 gpt-4o / deepseek-chat / qwen2.5:14b）")}" value="${escapeHtml(eModal.modelDraft)}" ${saving ? "disabled" : ""} />
             <button id="ext-agent-fetch-models-btn" class="mini-btn" type="button" ${saving || fetchingModels ? "disabled" : ""}>${fetchingModels ? t("拉取中...") : t("拉取模型")}</button>
           </div>
+          ${(() => { const pr = EXTERNAL_AGENT_PRESETS.find((x) => x.presetId === eModal.providerPresetDraft); return pr?.recommend ? `<div class="model-recommend-tag">★ ${escapeHtml(t("推荐模型 {0} · {1}", pr.model, pr.recommend))}</div>` : ""; })()}
           ${modelOptionsHtml}
           <div class="ext-caps-row">
             <label class="modal-check-row ext-cap-check">
@@ -8677,6 +9028,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 <button class="mini-btn ${eModal.formKind === "local_cli" ? "primary-text" : ""}" data-ext-kind="local_cli" type="button" ${saving ? "disabled" : ""}>${tHtml("本地 CLI")}</button>
               </div>
             </div>
+            ${(() => { const vault = loadApiVault(); return vault.length > 0 && eModal.formKind === "openai_api" ? `<select id="ext-vault-pick-select" class="modal-input ext-model-select"><option value="">${tHtml("从 API 保险箱选用 Key…")}</option>${vault.map((v) => `<option value="${escapeHtml(v.id)}">${escapeHtml(v.name)} · ${escapeHtml(maskApiKey(v.key))}${v.note ? ` · ${escapeHtml(v.note)}` : ""}</option>`).join("")}</select>` : ""; })()}
             <input id="ext-agent-name-input" class="modal-input" maxlength="40" placeholder="${tHtml("群聊显示名称（如：GPT-4o / Claude-Code / DeepSeek）")}" value="${escapeHtml(eModal.nameDraft)}" ${saving ? "disabled" : ""} />
             ${fieldsHtml}
             <div class="skill-editor-actions">
@@ -9393,7 +9745,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                         (al) => `
                       <div class="dash-alert-item">
                         <div class="dash-alert-info">
-                          <span class="wx-brand-tag">${escapeHtml(al.providerName)}</span>
+                          ${renderMemberAvatarNode(state, al.acc, al.acc.alias, "mini")}<span class="wx-brand-tag">${escapeHtml(al.providerName)}</span>
                           <span class="dash-alert-alias">${escapeHtml(localizeAccountAlias(al.acc.alias))}</span>
                           <span class="dash-alert-msg">${escapeHtml(al.issueText)}</span>
                         </div>
@@ -9469,6 +9821,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                             <tr>
                               <td>
                                 <div class="dash-acc-cell">
+                                  ${renderMemberAvatarNode(state, acc, acc.alias, "mini")}
                                   <span class="wx-brand-tag">${escapeHtml(prov ? localizeProviderShortName(prov) : acc.providerId)}</span>
                                   <span>${escapeHtml(localizeAccountAlias(acc.alias))}</span>
                                 </div>
@@ -9499,6 +9852,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             ${(state.externalAgents ?? []).map((ext) => `
               <div class="dash-alert-item">
                 <div class="dash-alert-info">
+                  ${renderMemberAvatarNode(state, undefined, ext.name, "mini", ext.kind)}
                   <span class="wx-brand-tag">${ext.kind === "openai_api" ? "API" : "CLI"}</span>
                   <span class="dash-alert-alias">${escapeHtml(ext.name || ext.id)}</span>
                   <span class="dash-alert-msg">${escapeHtml(ext.model || ext.baseUrl || "")} · ${tHtml("平台不提供剩余量查询")}</span>
@@ -9695,7 +10049,6 @@ function renderAccountRowHtml(
   const switchingKey = effectiveSwitchingKey(state);
   const switching = isSameKey(switchingKey, acc);
   const active = !switching && isSameKey(state.activeAccount, acc);
-  const avatarText = computeAvatarText(acc);
   const isLoggedOut = acc.authState === "logged_out";
   const pageError = isLoggedOut ? null : findAccountPageError(state, acc);
   const hasPageError = Boolean(pageError);
@@ -9803,15 +10156,7 @@ function renderAccountRowHtml(
     .filter(Boolean)
     .join(" ");
 
-  const avatarClass = [
-    "avatar",
-    acc.autoAlias ? "pending-identity" : acc.providerId,
-  ].join(" ");
-
-  const resolvedAvatarUrl = resolveAccountAvatarUrl(acc);
-  const avatarNodeHtml = resolvedAvatarUrl
-    ? `<div class="avatar has-photo"><img src="${escapeHtml(resolvedAvatarUrl)}" class="avatar-photo" alt="" draggable="false" /></div>`
-    : `<div class="${avatarClass}">${escapeHtml(avatarText)}</div>`;
+  const avatarNodeHtml = renderMemberAvatarNode(state, acc, acc.alias);
 
   const showManualAliasHint =
     !isLoggedOut &&
@@ -10103,8 +10448,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
         <div class="wx-chat-row wx-mob-chat-row ${active ? "active" : ""} ${pinned ? "pinned" : ""} ${switching ? "switching" : ""} ${presence.state === "limited" ? "is-limited" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}">
           <div class="wx-chat-avatar ${isAlertSub ? "warn" : ""}">
             ${(() => {
-              const av = resolveAccountAvatarUrl(acc);
-              return av ? `<img src="${escapeHtml(av)}" alt="" class="wx-avatar-img" draggable="false" />` : `<span>${escapeHtml(computeAvatarText(acc))}</span>`;
+              return renderWxAvatarInner(acc, acc.alias);
             })()}
             <span class="wx-micro-badge">${renderProviderLogo(prov, "wx-micro-logo")}</span>
             ${unread > 0 ? renderUnreadBadgeHtml(unread) : renderPresencePip(presence)}
@@ -10170,7 +10514,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
       html: `
         <div class="wx-chat-row wx-mob-chat-row ${pinned ? "pinned" : ""}" data-mobile-ext-chat-id="${escapeHtml(ext.id)}" data-chat-entry-id="${escapeHtml(id)}" data-chat-pinned="${pinned ? "1" : "0"}">
           <div class="wx-chat-avatar wx-ext-avatar">
-            <span>${escapeHtml(Array.from(ext.name.trim())[0] || "A")}</span>
+            ${renderWxAvatarInner(undefined, ext.name, ext.kind)}
             ${unread > 0 ? renderUnreadBadgeHtml(unread) : `<span class="wx-presence-dot online" title="${tHtml("在线可用")}"></span>`}
           </div>
           <div class="wx-chat-body">
@@ -10575,14 +10919,6 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             </span>
             <span class="me-cell-arrow">›</span>
           </button>
-          <button id="check-update-mobile-btn" class="me-cell" type="button">
-            <span class="me-cell-icon">${ICON_REFRESH}</span>
-            <span class="me-cell-main">
-              <span class="me-cell-label">${tHtml("检查更新")}</span>
-              <span class="me-cell-sub">${tHtml("当前版本")} ${APP_VERSION}</span>
-            </span>
-            <span class="me-cell-arrow">›</span>
-          </button>
           <button id="open-brain-mobile-btn" class="me-cell" type="button">
             <span class="me-cell-icon">${ICON_BRAIN}</span>
             <span class="me-cell-main">
@@ -10603,6 +10939,15 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
               <span class="me-cell-sub">${tHtml("OpenAI 兼容接口成员管理")}</span>
             </span>
             <span class="me-cell-val">${extCount}</span>
+            <span class="me-cell-arrow">›</span>
+          </button>
+          <button id="open-api-vault-btn" class="me-cell" type="button">
+            <span class="me-cell-icon">${ICON_BRAIN}</span>
+            <span class="me-cell-main">
+              <span class="me-cell-label">${tHtml("API 保险箱")}</span>
+              <span class="me-cell-sub">${tHtml("所有 API Key 一处查看复制 · 纯本地")}</span>
+            </span>
+            <span class="me-cell-val">${loadApiVault().length}</span>
             <span class="me-cell-arrow">›</span>
           </button>
           <button id="create-group-btn" class="me-cell" type="button">
@@ -10652,6 +10997,7 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             <span class="me-cell-icon">${ICON_UPDATE}</span>
             <span class="me-cell-main">
               <span class="me-cell-label">${tHtml("检查更新")}</span>
+              <span class="me-cell-sub">${tHtml("当前版本")} ${APP_VERSION}</span>
             </span>
             ${hasUpdate ? `<span class="me-update-badge">v${escapeHtml(updateState.result!.latestVersion)}</span>` : ""}
             <span class="me-cell-arrow">›</span>
@@ -13194,7 +13540,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
               const label = hasDuplicate
                 ? `[${meta.providerShort}] ${meta.alias} (${m.uuid.slice(0, 6)})`
                 : `[${meta.providerShort}] ${meta.alias}`;
-              return `<button class="workflow-commander-chip ${selected ? "active" : ""}" data-commander-provider="${escapeHtml(m.providerId)}" data-commander-uuid="${escapeHtml(m.uuid)}" type="button" title="${tHtml("选为指挥官")}">${selected ? "★ " : ""}${escapeHtml(label)}</button>`;
+              return `<button class="workflow-commander-chip ${selected ? "active" : ""}" data-commander-provider="${escapeHtml(m.providerId)}" data-commander-uuid="${escapeHtml(m.uuid)}" type="button" title="${tHtml("选为指挥官")}">${renderMemberAvatarNode(state, meta.acc, meta.alias, "mini", meta.ext?.kind)}<span>${selected ? "★ " : ""}${escapeHtml(label)}</span></button>`;
             })
             .join("")}
         </div>`
@@ -13376,7 +13722,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
             : `
         ${(() => { if (groupControlsGroupId !== activeGroup.id) { groupControlsGroupId = activeGroup.id; groupControlsOpen = true; } return ""; })()}
         <button id="group-controls-toggle-btn" class="group-controls-toggle ${groupControlsOpen ? "is-open" : ""}" type="button" aria-expanded="${groupControlsOpen}" title="${tHtml(groupControlsOpen ? "收起选项" : "展开选项")}"><span class="group-controls-chevron"></span></button>
-        <div class="group-controls-wrap ${groupControlsOpen ? "is-open" : "is-closed"}">
+        <div class="group-controls-wrap ${groupControlsOpen ? "is-open" : "is-closed"}" ${groupControlsOpen ? "" : "inert aria-hidden=\"true\""}>
         <div class="group-workflow-bar">
           ${renderWorkflowModePicker(workflowMode)}
           ${commanderSelectHtml}
@@ -16770,9 +17116,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector("#open-backup-mobile-btn")?.addEventListener("click", () => {
     void openSyncModal("file");
   });
-  document.querySelector("#check-update-mobile-btn")?.addEventListener("click", () => {
-    void checkForUpdate(true);
-  });
 
   document.querySelector("#sync-account-picker-toggle")?.addEventListener("click", () => {
     if (modal.kind !== "sync") return;
@@ -19314,8 +19657,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   });
 
   document.querySelector("#update-open-page-btn")?.addEventListener("click", async () => {
-    const pageUrl = updateState.result?.releasePageUrl;
-    if (!pageUrl) return;
+    const pageUrl = updateState.result?.releasePageUrl || UPDATE_RELEASES_URL;
     try {
       await invoke("open_external_url", { url: pageUrl });
     } catch (err) {
@@ -20870,6 +21212,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       });
     });
 
+  attachModelSuggest(
+    document.querySelector<HTMLInputElement>("#brain-model-input"),
+    () =>
+      modal.kind === "brain"
+        ? [...modal.fetchedModels, ...builtinModelsFor(modal.providerPresetDraft, modal.baseUrlDraft), ...BRAIN_MODEL_PRESETS.map((x) => x.model).filter(Boolean)]
+        : [],
+    (picked) => { if (modal.kind === "brain") modal.modelDraft = picked; }
+  );
   document.querySelector("#brain-fetch-models-btn")?.addEventListener("click", async () => {
     const cur = modal;
     if (cur.kind !== "brain" || cur.saving || cur.fetchingModels) return;
@@ -20883,8 +21233,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       });
       if (modal === cur) {
         cur.fetchedModels = models;
-        if (!cur.modelDraft.trim() && models.length > 0) {
-          cur.modelDraft = models[0];
+        if (models.length > 0 && (!cur.modelDraft.trim() || !models.includes(cur.modelDraft.trim()))) {
+          const presetModel =
+            BRAIN_MODEL_PRESETS.find((x) => x.presetId === cur.providerPresetDraft)?.model ?? "";
+          cur.modelDraft = pickRecommendedModel(models, presetModel);
         }
       }
     } catch (err) {
@@ -21037,8 +21389,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       });
       if (modal === cur) {
         cur.fetchedModels = models;
-        if (!cur.modelDraft.trim() && models.length > 0) {
-          cur.modelDraft = models[0];
+        if (models.length > 0 && (!cur.modelDraft.trim() || !models.includes(cur.modelDraft.trim()))) {
+          const presetModel =
+            EXTERNAL_AGENT_PRESETS.find((x) => x.presetId === cur.providerPresetDraft)?.model ?? "";
+          cur.modelDraft = pickRecommendedModel(models, presetModel);
         }
       }
     } catch (err) {
@@ -21085,6 +21439,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     }
   });
 
+  attachModelSuggest(
+    document.querySelector<HTMLInputElement>("#ext-agent-model-input"),
+    () =>
+      modal.kind === "external-agents"
+        ? [...modal.fetchedModels, ...builtinModelsFor(modal.providerPresetDraft, modal.baseUrlDraft), ...EXTERNAL_AGENT_PRESETS.map((x) => x.model).filter(Boolean)]
+        : [],
+    (picked) => { if (modal.kind === "external-agents") modal.modelDraft = picked; }
+  );
   document.querySelector<HTMLInputElement>("#ext-agent-vision-checkbox")?.addEventListener("change", (ev) => {
     if (modal.kind !== "external-agents") return;
     modal.supportsVisionDraft = (ev.currentTarget as HTMLInputElement).checked;
@@ -21909,6 +22271,133 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector("#group-note-btn")?.addEventListener("click", () => {
     if (modal.kind !== "none") return;
     void setModal({ kind: "note-picker", target: "group", query: "" });
+  });
+  document.querySelector("#open-api-vault-btn")?.addEventListener("click", () => {
+    void setModal({
+      kind: "api-vault",
+      editingId: null,
+      nameDraft: "",
+      keyDraft: "",
+      noteDraft: "",
+      baseUrlDraft: "",
+      shownIds: {},
+    });
+  });
+  document
+    .querySelectorAll<HTMLInputElement>("#vault-name-input, #vault-key-input, #vault-url-input, #vault-note-input")
+    .forEach((inp) => {
+      inp.addEventListener("input", () => {
+        if (modal.kind !== "api-vault") return;
+        if (inp.id === "vault-name-input") modal.nameDraft = inp.value;
+        else if (inp.id === "vault-key-input") modal.keyDraft = inp.value;
+        else if (inp.id === "vault-url-input") modal.baseUrlDraft = inp.value;
+        else if (inp.id === "vault-note-input") modal.noteDraft = inp.value;
+      });
+    });
+  document.querySelector("#vault-save-btn")?.addEventListener("click", () => {
+    const cur = modal;
+    if (cur.kind !== "api-vault") return;
+    const name = cur.nameDraft.trim();
+    const key = cur.keyDraft.trim();
+    if (!name || !key) {
+      cur.error = t("名称和 API Key 都要填");
+      render();
+      return;
+    }
+    const entries = loadApiVault();
+    if (cur.editingId) {
+      const idx = entries.findIndex((e) => e.id === cur.editingId);
+      if (idx >= 0) {
+        entries[idx] = { ...entries[idx], name, key, note: cur.noteDraft.trim(), baseUrl: cur.baseUrlDraft.trim() };
+      }
+    } else {
+      entries.unshift({
+        id: `vault-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        name,
+        key,
+        note: cur.noteDraft.trim(),
+        baseUrl: cur.baseUrlDraft.trim(),
+        createdAtMs: Date.now(),
+      });
+    }
+    saveApiVault(entries);
+    cur.editingId = null;
+    cur.nameDraft = "";
+    cur.keyDraft = "";
+    cur.noteDraft = "";
+    cur.baseUrlDraft = "";
+    cur.error = undefined;
+    showInlineNotice(t("已存入 API 保险箱"));
+    render();
+  });
+  document.querySelector("#vault-cancel-edit-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "api-vault") return;
+    modal.editingId = null;
+    modal.nameDraft = "";
+    modal.keyDraft = "";
+    modal.noteDraft = "";
+    modal.baseUrlDraft = "";
+    render();
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-vault-toggle-id]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "api-vault") return;
+      const id = btn.dataset.vaultToggleId ?? "";
+      modal.shownIds = { ...modal.shownIds, [id]: !modal.shownIds[id] };
+      render();
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-vault-copy-id]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const entry = loadApiVault().find((e) => e.id === btn.dataset.vaultCopyId);
+      if (entry) void copyTextWithFlash(entry.key, btn);
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-vault-edit-id]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "api-vault") return;
+      const entry = loadApiVault().find((e) => e.id === btn.dataset.vaultEditId);
+      if (!entry) return;
+      modal.editingId = entry.id;
+      modal.nameDraft = entry.name;
+      modal.keyDraft = entry.key;
+      modal.noteDraft = entry.note;
+      modal.baseUrlDraft = entry.baseUrl;
+      render();
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-vault-del-id]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      saveApiVault(loadApiVault().filter((e) => e.id !== btn.dataset.vaultDelId));
+      render();
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-vault-import-ext-id]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const ext = (state.externalAgents ?? []).find((e) => e.id === btn.dataset.vaultImportExtId);
+      if (!ext || !ext.apiKey.trim()) return;
+      const entries = loadApiVault();
+      entries.unshift({
+        id: `vault-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        name: ext.name,
+        key: ext.apiKey,
+        note: ext.model ? t("模型 {0}", ext.model) : "",
+        baseUrl: ext.baseUrl,
+        createdAtMs: Date.now(),
+      });
+      saveApiVault(entries);
+      showInlineNotice(t("已存入 API 保险箱"));
+      render();
+    });
+  });
+  document.querySelector<HTMLSelectElement>("#ext-vault-pick-select")?.addEventListener("change", (ev) => {
+    if (modal.kind !== "external-agents") return;
+    const entry = loadApiVault().find((e) => e.id === (ev.currentTarget as HTMLSelectElement).value);
+    if (!entry) return;
+    modal.apiKeyDraft = entry.key;
+    if (entry.baseUrl) modal.baseUrlDraft = entry.baseUrl;
+    if (!modal.nameDraft.trim()) modal.nameDraft = entry.name;
+    render();
   });
   document.querySelector("#open-notes-mobile-btn")?.addEventListener("click", () => {
     if (modal.kind !== "none") return;
@@ -22830,14 +23319,14 @@ async function bootstrap(): Promise<void> {
       const shouldAddUnread =
         p.kind === "group"
           ? !(isFocused && viewingSameGroup)
-          : p.kind === "direct"
+          : p.kind === "direct" || p.kind === "alert"
             ? !(isFocused && viewingSameDirect)
             : false;
       if (shouldAddUnread) {
         if (p.kind === "group" && p.groupId) {
           incrementUnreadForTarget(unreadKeyForGroup(p.groupId));
           rerenderPreservingScroll();
-        } else if (p.kind === "direct" && p.providerId && p.accountUuid) {
+        } else if ((p.kind === "direct" || p.kind === "alert") && p.providerId && p.accountUuid) {
           incrementUnreadForTarget(unreadKeyForAccount(p.providerId, p.accountUuid));
           rerenderPreservingScroll();
         }
