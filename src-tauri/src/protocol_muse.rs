@@ -4108,22 +4108,11 @@ fn extract_current_turn_history_bubbles(
 }
 
 fn muse_is_pure_link(text: &str) -> bool {
-  let t = text.trim();
-  (t.starts_with("https://") || t.starts_with("http://"))
-    && !t.chars().any(char::is_whitespace)
+  crate::reply_capture::is_pure_link(text)
 }
 
-/// needle 是否已被 haystack 覆盖。纯链接只认整段相等：第一条里提到链接、
-/// 第二条单独发同一链接时，第二条不能被当成重复丢掉。
 fn muse_text_covered_by(haystack: &str, needle: &str) -> bool {
-  let n = needle.trim();
-  if n.is_empty() {
-    return true;
-  }
-  if haystack.split("\n\n").any(|p| p.trim() == n) {
-    return true;
-  }
-  !muse_is_pure_link(n) && haystack.contains(n)
+  crate::reply_capture::text_covered_by(&[haystack.to_string()], needle)
 }
 
 /// 把历史回拉的本轮气泡合并进已流式文本。返回 (合并文本, 是否有增长)。
@@ -6022,6 +6011,42 @@ pub async fn fetch_group_history_bubbles(
     ),
     Ok((st, _)) => ProtocolOutcome::FallbackWebView(format!("同步 Muse 群聊历史失败 (HTTP {st})，请稍后点「同步回复」重试")),
     Err(err) => ProtocolOutcome::FallbackWebView(format!("同步 Muse 群聊历史失败：{err}，请稍后点「同步回复」重试")),
+  }
+}
+
+
+/// 单聊历史回拉：主会话（无 session_id）最近一轮 assistant 气泡。
+/// 主动推送/官方端回复不在本地单聊记录里，打开单聊时靠它补入；
+/// hint 传本地最后一条 assistant 文本做锚定，判新去重走通用核。
+/// Muse 历史无可靠气泡时间戳，时间戳记 0。
+pub async fn fetch_direct_history_bubbles(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  reply_text_hint: &str,
+) -> ProtocolOutcome<Vec<(Option<String>, String, u64)>> {
+  if cookie_header.trim().is_empty() {
+    return ProtocolOutcome::NeedsAuth("缺少 Muse 登录 Cookie".to_string());
+  }
+  let client = match build_protocol_http_client(proxy_url, 25) {
+    Ok(c) => c,
+    Err(e) => return ProtocolOutcome::FallbackWebView(e),
+  };
+  let mut conn = match connect_muse_noise(&client, proxy_url, cookie_header).await {
+    ProtocolOutcome::Ok(c) => c,
+    ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
+    ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
+    ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
+  };
+  let history_path = muse_history_path(None);
+  match conn.unary_json(SERVICE_DAEMON, "GET", &history_path, &[], Duration::from_secs(10)).await {
+    Ok((st, val)) if (200..300).contains(&st) => ProtocolOutcome::Ok(
+      extract_current_turn_history_bubbles(&val, "", &HashSet::new(), reply_text_hint)
+        .into_iter()
+        .map(|(id, t)| (id, t, 0))
+        .collect(),
+    ),
+    Ok((st, _)) => ProtocolOutcome::FallbackWebView(format!("同步 Muse 单聊历史失败 (HTTP {st})")),
+    Err(err) => ProtocolOutcome::FallbackWebView(format!("同步 Muse 单聊历史失败：{err}")),
   }
 }
 

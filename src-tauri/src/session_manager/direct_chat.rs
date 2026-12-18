@@ -10,6 +10,281 @@ impl SessionManager {
         && acc.lightweight_chat)
   }
 
+  /// 单聊历史同步入口（通用）：打开单聊/静默同步时触发，把主动
+  /// 推送、官方端产生的回复补进本地单聊记录并提醒。按能力注册表
+  /// 分发：direct_history_sync 成员回拉协议历史，Cue 走已有
+  /// Listener 同步，Dot 靠 Receipt watcher、Hark 无历史接口跳过。
+  /// 同账号 20s 冷却 + 在途去重，反复进出单聊不打爆接口。
+  pub(super) fn spawn_direct_history_sync(self: &Arc<Self>, app: &AppHandle, key: AccountKey) {
+    let caps = key.provider_id.capabilities();
+    if !caps.direct_history_sync && caps.history_pullback != HistoryPullback::Listener {
+      return;
+    }
+    fn registry() -> &'static std::sync::Mutex<HashMap<String, (u64, bool)>> {
+      static REG: std::sync::OnceLock<std::sync::Mutex<HashMap<String, (u64, bool)>>> =
+        std::sync::OnceLock::new();
+      REG.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+    }
+    let reg_key = format!("{}:{}", key.provider_id.as_str(), key.uuid);
+    {
+      let Ok(mut map) = registry().lock() else { return };
+      let now = now_ms();
+      if let Some((last, running)) = map.get(&reg_key) {
+        if *running || now.saturating_sub(*last) < 20_000 {
+          return;
+        }
+      }
+      map.insert(reg_key.clone(), (now, true));
+    }
+    let mgr = Arc::clone(self);
+    let app_h = app.clone();
+    tauri::async_runtime::spawn(async move {
+      mgr.sync_direct_history(&app_h, &key).await;
+      if let Ok(mut map) = registry().lock() {
+        if let Some(entry) = map.get_mut(&reg_key) {
+          entry.1 = false;
+        }
+      }
+    });
+  }
+
+  async fn sync_direct_history(self: &Arc<Self>, app: &AppHandle, key: &AccountKey) {
+    if key.provider_id.capabilities().history_pullback == HistoryPullback::Listener {
+      self.sync_cue_direct_messages(app, &key.uuid).await;
+      return;
+    }
+    if !key.provider_id.capabilities().direct_history_sync {
+      return;
+    }
+    // 本轮单聊正在发送/流式时不回拉，避免与流式回复重复入账；
+    // 本轮结束后的下一次打开/静默同步会补齐。
+    let has_inflight = self
+      .direct_inflight_cancels
+      .lock()
+      .map(|m| m.keys().any(|(p, u, _)| p == &key.provider_id && u == &key.uuid))
+      .unwrap_or(false);
+    if has_inflight {
+      return;
+    }
+    let (proxy_url, alias, existing_texts, existing_ids, last_local_ms, hint, exclude_convs) = {
+      let locked = self.inner.lock().await;
+      let Some(acc) = locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+      else {
+        return;
+      };
+      if acc.auth_state != AuthState::Authenticated {
+        return;
+      }
+      let Ok(proxy) = Self::resolve_account_effective_proxy(&locked.store, acc) else {
+        return;
+      };
+      let chat = locked.store.cue_direct_chats.iter().find(|c| {
+        c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id
+          && c.account_uuid == key.uuid
+      });
+      let mut texts = Vec::new();
+      let mut ids = HashSet::new();
+      let mut last_ms = 0u64;
+      let mut hint = String::new();
+      if let Some(chat) = chat {
+        for m in chat
+          .messages
+          .iter()
+          .chain(chat.archived_topics.iter().flat_map(|t| t.messages.iter()))
+        {
+          if let Some(rid) = &m.remote_id {
+            ids.insert(rid.clone());
+          }
+          if m.role == "assistant" && !m.content.trim().is_empty() {
+            texts.push(m.content.clone());
+            hint = m.content.clone();
+          }
+        }
+        last_ms = chat
+          .messages
+          .iter()
+          .map(|m| m.created_at_ms)
+          .max()
+          .unwrap_or(0);
+      }
+      // 群聊专属会话 id 排除清单：群消息绝不串进单聊（隔离规矩）。
+      let exclude: Vec<String> = locked
+        .store
+        .group_chats
+        .iter()
+        .flat_map(|g| g.thread_bindings.iter())
+        .filter(|b| base_account_key(&b.member) == *key)
+        .filter_map(|b| {
+          crate::protocol_xiaodou::parse_xiaodou_thread_url(&b.thread_url)
+            .map(|(cid, _)| cid)
+        })
+        .collect();
+      (proxy, acc.alias.clone(), texts, ids, last_ms, hint, exclude)
+    };
+    let cookie_header = self
+      .read_protocol_cookie_header_for_key(app, key)
+      .await
+      .unwrap_or_default();
+    if cookie_header.trim().is_empty() {
+      return;
+    }
+    // 时间窗：本地最后一条往前 48h（推送后又聊过也补得回），
+    // 本地为空时只看最近 48h，防把远古历史整段灌进单聊。
+    let anchor_ms = if last_local_ms > 0 { last_local_ms } else { now_ms() };
+    let since_sec = ((anchor_ms / 1000) as i64).saturating_sub(48 * 3600);
+    let outcome = match key.provider_id.capabilities().protocol_kind() {
+      Some(ProtocolKind::Muse) => {
+        crate::protocol_muse::fetch_direct_history_bubbles(
+          proxy_url.as_ref(),
+          &cookie_header,
+          &hint,
+        )
+        .await
+      }
+      Some(ProtocolKind::Xiaodou) => {
+        crate::protocol_xiaodou::fetch_direct_history_bubbles(
+          proxy_url.as_ref(),
+          &cookie_header,
+          &exclude_convs,
+          since_sec,
+        )
+        .await
+      }
+      _ => return,
+    };
+    let bubbles = match outcome {
+      crate::protocol_client::ProtocolOutcome::Ok(b) => b,
+      _ => return,
+    };
+    let mut fresh = crate::reply_capture::direct_sync_new_bubbles(
+      &existing_texts,
+      &existing_ids,
+      last_local_ms,
+      &bubbles,
+    );
+    if fresh.len() > 20 {
+      fresh = fresh.split_off(fresh.len() - 20);
+    }
+    if fresh.is_empty() {
+      return;
+    }
+    let mut cleaned = Vec::new();
+    for (rid, text, ms) in fresh {
+      let (clean, _media) = self
+        .process_reply_text_and_media(
+          text,
+          Vec::new(),
+          &key.provider_id,
+          proxy_url.as_ref(),
+          &cookie_header,
+        )
+        .await;
+      if !clean.trim().is_empty() {
+        cleaned.push((rid, clean, ms));
+      }
+    }
+    if cleaned.is_empty() {
+      return;
+    }
+    let notify_preview = cleaned.last().map(|(_, t, _)| {
+      Self::format_notification_preview(t, false, self.ui_english.load(Ordering::Relaxed))
+    });
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      let pos = locked
+        .store
+        .cue_direct_chats
+        .iter()
+        .position(|c| {
+          c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id
+            && c.account_uuid == key.uuid
+        })
+        .unwrap_or_else(|| {
+          locked.store.cue_direct_chats.push(CueDirectChatRecord {
+            provider_id: Some(key.provider_id.clone()),
+            account_uuid: key.uuid.clone(),
+            thread_url: None,
+            last_remote_event_id: None,
+            active_topic_id: None,
+            active_topic_title: None,
+            archived_topics: Vec::new(),
+            messages: Vec::new(),
+          });
+          locked.store.cue_direct_chats.len() - 1
+        });
+      let chat = &mut locked.store.cue_direct_chats[pos];
+      let mut mutated = false;
+      for (rid, clean, ms) in cleaned {
+        let suffix = rid.clone().unwrap_or_else(|| {
+          use std::hash::{Hash, Hasher};
+          let mut h = std::collections::hash_map::DefaultHasher::new();
+          clean.hash(&mut h);
+          ms.hash(&mut h);
+          format!("{:x}", h.finish())
+        });
+        let msg_id = format!(
+          "direct-sync-{}-{}-{suffix}",
+          key.provider_id.as_str(),
+          key.uuid
+        );
+        if chat.messages.iter().any(|m| m.id == msg_id) {
+          continue;
+        }
+        chat.messages.push(GroupChatMessage {
+          id: msg_id,
+          role: "assistant".to_string(),
+          sender: Some(key.clone()),
+          sender_name: alias.clone(),
+          content: clean,
+          created_at_ms: if ms > 0 { ms } else { now_ms() },
+          status: GroupReplyStatus::Done,
+          targets: Vec::new(),
+          error: None,
+          stage_label: None,
+          hop_depth: 0,
+          auto_routed_channel: None,
+          media: Vec::new(),
+          pending_approval: None,
+          remote_id: rid,
+          note_actions: Vec::new(),
+          reply_to_id: None,
+          task: None,
+        });
+        mutated = true;
+      }
+      if !mutated {
+        return;
+      }
+      chat.messages.sort_by_key(|m| m.created_at_ms);
+      if locked.persist().is_err() {
+        return;
+      }
+      self.mark_store_dirty();
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    if let Some(preview) = notify_preview {
+      let label = resolve_provider(&key.provider_id)
+        .map(|s| s.info.short_name)
+        .unwrap_or_else(|| key.provider_id.as_str().to_string());
+      self
+        .notify_ai_reply(
+          app,
+          "direct",
+          format!("{label} · {alias}"),
+          preview,
+          Some(key.provider_id.as_str().to_string()),
+          Some(key.uuid.clone()),
+          None,
+        )
+        .await;
+    }
+  }
+
   pub(super) async fn read_protocol_cookie_header_for_key(
     &self,
     app: &AppHandle,
@@ -1587,7 +1862,9 @@ impl SessionManager {
       let outcome_opt = tokio::select! {
         _ = &mut cancel_rx => None,
         res = async {
-          let initial_outcome = if key.provider_id.is_hark() {
+          // 协议分发按能力注册表穷尽 match，绝不 else 默认某成员。
+          let initial_outcome = match key.provider_id.capabilities().protocol_kind() {
+            Some(ProtocolKind::Hark) => {
             let hark_prompt = context_prompt.as_deref().unwrap_or(&content);
             crate::protocol_hark::send_and_poll_reply(
               proxy_url.as_ref(),
@@ -1600,7 +1877,8 @@ impl SessionManager {
               None,
             )
             .await
-          } else if key.provider_id.is_muse() {
+            }
+            Some(ProtocolKind::Muse) => {
             let prompt_to_send = context_prompt.as_deref().unwrap_or(&content);
             mgr
               .send_muse_protocol_with_tracking(
@@ -1614,7 +1892,8 @@ impl SessionManager {
                 None,
               )
               .await
-          } else if key.provider_id.is_xiaodou() {
+            }
+            Some(ProtocolKind::Xiaodou) => {
             let clear_ctx = {
               let mut locked = mgr.inner.lock().await;
               locked.xiaodou_pending_clear.remove(&key)
@@ -1631,7 +1910,8 @@ impl SessionManager {
               None,
             )
             .await
-          } else if key.provider_id.is_dot() {
+            }
+            Some(ProtocolKind::Dot) => {
             let dot_prompt = context_prompt.as_deref().unwrap_or(&content);
             match crate::protocol_dot::send_and_stream_reply_with_meta(
               &dot_profile_dir,
@@ -1665,7 +1945,8 @@ impl SessionManager {
                 approval,
               },
             }
-          } else {
+            }
+            Some(ProtocolKind::Cue) => {
             let cue_prompt = context_prompt.as_deref().unwrap_or(&content);
             match crate::protocol_cue::send_and_stream_reply_with_meta(
               proxy_url.as_ref(),
@@ -1699,6 +1980,10 @@ impl SessionManager {
                 approval,
               },
             }
+            }
+            None => crate::protocol_client::ProtocolOutcome::FallbackWebView(
+              "该成员不是原生协议成员".to_string(),
+            ),
           };
           auto_resolve_protocol_approvals(
             &key.provider_id,
@@ -2653,6 +2938,25 @@ impl SessionManager {
       match outcome_opt.unwrap() {
         crate::protocol_client::ProtocolOutcome::Ok(reply) => {
           let final_text = merge_protocol_reply_text(&base_text, &reply.text);
+          // 空回复统一守卫（单聊同样适用）：不许空 Done。
+          if crate::reply_capture::is_empty_reply(&final_text, reply.media.len()) {
+            mgr
+              .update_direct_reply(
+                &app_handle,
+                &key.provider_id,
+                &key.uuid,
+                &mid,
+                GroupReplyStatus::Error,
+                Some(String::new()),
+                Some(Some("这轮没有返回可显示的回复，请重试。".to_string())),
+                None,
+                reply.thread_url,
+                Some(None),
+                true,
+              )
+              .await;
+            return;
+          }
           let media = if reply.media.is_empty() {
             None
           } else {

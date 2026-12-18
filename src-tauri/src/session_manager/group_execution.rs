@@ -22,70 +22,25 @@ pub(super) fn usage_limit_notice(member_label: &str, kind: &str, detail: &str) -
   }
 }
 
+// 气泡合并/去重/拆分统一走 crate::reply_capture（所有成员类型共用），
+// 这里只保留旧名转发，避免调用点散落成员特判。
 fn protocol_is_pure_link(text: &str) -> bool {
-  let t = text.trim();
-  (t.starts_with("https://") || t.starts_with("http://")) && !t.chars().any(char::is_whitespace)
+  crate::reply_capture::is_pure_link(text)
 }
 
-/// 纯链接只认整段相等去重：第一气泡提到链接、第二气泡单独发同一链接时保留。
 fn protocol_text_covered_by(existing: &[String], needle: &str) -> bool {
-  let n = needle.trim();
-  if n.is_empty() { return true; }
-  if existing.iter().any(|e| e.split("\n\n").any(|para| para.trim() == n)) {
-    return true;
-  }
-  !protocol_is_pure_link(n) && existing.iter().any(|e| e.contains(n))
+  crate::reply_capture::text_covered_by(existing, needle)
 }
 
-/// 从历史回拉气泡里挑出本地还没有的新气泡：id+文本去重，
-/// 累计型气泡只补未覆盖段落，纯链接放宽（见上）。
 pub(super) fn protocol_followup_new_bubbles(
   existing: &[String],
   bubbles: &[(Option<String>, String)],
 ) -> Vec<(Option<String>, String)> {
-  let mut seen_id_text: HashSet<String> = HashSet::new();
-  let mut known: Vec<String> = existing.to_vec();
-  let mut out = Vec::new();
-  for (id, raw) in bubbles {
-    let text = raw.trim().to_string();
-    if text.is_empty() { continue; }
-    if let Some(mid) = id {
-      if !seen_id_text.insert(format!("{mid}\u{1}{text}")) { continue; }
-    }
-    // 有 id 的气泡只与本地原有文本比对：不同 id 的同文本气泡（如两次
-    // 单独发同一链接）是两条真气泡，不能被先补入的那条吞掉；
-    // 无 id 时才与已补入文本去重。
-    let covered_base: &[String] = if id.is_some() { existing } else { &known };
-    if protocol_text_covered_by(covered_base, &text) { continue; }
-    // 部分覆盖（累计气泡）：只补未覆盖的段落。
-    let paras: Vec<&str> = text.split("\n\n").map(str::trim).filter(|p| !p.is_empty()).collect();
-    let fresh: Vec<&str> = paras.iter().copied()
-      .filter(|para| !protocol_text_covered_by(covered_base, para)).collect();
-    if fresh.is_empty() { continue; }
-    let emit = if fresh.len() == paras.len() { text.clone() } else { fresh.join("\n\n") };
-    known.push(emit.clone());
-    out.push((id.clone(), emit));
-  }
-  out
+  crate::reply_capture::followup_new_bubbles(existing, bubbles)
 }
 
-/// Muse 两气泡在 Done 前被合并成一段（「在\n\nhttps://…」）时，
-/// 非指挥官一行折叠只露第一条、链接像丢了一样。尾部纯链接段拆出来
-/// 作为独立 reply_to 气泡显示；返回 (首段, 链接段)。
 fn split_trailing_pure_link_bubble(text: &str) -> Option<(String, String)> {
-  let paras: Vec<&str> = text
-    .split("\n\n")
-    .map(str::trim)
-    .filter(|p| !p.is_empty())
-    .collect();
-  if paras.len() < 2 {
-    return None;
-  }
-  let last = paras[paras.len() - 1];
-  if !protocol_is_pure_link(last) {
-    return None;
-  }
-  Some((paras[..paras.len() - 1].join("\n\n"), last.to_string()))
+  crate::reply_capture::split_trailing_pure_link_bubble(text)
 }
 
 /// 仅 context 上限才自动新开对话续答一次；额度/限流/图片等一律不重试。
@@ -148,8 +103,40 @@ impl SessionManager {
     }
   }
 
-  /// Muse/小豆群聊 follow-up watcher（仿 Cue/Dot）：本轮 Done 后继续
-  /// 回拉群专属会话历史，第二气泡迟到时作为 reply_to 本轮的独立消息补入。
+  /// 历史回拉统一分发：按能力注册表走对应协议适配层。
+  /// 新增 ProtocolHistory 成员在此加一个 match 臂（编译器穷尽检查），
+  /// watcher / 同步回复 / 空回复兜底全部自动套用，不许 else 默认成员。
+  pub(super) async fn fetch_history_bubbles_for_member(
+    provider_id: &ProviderId,
+    proxy_url: Option<&Url>,
+    cookie_header: &str,
+    bound_thread_url: Option<&str>,
+    hint: &str,
+    since_sec: i64,
+  ) -> crate::protocol_client::ProtocolOutcome<Vec<(Option<String>, String)>> {
+    match provider_id.capabilities().protocol_kind() {
+      Some(ProtocolKind::Muse) => {
+        crate::protocol_muse::fetch_group_history_bubbles(
+          proxy_url, cookie_header, bound_thread_url, hint,
+        )
+        .await
+      }
+      Some(ProtocolKind::Xiaodou) => {
+        crate::protocol_xiaodou::fetch_group_history_bubbles(
+          proxy_url, cookie_header, bound_thread_url, since_sec,
+        )
+        .await
+      }
+      _ => crate::protocol_client::ProtocolOutcome::FallbackWebView(
+        "该成员不支持历史回拉同步，请使用重试".to_string(),
+      ),
+    }
+  }
+
+  /// 通用 follow-up watcher（HistoryPullback::ProtocolHistory 成员）：
+  /// 本轮结束后继续回拉群专属会话历史，第二气泡迟到时作为 reply_to
+  /// 本轮的独立消息补入；本轮零回复/Error 时迟到回复直接填回主消息
+  /// 并转 Done（空回复兜底，所有可回拉成员通用）。
   #[allow(clippy::too_many_arguments)]
   pub(super) fn spawn_group_protocol_followup_watcher(
     self: &Arc<Self>,
@@ -163,6 +150,11 @@ impl SessionManager {
     cookie_header: String,
     hop_depth: u8,
   ) {
+    if member_key.provider_id.capabilities().history_pullback
+      != HistoryPullback::ProtocolHistory
+    {
+      return;
+    }
     if bound_thread_url.as_deref().is_none_or(|u| u.trim().is_empty()) { return; }
     let watcher_key = format!("{group_id}:{}:{}", member_key.provider_id.as_str(), member_key.uuid);
     let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
@@ -174,14 +166,21 @@ impl SessionManager {
     let mgr = Arc::clone(self);
     let app_h = app.clone();
     tauri::async_runtime::spawn(async move {
-      let hard_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
+      let hard_deadline = tokio::time::Instant::now()
+        + std::time::Duration::from_secs(crate::reply_capture::WATCHER_HARD_SECS);
       let mut idle_deadline =
-        (tokio::time::Instant::now() + std::time::Duration::from_secs(180)).min(hard_deadline);
+        (tokio::time::Instant::now()
+          + std::time::Duration::from_secs(crate::reply_capture::WATCHER_IDLE_SECS))
+        .min(hard_deadline);
       // 首查提前到 2s：第二气泡常已落历史，8s 首查窗口内同成员下一轮
       // 发送会 cancel 本 watcher，气泡就永远补不回来。
       let mut first_poll = true;
       loop {
-        let wait = if first_poll { 2 } else { 8 };
+        let wait = if first_poll {
+          crate::reply_capture::WATCHER_FIRST_POLL_SECS
+        } else {
+          crate::reply_capture::WATCHER_POLL_SECS
+        };
         first_poll = false;
         tokio::select! {
           _ = tokio::time::sleep(std::time::Duration::from_secs(wait)) => {}
@@ -203,16 +202,15 @@ impl SessionManager {
         };
         let Some(existing) = existing else { break; };
         let hint = existing.join("\n\n");
-        let bubbles = if member_key.provider_id.is_muse() {
-          crate::protocol_muse::fetch_group_history_bubbles(
-            proxy_url.as_ref(), &cookie_header, bound_thread_url.as_deref(), &hint,
-          ).await
-        } else {
-          crate::protocol_xiaodou::fetch_group_history_bubbles(
-            proxy_url.as_ref(), &cookie_header, bound_thread_url.as_deref(),
-            (turn_started_ms / 1000) as i64,
-          ).await
-        };
+        let bubbles = Self::fetch_history_bubbles_for_member(
+          &member_key.provider_id,
+          proxy_url.as_ref(),
+          &cookie_header,
+          bound_thread_url.as_deref(),
+          &hint,
+          (turn_started_ms / 1000) as i64,
+        )
+        .await;
         let bubbles = match bubbles {
           crate::protocol_client::ProtocolOutcome::Ok(b) => b,
           crate::protocol_client::ProtocolOutcome::NeedsAuth(_) => break,
@@ -236,6 +234,28 @@ impl SessionManager {
           let Some(g) = locked.store.group_chats.iter_mut().find(|g| g.id == group_id) else { break; };
           if !g.messages.iter().any(|m| m.id == initial_msg_id) { break; }
           let mut mutated = false;
+          // 空回复兜底：主消息为空/Error 时，迟到回复第一条直接填回
+          // 主消息并转 Done，其余仍作 reply_to 气泡。否则零回复卡片
+          // 永远挂着 Error，用户只能手动同步。
+          let mut cleaned = cleaned.into_iter();
+          let initial_needs_fill = g.messages.iter().any(|m| {
+            m.id == initial_msg_id
+              && (m.content.trim().is_empty()
+                || m.status == GroupReplyStatus::Error)
+          });
+          if initial_needs_fill {
+            if let Some((rid, clean)) = cleaned.next() {
+              if let Some(m) = g.messages.iter_mut().find(|m| m.id == initial_msg_id) {
+                m.content = clean;
+                m.status = GroupReplyStatus::Done;
+                m.error = None;
+                if m.remote_id.is_none() {
+                  m.remote_id = rid;
+                }
+                mutated = true;
+              }
+            }
+          }
           for (rid, clean) in cleaned {
             let suffix = rid.clone().unwrap_or_else(|| {
               use std::hash::{Hash, Hasher};
@@ -275,7 +295,9 @@ impl SessionManager {
         if let Some(snap) = emitted {
           mgr.emit_snapshot(&app_h, &snap);
           idle_deadline =
-            (tokio::time::Instant::now() + std::time::Duration::from_secs(180)).min(hard_deadline);
+            (tokio::time::Instant::now()
+              + std::time::Duration::from_secs(crate::reply_capture::WATCHER_IDLE_SECS))
+            .min(hard_deadline);
         }
       }
       if let Ok(mut map) = protocol_watcher_registry().lock() {
@@ -297,7 +319,7 @@ impl SessionManager {
     round: u8,
     summary: &str,
   ) {
-    if !(commander_key.provider_id.is_muse() || commander_key.provider_id.is_xiaodou()) {
+    if !commander_key.provider_id.capabilities().summary_sync_to_direct {
       return;
     }
     let summary = summary.trim();
@@ -411,8 +433,7 @@ impl SessionManager {
         Some(acc) => {
           if !locked.store.settings.enable_protocol_transport
             && !acc.lightweight_chat
-            && !member_key.provider_id.is_cue()
-            && !member_key.provider_id.is_xiaodou()
+            && !member_key.provider_id.capabilities().force_protocol
           {
             Err(if cfg!(not(desktop)) {
               SetupAbort::MobileError(
@@ -479,7 +500,7 @@ impl SessionManager {
     if !enabled {
       return None;
     }
-    let await_dispatch = member_key.provider_id.is_dot() && {
+    let await_dispatch = member_key.provider_id.capabilities().async_dispatch && {
       let locked = self.inner.lock().await;
       locked.store.group_chats.iter().find(|group| group.id == group_id)
         .and_then(|group| group.messages.iter().find(|message| message.id == msg_id))
@@ -534,9 +555,7 @@ impl SessionManager {
       }
     };
     let prompt = if !user_uploads.is_empty()
-      && !member_key.provider_id.is_hark()
-      && !member_key.provider_id.is_muse()
-      && !member_key.provider_id.is_xiaodou()
+      && !member_key.provider_id.capabilities().native_uploads
     {
       let notes = user_uploads
         .iter()
@@ -593,9 +612,9 @@ impl SessionManager {
     };
     if missing_member_auth {
       if cfg!(not(desktop))
-        || member_key.provider_id.is_cue()
-        || member_key.provider_id.is_xiaodou()
-        || member_key.provider_id.is_dot()
+        || member_key.provider_id.capabilities().force_protocol
+        || member_key.provider_id.capabilities().history_pullback
+          == HistoryPullback::Receipt
       {
         let msg = if member_key.provider_id.is_cue() {
           "未读取到 Cue 登录凭据，请重新授权"
@@ -605,7 +624,7 @@ impl SessionManager {
           "未读取到小豆登录 Cookie，请重新登录或导入 Cookie"
         } else if member_key.provider_id.is_muse() {
           "未读取到 Muse 登录 Cookie，请重新登录或同步登录态"
-        } else if member_key.provider_id.is_hark() {
+        } else if member_key.provider_id.capabilities().weak_context {
           "未读取到 Hark 登录 Cookie，请重新登录或同步登录态"
         } else {
           "未读取到账号登录 Cookie，请重新登录或同步登录态"
@@ -668,7 +687,10 @@ impl SessionManager {
         group_id, msg_id, None, unconfirmed, unconfirmed.then_some(prompt.as_str()),
       ))
     };
-    let initial_outcome = if member_key.provider_id.is_hark() {
+    // 协议分发按能力注册表穷尽 match：新增协议成员漏改这里直接
+    // 编译报错，绝不 else 默认落到某个已有成员的协议上。
+    let initial_outcome = match member_key.provider_id.capabilities().protocol_kind() {
+      Some(ProtocolKind::Hark) => {
       crate::protocol_hark::send_and_poll_reply(
         proxy_url.as_ref(),
         &cookie_header,
@@ -680,7 +702,8 @@ impl SessionManager {
         Some(&checkpoint),
       )
       .await
-    } else if member_key.provider_id.is_cue() {
+      }
+      Some(ProtocolKind::Cue) => {
       self.cancel_group_cue_watcher_for_account(&base_key.uuid);
       let cue_lock = {
         let mut locks = self.cue_account_turn_locks.lock().unwrap();
@@ -723,7 +746,8 @@ impl SessionManager {
           approval,
         },
       }
-    } else if member_key.provider_id.is_xiaodou() {
+      }
+      Some(ProtocolKind::Xiaodou) => {
       self.cancel_group_protocol_watcher(group_id, member_key);
       crate::protocol_xiaodou::send_and_stream_reply(
         proxy_url.as_ref(),
@@ -736,7 +760,8 @@ impl SessionManager {
         Some(&checkpoint),
       )
       .await
-    } else if member_key.provider_id.is_dot() {
+      }
+      Some(ProtocolKind::Dot) => {
       self.cancel_dot_watcher(&format!("group:{group_id}:{msg_id}:{}", base_key.uuid));
       let dot_prompt = if await_dispatch {
         crate::group_orchestrator::dot_dispatch_instruction(&prompt)
@@ -778,7 +803,8 @@ impl SessionManager {
           approval,
         },
       }
-    } else {
+      }
+      Some(ProtocolKind::Muse) => {
       self.cancel_group_protocol_watcher(group_id, member_key);
       // Muse 群聊走群专属旁聊 session，不写单聊主会话。
       let group_title = {
@@ -804,6 +830,14 @@ impl SessionManager {
           Some((&group_title, bound_thread_url.as_deref())),
         )
         .await
+      }
+      None => {
+        // 非协议成员不该进到这里（入口已按能力过滤）；防御性返回
+        // 回落信号，绝不当作某个协议成员发送。
+        crate::protocol_client::ProtocolOutcome::FallbackWebView(
+          "该成员不是原生协议成员".to_string(),
+        )
+      }
     };
     let outcome = auto_resolve_protocol_approvals(
       &member_key.provider_id,
@@ -877,20 +911,58 @@ impl SessionManager {
             &cookie_header,
           )
           .await;
+        let media_count = cached_media.len();
         if !cached_media.is_empty() {
           self
             .update_group_message_media(app, group_id, msg_id, cached_media)
             .await;
         }
-        // Muse 两气泡合并成一段时把尾部纯链接拆成独立气泡显示
-        // （一行折叠否则只露第一条）；clean_text 本身保持完整，
+        // 空回复统一守卫（所有成员）：清洗后文本+媒体都空不许 Done。
+        // 转 Error 可重试/可同步；可回拉成员同时启动 watcher，
+        // 迟到回复自动填回主消息（见 watcher 空回复兜底）。
+        if crate::reply_capture::is_empty_reply(&clean_text, media_count) {
+          eprintln!(
+            "[reply-capture] empty reply provider={} msg={} history_pullback={:?}",
+            member_key.provider_id.as_str(),
+            msg_id,
+            member_key.provider_id.capabilities().history_pullback
+          );
+          self
+            .update_group_message_state(
+              app,
+              group_id,
+              msg_id,
+              GroupReplyStatus::Error,
+              Some(String::new()),
+              Some(Some(
+                "这轮没有返回可显示的回复（可能还在生成，或被站点拦截）。可点「同步回复」不重发直接拉取，或重试。"
+                  .to_string(),
+              )),
+              true,
+            )
+            .await;
+          if member_key.provider_id.capabilities().history_pullback
+            == HistoryPullback::ProtocolHistory
+          {
+            self.spawn_group_protocol_followup_watcher(
+              app,
+              group_id.to_string(),
+              member_key.clone(),
+              msg_id.to_string(),
+              reply_thread_url.or(bound_thread_url.clone()),
+              turn_started_ms,
+              proxy_url.clone(),
+              cookie_header.clone(),
+              hop_depth,
+            );
+          }
+          return Some(None);
+        }
+        // 两气泡合并成一段时把尾部纯链接拆成独立气泡显示（一行折叠
+        // 否则只露第一条）——所有成员通用；clean_text 本身保持完整，
         // 指挥官汇总/派活解析仍用全文，watcher existing 含两段不重复补。
-        let muse_link_split = if member_key.provider_id.is_muse() {
-          split_trailing_pure_link_bubble(&clean_text)
-        } else {
-          None
-        };
-        let display_text = muse_link_split
+        let link_split = split_trailing_pure_link_bubble(&clean_text);
+        let display_text = link_split
           .as_ref()
           .map(|(head, _)| head.clone())
           .unwrap_or_else(|| clean_text.clone());
@@ -905,7 +977,7 @@ impl SessionManager {
             true,
           )
           .await;
-        if let Some((_, link)) = muse_link_split {
+        if let Some((_, link)) = link_split {
           let snap = {
             let mut locked = self.inner.lock().await;
             let alias = Self::resolve_member_alias_locked(&locked, member_key)
@@ -986,7 +1058,9 @@ impl SessionManager {
               );
             }
           }
-        } else if member_key.provider_id.is_xiaodou() || member_key.provider_id.is_muse() {
+        } else if member_key.provider_id.capabilities().history_pullback
+          == HistoryPullback::ProtocolHistory
+        {
           self.spawn_group_protocol_followup_watcher(
             app,
             group_id.to_string(),
@@ -1074,13 +1148,11 @@ impl SessionManager {
         };
         if submission_unconfirmed
           || cfg!(not(desktop))
-          || member_key.provider_id.is_cue()
-          || member_key.provider_id.is_xiaodou()
-          || member_key.provider_id.is_muse()
-          || member_key.provider_id.is_dot()
+          || member_key.provider_id.capabilities().no_webview_fallback
         {
-          // Muse/小豆桌面端也不回落 WebView：那会把群消息写进单聊记录。
-          let reason = if (member_key.provider_id.is_muse() || member_key.provider_id.is_xiaodou())
+          // 不回落 WebView 的成员（回落会把群消息写进单聊记录）。
+          let reason = if member_key.provider_id.capabilities().history_pullback
+            == HistoryPullback::ProtocolHistory
             && !reason.contains("同步回复")
           {
             format!("{reason}。已避免回落网页单聊以免污染记录；可点「同步回复」拉取群专属对话，或重试。")
@@ -1096,6 +1168,25 @@ impl SessionManager {
               true,
             )
             .await;
+          // 空回复/抓取失败兜底：可回拉成员启动 watcher，迟到回复
+          // 自动填回主消息，不必等用户手动点「同步回复」。
+          // （此前 watcher 只在 Ok 路径启动，零回复永远等不到补救，
+          // 是小豆时好时坏零回复的一环。）
+          if member_key.provider_id.capabilities().history_pullback
+            == HistoryPullback::ProtocolHistory
+          {
+            self.spawn_group_protocol_followup_watcher(
+              app,
+              group_id.to_string(),
+              member_key.clone(),
+              msg_id.to_string(),
+              bound_thread_url.clone(),
+              turn_started_ms,
+              proxy_url.clone(),
+              cookie_header.clone(),
+              hop_depth,
+            );
+          }
           return Some(None);
         }
         self
@@ -1126,7 +1217,7 @@ impl SessionManager {
         if let Some(acc) = locked.store.accounts.iter().find(|a| {
           a.auth_state == AuthState::Authenticated
             && match idx_p {
-              0 => a.provider_id.is_hark(),
+              0 => a.provider_id.capabilities().weak_context,
               1 => a.provider_id.is_cue(),
               2 => a.provider_id.is_xiaodou(),
               3 => a.provider_id.is_dot(),
@@ -1376,12 +1467,7 @@ impl SessionManager {
     let reply_opt = match transport {
       ResolvedMemberTransport::WebView { .. } => {
         let mut proto_done: Option<Option<String>> = None;
-        if member_key.provider_id.is_hark()
-          || member_key.provider_id.is_muse()
-          || member_key.provider_id.is_cue()
-          || member_key.provider_id.is_xiaodou()
-          || member_key.provider_id.is_dot()
-        {
+        if member_key.provider_id.capabilities().is_protocol() {
           proto_done = self
             .try_protocol_member_turn(
               app,
@@ -1396,14 +1482,12 @@ impl SessionManager {
               hop_depth,
             )
             .await;
-          if proto_done.is_none() && (member_key.provider_id.is_cue() || member_key.provider_id.is_xiaodou() || member_key.provider_id.is_muse()) {
-            let msg = if member_key.provider_id.is_cue() {
-              "Cue 原生协议调用未能启动，请检查账号凭据后重试"
-            } else if member_key.provider_id.is_muse() {
-              "Muse 原生协议调用未能启动，已避免回落网页单聊；请检查账号 Cookie 后重试，或点「同步回复」拉取群专属会话"
-            } else {
-              "小豆原生协议调用未能启动，请检查账号 Cookie 后重试"
-            };
+          if proto_done.is_none()
+            && (member_key.provider_id.capabilities().force_protocol
+              || member_key.provider_id.capabilities().history_pullback
+                == HistoryPullback::ProtocolHistory)
+          {
+            let msg = "原生协议调用未能启动，已避免回落网页单聊；请检查账号登录态后重试，或点「同步回复」拉取群专属会话";
             self
               .update_group_message_state(
                 app,
@@ -1850,10 +1934,27 @@ impl SessionManager {
         let (clean_text, ext_media) = self
           .process_reply_text_and_media(final_text, Vec::new(), &dummy_pid, None, "")
           .await;
+        let ext_media_count = ext_media.len();
         if !ext_media.is_empty() {
           self
             .update_group_message_media(app, group_id, msg_id, ext_media)
             .await;
+        }
+        // 空回复统一守卫（API/CLI 同样适用）：清洗后为空转 Error
+        // 可重试，不许空 Done。
+        if crate::reply_capture::is_empty_reply(&clean_text, ext_media_count) {
+          self
+            .update_group_message_state(
+              app,
+              group_id,
+              msg_id,
+              GroupReplyStatus::Error,
+              Some(String::new()),
+              Some(Some("这轮没有返回可显示的回复，请重试。".to_string())),
+              true,
+            )
+            .await;
+          return None;
         }
         self
           .update_group_message_state(
@@ -2500,7 +2601,7 @@ impl SessionManager {
             } else {
               String::new()
             };
-            if adapter.id == "hark" && !final_text.trim().is_empty() {
+            if member_key.provider_id.capabilities().weak_context && !final_text.trim().is_empty() {
               final_text = self.extract_hark_expanded_card_if_needed(&wv, &final_text).await;
             }
             let collected_media: Vec<GroupMediaAttachment> = res
@@ -2565,10 +2666,38 @@ impl SessionManager {
                 &cookie_header,
               )
               .await;
+            let cached_media_count = cached_media.len();
             if !cached_media.is_empty() {
               self
                 .update_group_message_media(app, group_id, msg_id, cached_media)
                 .await;
+            }
+            // 空回复统一守卫（网页成员同样适用）：不许空 Done。
+            if crate::reply_capture::is_empty_reply(&clean_text, cached_media_count) {
+              self
+                .update_group_message_state(
+                  app,
+                  group_id,
+                  msg_id,
+                  GroupReplyStatus::Error,
+                  Some(String::new()),
+                  Some(Some(
+                    "这轮没有抓取到可显示的回复。可点「同步回复」从页面拉取，或重试。".to_string(),
+                  )),
+                  true,
+                )
+                .await;
+              self
+                .persist_group_thread_binding(
+                  app,
+                  group_id,
+                  member_key,
+                  pre_send_norm.as_deref(),
+                  &wv,
+                  &adapter,
+                )
+                .await;
+              return None;
             }
             self
               .update_group_message_state(
@@ -2894,7 +3023,7 @@ impl SessionManager {
     stage_label: Option<&str>,
     completed: &[(String, String)],
   ) -> (String, Option<String>, Option<GroupAttachment>) {
-    let is_hark = member_key.provider_id.is_hark();
+    let is_hark = member_key.provider_id.capabilities().weak_context;
     if completed.is_empty() {
       let instruction = if is_hark {
         "请针对「当前问题」给出清晰完整的初始方案与关键依据，请直接在回复正文完整输出内容，不要省略。"
@@ -3242,7 +3371,7 @@ impl SessionManager {
       };
       let max_rounds = *task.commander_round_limit.get_or_insert(max_rounds);
       if task.kind == GroupTaskKind::CommanderPlan && task.instruction.is_none() {
-        task.await_dispatch = commander_key.provider_id.is_dot() && !workers.is_empty();
+        task.await_dispatch = commander_key.provider_id.capabilities().async_dispatch && !workers.is_empty();
       }
       (max_rounds, commander_alias, workers, task.instruction.clone())
     };
@@ -3252,7 +3381,7 @@ impl SessionManager {
       max_rounds,
       &raw_user_content,
       &workers,
-      commander_key.provider_id.is_hark(),
+      commander_key.provider_id.capabilities().weak_context,
     ));
     let (actual_cmd_key, first_reply, start_round) = if let Some((reply, completed_round)) = recovered_reply {
       (commander_key, reply, completed_round + 1)
@@ -3268,7 +3397,7 @@ impl SessionManager {
       (actual_key, reply, 1)
     };
 
-    if actual_cmd_key.provider_id.is_hark() {
+    if actual_cmd_key.provider_id.capabilities().weak_context {
       let display_first =
         crate::group_orchestrator::replace_slot_mentions_for_display(&first_reply, &workers);
       if display_first != first_reply {
@@ -3346,7 +3475,7 @@ impl SessionManager {
             &commander_alias,
             &raw_user_content,
             &task.instruction,
-            task.target_member.provider_id.is_hark(),
+            task.target_member.provider_id.capabilities().weak_context,
           );
           let mut reply_task = GroupReplyTask::new(&user_msg_id, &raw_user_content, GroupTaskKind::CommanderWorker);
           reply_task.instruction = Some(inst.clone());
@@ -3421,13 +3550,13 @@ impl SessionManager {
           return;
         };
         let synth_inst = crate::group_orchestrator::build_commander_synthesis_instruction(
-          round, max_rounds, &raw_user_content, &worker_outcomes, actual_cmd_key.provider_id.is_hark(),
+          round, max_rounds, &raw_user_content, &worker_outcomes, actual_cmd_key.provider_id.capabilities().weak_context,
         );
         let sid = Uuid::new_v4().hyphenated().to_string();
         let stage_label = format!("指挥汇总 · R{round}");
         let mut task = GroupReplyTask::new(&user_msg_id, &raw_user_content, GroupTaskKind::CommanderSummary);
         task.instruction = Some(synth_inst.clone());
-        task.await_dispatch = actual_cmd_key.provider_id.is_dot() && round < max_rounds;
+        task.await_dispatch = actual_cmd_key.provider_id.capabilities().async_dispatch && round < max_rounds;
         task.commander_round_limit = Some(max_rounds);
         locked.store.group_chats[g_idx].messages.push(GroupChatMessage {
           id: sid.clone(),
@@ -3476,7 +3605,7 @@ impl SessionManager {
         break;
       };
 
-      if actual_cmd_key.provider_id.is_hark() {
+      if actual_cmd_key.provider_id.capabilities().weak_context {
         let display_synth =
           crate::group_orchestrator::replace_slot_mentions_for_display(&synth_reply, &workers);
         if display_synth != synth_reply {
@@ -3598,16 +3727,8 @@ impl SessionManager {
     let has_bound_thread = bound_url.is_some();
     // No bound group thread yet: open the provider's new-chat page, not
     // whatever conversation the site would restore into the entry URL.
-    let fresh_entry_url = match member_key.provider_id.as_str() {
-      "chatgpt" | "codex" => "https://chatgpt.com/".to_string(),
-      "claude" => "https://claude.ai/new".to_string(),
-      "gemini" => "https://gemini.google.com/app".to_string(),
-      "deepseek" => "https://chat.deepseek.com/".to_string(),
-      "kimi" => "https://kimi.moonshot.cn/".to_string(),
-      "qwen" => "https://www.qianwen.com/".to_string(),
-      "grok" => "https://grok.com/".to_string(),
-      _ => spec.info.entry_url.clone(),
-    };
+    let fresh_entry_url =
+      fresh_web_entry_url(&member_key.provider_id, &spec.info.entry_url);
     let entry_url = bound_url.clone().unwrap_or_else(|| fresh_entry_url.clone());
     let init_script = {
       let tz = account
@@ -3879,7 +4000,8 @@ impl SessionManager {
 
       match state {
         "done" => {
-          let final_text = if !text.is_empty() {
+          // transient（生成中状态词）不许当最终回复（与桌面口径统一）。
+          let final_text = if !text.is_empty() && !is_transient {
             text
           } else if !last_transient {
             last_text
@@ -3904,6 +4026,11 @@ impl SessionManager {
             self
               .save_group_thread_url_binding(app, group_id, member_key, url)
               .await;
+          }
+          if crate::reply_capture::is_empty_reply(&final_text, 0) {
+            fail(Arc::clone(self), app.clone(), group_id.to_string(), msg_id.to_string(), GroupReplyStatus::Error,
+              "这轮没有抓取到可显示的回复，请重试。".to_string()).await;
+            return None;
           }
           self
             .update_group_message_state(

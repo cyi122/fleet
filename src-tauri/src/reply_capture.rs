@@ -1,0 +1,310 @@
+//! 通用回复抓取核：所有成员类型（原生协议 / 网页 / API / CLI）共用的
+//! 气泡合并、去重、拆分、空回复判定与同步重试节奏。
+//!
+//! 设计原则（2026-12-18 老大要求）：修复要彻底解决、不是为了某个特定
+//! 组员。新成员接入时只在 `providers::ProviderId::capabilities()` 注册
+//! 能力标志，抓取/合并/拆分/回拉兜底/同步重试自动套用本模块，
+//! 不再在执行层写 `if is_xxx()` 特判。各协议文件只保留真协议差异
+//! （帧格式、鉴权、会话 id 语义、媒体解析）。
+
+use std::collections::HashSet;
+
+/// 整段是否为纯链接（http/https 且无空白）。
+pub fn is_pure_link(text: &str) -> bool {
+  let t = text.trim();
+  (t.starts_with("https://") || t.starts_with("http://")) && !t.chars().any(char::is_whitespace)
+}
+
+/// `needle` 是否已被本地已有文本覆盖。
+/// 纯链接只认整段相等去重：第一气泡提到链接、第二气泡单独发同一
+/// 链接时保留第二条；普通文本认子串覆盖（累计型气泡）。
+pub fn text_covered_by(existing: &[String], needle: &str) -> bool {
+  let n = needle.trim();
+  if n.is_empty() {
+    return true;
+  }
+  if existing
+    .iter()
+    .any(|e| e.split("\n\n").any(|para| para.trim() == n))
+  {
+    return true;
+  }
+  !is_pure_link(n) && existing.iter().any(|e| e.contains(n))
+}
+
+/// 从历史回拉气泡里挑出本地还没有的新气泡：id+文本去重，
+/// 累计型气泡只补未覆盖段落，纯链接放宽（见上）。
+/// 有 id 的气泡只与本地原有文本比对：不同 id 的同文本气泡是两条
+/// 真气泡，不能被先补入的那条吞掉；无 id 时才与已补入文本去重。
+pub fn followup_new_bubbles(
+  existing: &[String],
+  bubbles: &[(Option<String>, String)],
+) -> Vec<(Option<String>, String)> {
+  let mut seen_id_text: HashSet<String> = HashSet::new();
+  let mut known: Vec<String> = existing.to_vec();
+  let mut out = Vec::new();
+  for (id, raw) in bubbles {
+    let text = raw.trim().to_string();
+    if text.is_empty() {
+      continue;
+    }
+    if let Some(mid) = id {
+      if !seen_id_text.insert(format!("{mid}\u{1}{text}")) {
+        continue;
+      }
+    }
+    let covered_base: &[String] = if id.is_some() { existing } else { &known };
+    if text_covered_by(covered_base, &text) {
+      continue;
+    }
+    let paras: Vec<&str> = text
+      .split("\n\n")
+      .map(str::trim)
+      .filter(|p| !p.is_empty())
+      .collect();
+    let fresh: Vec<&str> = paras
+      .iter()
+      .copied()
+      .filter(|para| !text_covered_by(covered_base, para))
+      .collect();
+    if fresh.is_empty() {
+      continue;
+    }
+    let emit = if fresh.len() == paras.len() {
+      text.clone()
+    } else {
+      fresh.join("\n\n")
+    };
+    known.push(emit.clone());
+    out.push((id.clone(), emit));
+  }
+  out
+}
+
+/// 两气泡在完成前被合并成一段（「在\n\nhttps://…」）时，非指挥官
+/// 一行折叠只露第一条、链接像丢了一样。尾部纯链接段拆出来作为
+/// 独立气泡显示；返回 (首段, 链接段)。所有成员类型通用。
+pub fn split_trailing_pure_link_bubble(text: &str) -> Option<(String, String)> {
+  let paras: Vec<&str> = text
+    .split("\n\n")
+    .map(str::trim)
+    .filter(|p| !p.is_empty())
+    .collect();
+  if paras.len() < 2 {
+    return None;
+  }
+  let last = paras[paras.len() - 1];
+  if !is_pure_link(last) {
+    return None;
+  }
+  Some((paras[..paras.len() - 1].join("\n\n"), last.to_string()))
+}
+
+/// 把回拉到的完整文本与流式已抓文本合并：互含取长者，否则把缺失
+/// 的段落追加。纯链接段落只认整段相等去重，第一条提到链接不吞
+/// 第二条单独链接。流式把多气泡粘成一段（分隔符丢失）时，回拉的
+/// 分段版本更干净，优先取回拉版。
+pub fn merge_reply_texts(streamed: &str, pulled: &str) -> String {
+  let streamed = streamed.trim();
+  let pulled = pulled.trim();
+  if pulled.is_empty() {
+    return streamed.to_string();
+  }
+  if streamed.is_empty() || pulled.contains(streamed) {
+    return pulled.to_string();
+  }
+  let pulled_paras: Vec<&str> = pulled
+    .split("\n\n")
+    .map(str::trim)
+    .filter(|para| !para.is_empty())
+    .collect();
+  if pulled_paras.iter().all(|para| streamed.contains(para))
+    && streamed.len() <= pulled.len() + 8
+  {
+    return pulled.to_string();
+  }
+  if streamed.contains(pulled) {
+    return streamed.to_string();
+  }
+  let existing = vec![streamed.to_string()];
+  let mut out = streamed.to_string();
+  for part in pulled_paras {
+    if !text_covered_by(&existing, part) && !text_covered_by(&[out.clone()], part) {
+      out.push_str("\n\n");
+      out.push_str(part);
+    }
+  }
+  out
+}
+
+
+/// 单聊历史同步挑新气泡：主动推送/官方端回复不在本地记录里，
+/// 打开单聊回拉远程历史时靠它补入。判定（所有可回拉成员通用）：
+/// - remote_id 已在本地 -> 已同步过，跳过；
+/// - 时间戳晚于本地最后一条且 id 未知 -> 真新消息，哪怕文本与
+///   旧回复相同（「在」这类短回复不能被文本去重吞掉）；
+/// - 时间戳不晚于本地最后一条（迟到第二气泡、推送后又聊过）或
+///   无时间戳（Muse 历史）-> 文本未被本地覆盖才补，防旧历史重灌。
+pub fn direct_sync_new_bubbles(
+  existing_texts: &[String],
+  existing_remote_ids: &HashSet<String>,
+  last_local_ms: u64,
+  bubbles: &[(Option<String>, String, u64)],
+) -> Vec<(Option<String>, String, u64)> {
+  let mut seen: HashSet<String> = HashSet::new();
+  let mut out = Vec::new();
+  for (id, raw, ms) in bubbles {
+    let text = raw.trim().to_string();
+    if text.is_empty() {
+      continue;
+    }
+    if let Some(mid) = id {
+      if existing_remote_ids.contains(mid) {
+        continue;
+      }
+      if !seen.insert(format!("{mid}\u{1}{text}")) {
+        continue;
+      }
+    }
+    let is_newer = *ms > 0 && *ms > last_local_ms;
+    if !is_newer && text_covered_by(existing_texts, &text) {
+      continue;
+    }
+    if id.is_none()
+      && out.iter().any(|(_, t, _): &(Option<String>, String, u64)| t == &text)
+    {
+      continue;
+    }
+    out.push((id.clone(), text, *ms));
+  }
+  out
+}
+
+/// 空回复统一判定：清洗后文本与媒体都为空 = 没有可显示回复。
+/// 所有路径（协议/网页/API/CLI）都必须走这里，不许空 Done：
+/// 空 Done 既不可重试也不可同步，是回复丢失后无补救的根源之一。
+pub fn is_empty_reply(clean_text: &str, media_count: usize) -> bool {
+  clean_text.trim().is_empty() && media_count == 0
+}
+
+/// 「同步回复」手动回拉的重试节奏（毫秒，含首次立即拉取后的等待）。
+/// 单次拉取撞上「回复还没落进历史 / 被挤出最近窗口」就报暂未同步，
+/// 是小豆时好时坏的一环；所有可回拉成员统一多试几次再报错。
+pub const SYNC_RETRY_DELAYS_MS: &[u64] = &[0, 1500, 3000, 5000];
+
+/// follow-up watcher 轮询节奏：首查 2s（第二气泡常已落历史，太晚
+/// 会被同成员下一轮发送 cancel），之后 8s；空闲 180s / 硬上限 600s。
+pub const WATCHER_FIRST_POLL_SECS: u64 = 2;
+pub const WATCHER_POLL_SECS: u64 = 8;
+pub const WATCHER_IDLE_SECS: u64 = 180;
+pub const WATCHER_HARD_SECS: u64 = 600;
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn bubbles(items: &[(Option<&str>, &str)]) -> Vec<(Option<String>, String)> {
+    items
+      .iter()
+      .map(|(id, t)| (id.map(str::to_string), t.to_string()))
+      .collect()
+  }
+
+  #[test]
+  fn two_bubbles_second_pure_link_kept_for_any_member() {
+    // 三类成员（协议/网页/API）同一形态：正文 + 单独链接气泡。
+    let existing = vec!["在 https://www.baidu.com".to_string()];
+    let pulled = bubbles(&[
+      (Some("a1"), "在 https://www.baidu.com"),
+      (Some("a2"), "https://www.baidu.com"),
+    ]);
+    let fresh = followup_new_bubbles(&existing, &pulled);
+    assert_eq!(fresh.len(), 1);
+    assert_eq!(fresh[0].1, "https://www.baidu.com");
+  }
+
+
+  #[test]
+  fn direct_sync_keeps_proactive_and_dedupes_old() {
+    let existing = vec!["在".to_string(), "旧回复".to_string()];
+    let ids: HashSet<String> = ["r1".to_string()].into_iter().collect();
+    let bubbles = vec![
+      (Some("r1".to_string()), "旧回复".to_string(), 5000),
+      // 主动推送：晚于本地最后一条，文本与旧回复相同也保留。
+      (Some("r2".to_string()), "在".to_string(), 9000),
+      // 迟到第二气泡：时间不晚于本地，文本未覆盖则补。
+      (Some("r3".to_string()), "https://www.baidu.com".to_string(), 4000),
+      // 旧历史重灌：文本已覆盖跳过。
+      (None, "旧回复".to_string(), 3000),
+      // 无时间戳新气泡（Muse 主动消息形态）。
+      (None, "主动提醒：该喝水了".to_string(), 0),
+    ];
+    let fresh = direct_sync_new_bubbles(&existing, &ids, 6000, &bubbles);
+    let texts: Vec<&str> = fresh.iter().map(|(_, t, _)| t.as_str()).collect();
+    assert_eq!(texts, vec!["在", "https://www.baidu.com", "主动提醒：该喝水了"]);
+  }
+
+  #[test]
+  fn cumulative_bubble_only_fresh_paragraphs() {
+    let existing = vec!["第一段".to_string()];
+    let pulled = bubbles(&[(None, "第一段\n\n第二段")]);
+    let fresh = followup_new_bubbles(&existing, &pulled);
+    assert_eq!(fresh.len(), 1);
+    assert_eq!(fresh[0].1, "第二段");
+  }
+
+  #[test]
+  fn same_text_different_ids_are_two_bubbles() {
+    let existing: Vec<String> = vec![];
+    let pulled = bubbles(&[(Some("x1"), "好的"), (Some("x2"), "好的")]);
+    assert_eq!(followup_new_bubbles(&existing, &pulled).len(), 2);
+    // 无 id 同文本只算一条。
+    let pulled = bubbles(&[(None, "好的"), (None, "好的")]);
+    assert_eq!(followup_new_bubbles(&existing, &pulled).len(), 1);
+  }
+
+  #[test]
+  fn long_reply_merge_appends_missing_tail() {
+    let head = "长".repeat(2000);
+    let streamed = head.clone();
+    let pulled = format!("{head}\n\n结尾段落");
+    let merged = merge_reply_texts(&streamed, &pulled);
+    assert!(merged.ends_with("结尾段落"));
+    assert_eq!(merged.matches("结尾段落").count(), 1);
+    // 已完整时不重复追加。
+    assert_eq!(merge_reply_texts(&merged, &pulled), merged);
+  }
+
+  #[test]
+  fn merge_glued_stream_prefers_segmented_pull() {
+    // 流式粘连「在https://…」，回拉分段版更干净。
+    let merged = merge_reply_texts("在https://www.baidu.com", "在\n\nhttps://www.baidu.com");
+    assert_eq!(merged, "在\n\nhttps://www.baidu.com");
+  }
+
+  #[test]
+  fn split_trailing_link_only_when_pure() {
+    assert_eq!(
+      split_trailing_pure_link_bubble("在\n\nhttps://www.baidu.com"),
+      Some(("在".to_string(), "https://www.baidu.com".to_string()))
+    );
+    assert_eq!(split_trailing_pure_link_bubble("只有一条 https://www.baidu.com"), None);
+    assert_eq!(split_trailing_pure_link_bubble("第一段\n\n第二段说明"), None);
+    assert_eq!(split_trailing_pure_link_bubble("https://www.baidu.com"), None);
+    assert_eq!(split_trailing_pure_link_bubble(""), None);
+  }
+
+  #[test]
+  fn empty_reply_verdict() {
+    assert!(is_empty_reply("", 0));
+    assert!(is_empty_reply("  \n ", 0));
+    assert!(!is_empty_reply("", 1)); // 纯媒体气泡不算空
+    assert!(!is_empty_reply("在", 0));
+  }
+
+  #[test]
+  fn sync_retry_schedule_is_multi_attempt() {
+    assert!(SYNC_RETRY_DELAYS_MS.len() >= 3);
+    assert_eq!(SYNC_RETRY_DELAYS_MS[0], 0);
+  }
+}

@@ -149,24 +149,19 @@ impl SessionManager {
     None
   }
 
-  pub(super) fn member_mention_provider_tag(provider_id: &ProviderId) -> &'static str {
-    if provider_id.is_muse() {
-      "Muse"
-    } else if provider_id.is_hark() {
-      "Hark"
-    } else if provider_id.is_cue() {
-      "Cue"
-    } else if provider_id.is_xiaodou() {
-      "小豆"
-    } else if provider_id.is_dot() {
-      "Dot"
-    } else if provider_id.is_api() {
-      "API"
-    } else if provider_id.is_cli() {
-      "CLI"
-    } else {
-      "AI"
+  /// mention 消歧标签取自 provider 注册表 short_name，新成员自动有
+  /// 自己的标签，不再一律 "AI"（同群两个网页成员无法消歧）。
+  pub(super) fn member_mention_provider_tag(provider_id: &ProviderId) -> String {
+    if provider_id.is_api() {
+      return "API".to_string();
     }
+    if provider_id.is_cli() {
+      return "CLI".to_string();
+    }
+    resolve_provider(provider_id)
+      .map(|spec| spec.info.short_name)
+      .filter(|name| !name.trim().is_empty())
+      .unwrap_or_else(|| provider_id.as_str().to_string())
   }
 
   pub(super) fn build_member_mention_tokens(members: &[(AccountKey, String)]) -> Vec<(&AccountKey, String)> {
@@ -2322,7 +2317,9 @@ impl SessionManager {
       return Ok(None);
     };
     let Some(receipt) = task.dot_receipt.as_ref() else {
-      if member.provider_id.is_muse() || member.provider_id.is_xiaodou() {
+      if member.provider_id.capabilities().history_pullback
+        == HistoryPullback::ProtocolHistory
+      {
         // unconfirmed 可同步：先回拉群专属对话，绝不盲目重发。
         return self.sync_protocol_group_reply(app, group_id, msg_id).await.map(Some);
       }
@@ -2504,7 +2501,7 @@ impl SessionManager {
           }
           let results = Self::commander_worker_results(group, &task.user_msg_id, hop_depth)?;
           task.instruction = Some(crate::group_orchestrator::build_commander_synthesis_instruction(
-            hop_depth, hop_depth, &task.prompt, &results, member_key.provider_id.is_hark(),
+            hop_depth, hop_depth, &task.prompt, &results, member_key.provider_id.capabilities().weak_context,
           ));
           task.await_dispatch = false;
           task.commander_round_limit = Some(hop_depth);
@@ -2654,46 +2651,138 @@ impl SessionManager {
     };
     let base_key = base_account_key(&member_key);
     let cookie = self.read_protocol_cookie_header_for_key(app, &base_key).await.unwrap_or_default();
-    let bubbles = if member_key.provider_id.is_muse() {
-      crate::protocol_muse::fetch_group_history_bubbles(
-        proxy.as_ref(), &cookie, bound_url.as_deref(), &existing.join("\n\n"),
-      ).await
-    } else {
-      crate::protocol_xiaodou::fetch_group_history_bubbles(
-        proxy.as_ref(), &cookie, bound_url.as_deref(),
-        ((created_at_ms / 1000) as i64).saturating_sub(5),
-      ).await
-    };
-    let bubbles = match bubbles {
-      crate::protocol_client::ProtocolOutcome::Ok(b) => b,
-      crate::protocol_client::ProtocolOutcome::NeedsAuth(m) => return Err(m),
-      crate::protocol_client::ProtocolOutcome::FallbackWebView(m) => return Err(m),
-      crate::protocol_client::ProtocolOutcome::NeedsApproval { .. } => {
-        return Err("同步时遇到待审批状态，请先处理审批".to_string());
+    // 同步重试（所有可回拉成员通用）：单次拉取撞上「回复还没落进
+    // 历史 / 被挤出最近窗口」就报暂未同步，是时好时坏的一环；
+    // 按统一节奏多试几次，NeedsAuth 立即停。
+    let mut fresh: Vec<(Option<String>, String)> = Vec::new();
+    let mut last_err: Option<String> = None;
+    for (attempt, delay_ms) in crate::reply_capture::SYNC_RETRY_DELAYS_MS.iter().enumerate() {
+      if *delay_ms > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(*delay_ms)).await;
       }
-    };
-    let fresh = super::group_execution::protocol_followup_new_bubbles(&existing, &bubbles);
+      let bubbles = Self::fetch_history_bubbles_for_member(
+        &member_key.provider_id,
+        proxy.as_ref(),
+        &cookie,
+        bound_url.as_deref(),
+        &existing.join("\n\n"),
+        ((created_at_ms / 1000) as i64).saturating_sub(5),
+      )
+      .await;
+      match bubbles {
+        crate::protocol_client::ProtocolOutcome::Ok(b) => {
+          eprintln!(
+            "[reply-capture] sync attempt={} provider={} bubbles={}",
+            attempt,
+            member_key.provider_id.as_str(),
+            b.len()
+          );
+          fresh = super::group_execution::protocol_followup_new_bubbles(&existing, &b);
+          if !fresh.is_empty() {
+            break;
+          }
+        }
+        crate::protocol_client::ProtocolOutcome::NeedsAuth(m) => return Err(m),
+        crate::protocol_client::ProtocolOutcome::FallbackWebView(m) => last_err = Some(m),
+        crate::protocol_client::ProtocolOutcome::NeedsApproval { .. } => {
+          return Err("同步时遇到待审批状态，请先处理审批".to_string());
+        }
+      }
+    }
     if fresh.is_empty() {
       if existing.iter().any(|t| !t.trim().is_empty()) && previous_status == GroupReplyStatus::Done {
         return Ok(self.get_snapshot().await);
       }
+      if let Some(err) = last_err {
+        return Err(err);
+      }
       return Err("暂未从群专属对话同步到回复（可能还在生成）。请稍后再点「同步回复」，或点「前往查看」到群专属对话确认；不要直接重试，以免重复发送。".to_string());
     }
-    let mut merged = existing[0].trim().to_string();
-    for (_, text) in fresh {
+    // 气泡拆分与 watcher 口径统一：主消息为空时第一条填主消息，
+    // 其余作 reply_to 独立气泡；不再全部合并进主消息被一行折叠藏住。
+    let mut cleaned: Vec<(Option<String>, String)> = Vec::new();
+    for (rid, text) in fresh {
       let (clean, _media) = self.process_reply_text_and_media(
         text, Vec::new(), &member_key.provider_id, proxy.as_ref(), &cookie,
       ).await;
-      if clean.trim().is_empty() { continue; }
-      if !merged.is_empty() { merged.push_str("\n\n"); }
-      merged.push_str(clean.trim());
+      if !clean.trim().is_empty() {
+        cleaned.push((rid, clean.trim().to_string()));
+      }
     }
-    if merged.trim().is_empty() {
+    if cleaned.is_empty() {
       return Err("暂未从群专属对话同步到可显示的回复，请稍后再点「同步回复」".to_string());
     }
-    self.update_group_message_state(
-      app, group_id, msg_id, GroupReplyStatus::Done, Some(merged), Some(None), true,
-    ).await;
+    let mut cleaned = cleaned.into_iter();
+    if existing[0].trim().is_empty() {
+      if let Some((_, first)) = cleaned.next() {
+        // 尾部纯链接拆分同样适用（所有成员）。
+        let (head, link) = match crate::reply_capture::split_trailing_pure_link_bubble(&first) {
+          Some((h, l)) => (h, Some(l)),
+          None => (first, None),
+        };
+        self.update_group_message_state(
+          app, group_id, msg_id, GroupReplyStatus::Done, Some(head), Some(None), true,
+        ).await;
+        if let Some(link) = link {
+          cleaned = vec![(None, link)].into_iter().chain(cleaned).collect::<Vec<_>>().into_iter();
+        }
+      }
+    } else {
+      self.update_group_message_state(
+        app, group_id, msg_id, GroupReplyStatus::Done, None, Some(None), true,
+      ).await;
+    }
+    let rest: Vec<(Option<String>, String)> = cleaned.collect();
+    if !rest.is_empty() {
+      let snap = {
+        let mut locked = self.inner.lock().await;
+        let alias = Self::resolve_member_alias_locked(&locked, &member_key)
+          .unwrap_or_else(|| member_key.uuid.chars().take(6).collect());
+        let mut snap = None;
+        if let Some(g) = locked.store.group_chats.iter_mut().find(|g| g.id == group_id) {
+          let mut mutated = false;
+          for (rid, clean) in rest {
+            let suffix = rid.clone().unwrap_or_else(|| {
+              use std::hash::{Hash, Hasher};
+              let mut h = std::collections::hash_map::DefaultHasher::new();
+              clean.hash(&mut h);
+              format!("{:x}", h.finish())
+            });
+            let follow_id = format!("proto-grp-{msg_id}-{suffix}");
+            if g.messages.iter().any(|m| m.id == follow_id) { continue; }
+            g.messages.push(GroupChatMessage {
+              id: follow_id,
+              role: "assistant".to_string(),
+              sender: Some(member_key.clone()),
+              sender_name: alias.clone(),
+              content: clean,
+              created_at_ms: now_ms(),
+              status: GroupReplyStatus::Done,
+              targets: Vec::new(),
+              error: None,
+              stage_label: None,
+              hop_depth: 0,
+              auto_routed_channel: None,
+              media: Vec::new(),
+              pending_approval: None,
+              remote_id: rid,
+              note_actions: Vec::new(),
+              reply_to_id: Some(msg_id.to_string()),
+              task: None,
+            });
+            mutated = true;
+          }
+          if mutated {
+            locked.persist_or_notify(MessageWrites::All);
+            snap = Some(Self::snapshot_from_locked(&locked));
+          }
+        }
+        snap
+      };
+      if let Some(snap) = snap {
+        self.emit_snapshot(app, &snap);
+      }
+    }
     if previous_status != GroupReplyStatus::Done {
       self.resume_group_workflow_after_recovery(app, group_id, msg_id).await;
     }
@@ -2711,7 +2800,9 @@ impl SessionManager {
       locked.store.group_chats.iter().find(|group| group.id == group_id)
         .and_then(|group| group.messages.iter().find(|message| message.id == msg_id))
         .and_then(|message| message.sender.as_ref())
-        .is_some_and(|member| member.provider_id.is_dot())
+        .is_some_and(|member| {
+        member.provider_id.capabilities().history_pullback == HistoryPullback::Receipt
+      })
     };
     if is_dot_reply {
       return self.recover_unconfirmed_group_reply(app, &group_id, &msg_id).await?
@@ -2722,7 +2813,10 @@ impl SessionManager {
       locked.store.group_chats.iter().find(|group| group.id == group_id)
         .and_then(|group| group.messages.iter().find(|message| message.id == msg_id))
         .and_then(|message| message.sender.as_ref())
-        .is_some_and(|member| member.provider_id.is_muse() || member.provider_id.is_xiaodou())
+        .is_some_and(|member| {
+        member.provider_id.capabilities().history_pullback
+          == HistoryPullback::ProtocolHistory
+      })
     };
     if is_protocol_reply {
       return self.sync_protocol_group_reply(app, &group_id, &msg_id).await;
@@ -2806,7 +2900,7 @@ impl SessionManager {
         .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
         .unwrap_or_default();
       let adapter = site_adapters::resolve_adapter_for_host(&app_data_dir, &host);
-      let is_hark = host.contains("hark.com");
+      let is_hark = member_key.provider_id.capabilities().weak_context;
 
       let sync_js = build_group_sync_latest_js(&adapter, &prompt, match_original);
       let res = Self::eval_json_callback(&wv, &sync_js)
@@ -3494,7 +3588,10 @@ impl SessionManager {
 
   #[cfg_attr(not(desktop), allow(dead_code))]
   pub(super) fn clean_extracted_reply_text(raw: &str) -> String {
-    const SPEAKERS: [&str; 6] = ["Gemini", "ChatGPT", "Claude", "DeepSeek", "Grok", "Kimi"];
+    const SPEAKERS: [&str; 16] = [
+      "Gemini", "ChatGPT", "Claude", "DeepSeek", "Grok", "Kimi", "Qwen", "千问", "通义",
+      "豆包", "小豆", "Muse", "Hark", "Cue", "Dot", "Codex",
+    ];
     const VERBS: [&str; 3] = ["说", "said", "says"];
 
     let mut s = raw.trim();
@@ -3809,7 +3906,7 @@ impl SessionManager {
       .filter_map(|m| Self::resolve_member_alias_locked(&locked, m).map(|a| (m.clone(), a)))
       .collect();
 
-    let is_hark = member_key.provider_id.is_hark();
+    let is_hark = member_key.provider_id.capabilities().weak_context;
     let stripped_question = Self::strip_routing_mentions(raw_user_content, &member_pairs);
     let clean_question = {
       #[cfg_attr(not(desktop), allow(unused_mut))]

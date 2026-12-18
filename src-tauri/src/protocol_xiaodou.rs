@@ -1329,22 +1329,11 @@ impl XiaodouSseAccumulator {
 }
 
 fn xiaodou_is_pure_link(text: &str) -> bool {
-  let t = text.trim();
-  (t.starts_with("https://") || t.starts_with("http://"))
-    && !t.chars().any(char::is_whitespace)
+  crate::reply_capture::is_pure_link(text)
 }
 
-/// needle 是否已被 haystack 覆盖。纯链接只认整段相等：第一条里提到链接、
-/// 第二条单独发同一链接时，第二条不能被当成重复丢掉。
 fn xiaodou_text_covered_by(haystack: &str, needle: &str) -> bool {
-  let n = needle.trim();
-  if n.is_empty() {
-    return true;
-  }
-  if haystack.split("\n\n").any(|p| p.trim() == n) {
-    return true;
-  }
-  !xiaodou_is_pure_link(n) && haystack.contains(n)
+  crate::reply_capture::text_covered_by(&[haystack.to_string()], needle)
 }
 
 /// FULL_MSG_NOTIFY 的完整气泡与 patch blocks 流式文本合并去重。
@@ -1399,11 +1388,31 @@ fn extract_recent_bubbles(
   started_sec: i64,
   conversation_id: Option<&str>,
 ) -> Vec<(Option<String>, String)> {
+  extract_recent_bubbles_timed(messages, question_id, started_sec, conversation_id)
+    .into_iter()
+    .map(|(id, t, _)| (id, t))
+    .collect()
+}
+
+/// 同上，带气泡时间戳（毫秒）：单聊同步靠它判主动推送是否新于本地。
+fn extract_recent_bubbles_timed(
+  messages: &[Value],
+  question_id: Option<&str>,
+  started_sec: i64,
+  conversation_id: Option<&str>,
+) -> Vec<(Option<String>, String, u64)> {
   let target_conv = conversation_id.map(str::trim).filter(|v| !v.is_empty());
   let mut found: Vec<(i64, usize, Option<String>, String)> = Vec::new();
+  // 定位门计数：零回复复现时靠这行日志区分是哪道门关的。
+  let (mut n_user, mut n_conv_miss, mut n_conv_none, mut n_time_miss, mut n_empty_text) =
+    (0usize, 0usize, 0usize, 0usize, 0usize);
   for (idx, raw_msg) in messages.iter().enumerate() {
     let msg = normalize_recent_message(raw_msg);
-    if msg_user_type(&msg) != Some(2) {
+    // 角色门与流式口径统一：只排除明确的用户消息（user_type==1）；
+    // 历史条目 user_type 缺失/其他值时靠 conversation/qid 锚认领，
+    // 不再严格 ==2 一刀切（同步 qid=None 时曾因此必空）。
+    if msg_user_type(&msg) == Some(1) {
+      n_user += 1;
       continue;
     }
     let reply_id = msg_str_field(&msg, &["reply_id"]).unwrap_or_default();
@@ -1411,19 +1420,32 @@ fn extract_recent_bubbles(
       .or_else(|| msg.get("create_time_ms").and_then(|v| v.as_i64()).map(|ms| ms / 1000))
       .unwrap_or(0);
     let matches_qid = question_id.is_some_and(|q| !q.is_empty() && reply_id == q);
+    let mut conv_explicit_match = false;
     if let Some(target) = target_conv {
       match msg_str_field(&msg, &["conversation_id"]) {
-        Some(cid) if cid != target => continue,
-        None if !matches_qid => continue,
-        _ => {}
+        Some(cid) if cid != target => {
+          n_conv_miss += 1;
+          continue;
+        }
+        Some(_) => conv_explicit_match = true,
+        None if !matches_qid => {
+          n_conv_none += 1;
+          continue;
+        }
+        None => {}
       }
     }
-    let matches_time = create_time >= started_sec.saturating_sub(2);
+    // 时间门：create_time 缺失记 0 时，若 conversation 明确命中，
+    // 不因字段缺失整条丢弃（同步路径无 qid 豁免，曾必空）。
+    let matches_time = create_time >= started_sec.saturating_sub(2)
+      || (create_time == 0 && conv_explicit_match);
     if !matches_qid && !matches_time {
+      n_time_miss += 1;
       continue;
     }
     let txt = extract_text_from_message_obj(&msg).trim().to_string();
     if txt.is_empty() {
+      n_empty_text += 1;
       continue;
     }
     let bubble_id = msg_str_field(&msg, &["message_id", "msg_id", "id"])
@@ -1461,8 +1483,23 @@ fn extract_recent_bubbles(
     }
     found.push((create_time, idx, bubble_id, txt));
   }
+  if found.is_empty() && !messages.is_empty() {
+    eprintln!(
+      "[xiaodou] extract_recent_bubbles empty: total={} user={} conv_miss={} conv_none={} time_miss={} empty_text={} since={}",
+      messages.len(),
+      n_user,
+      n_conv_miss,
+      n_conv_none,
+      n_time_miss,
+      n_empty_text,
+      started_sec
+    );
+  }
   found.sort_by_key(|(t, idx, _, _)| (*t, *idx));
-  found.into_iter().map(|(_, _, id, t)| (id, t)).collect()
+  found
+    .into_iter()
+    .map(|(sec, _, id, t)| (id, t, if sec > 0 { (sec as u64) * 1000 } else { 0 }))
+    .collect()
 }
 
 fn find_assistant_replies_in_recent(
@@ -1493,39 +1530,9 @@ fn find_assistant_replies_in_recent(
   Some((joined, media))
 }
 
-/// 把回拉到的完整文本与流式已抓文本合并：互含取长者，否则把缺失的段落追加。
-/// 纯链接段落只认整段相等去重，第一条提到链接不吞第二条单独链接。
+/// 把回拉到的完整文本与流式已抓文本合并（通用核，见 reply_capture）。
 fn merge_reply_texts(streamed: &str, pulled: &str) -> String {
-  let streamed = streamed.trim();
-  let pulled = pulled.trim();
-  if pulled.is_empty() {
-    return streamed.to_string();
-  }
-  if streamed.is_empty() || pulled.contains(streamed) {
-    return pulled.to_string();
-  }
-  // 流式把多气泡粘成一段时（分隔符丢失），回拉的分段版本更干净。
-  let pulled_paras: Vec<&str> = pulled
-    .split("\n\n")
-    .map(str::trim)
-    .filter(|para| !para.is_empty())
-    .collect();
-  if pulled_paras.iter().all(|para| streamed.contains(para))
-    && streamed.len() <= pulled.len() + 8
-  {
-    return pulled.to_string();
-  }
-  if streamed.contains(pulled) {
-    return streamed.to_string();
-  }
-  let mut out = streamed.to_string();
-  for part in pulled_paras {
-    if !xiaodou_text_covered_by(&out, part) {
-      out.push_str("\n\n");
-      out.push_str(part);
-    }
-  }
-  out
+  crate::reply_capture::merge_reply_texts(streamed, pulled)
 }
 
 fn cookie_value(cookie_header: &str, key: &str) -> Option<String> {
@@ -1891,9 +1898,8 @@ pub async fn send_and_stream_reply(
       }
       Ok(None) => break,
       Err(e) => {
-        if acc.combined_text().is_empty() {
-          return ProtocolOutcome::FallbackWebView(format!("读取小豆流式响应失败: {e}"));
-        }
+        // 读流失败不早期返回：历史里可能已有回复，继续走回拉兜底。
+        eprintln!("[xiaodou] stream read error (fallthrough to pullback): {e}");
         break;
       }
     }
@@ -1911,10 +1917,11 @@ pub async fn send_and_stream_reply(
       return ProtocolOutcome::NeedsAuth(format!("小豆登录态已失效 ({code})"));
     }
   }
-  if let Some(ref err_msg) = acc.error_msg {
-    if acc.combined_text().is_empty() {
-      return ProtocolOutcome::FallbackWebView(err_msg.clone());
-    }
+  // 错误帧且流式为空也不早期返回：站点偶发 gateway-error 时历史里
+  // 可能已有回复，先回拉，回拉也空才报这个错误。
+  let stream_error = acc.error_msg.clone().filter(|_| acc.combined_text().is_empty());
+  if let Some(ref err_msg) = stream_error {
+    eprintln!("[xiaodou] stream error (fallthrough to pullback): {err_msg}");
   }
 
   let mut final_text = acc.combined_text();
@@ -1922,13 +1929,13 @@ pub async fn send_and_stream_reply(
   let mut pulled_section_id: Option<String> = None;
   // 流结束后无条件回拉最近会话补齐多气泡：不看 prompt/回复关键词猜
   // 有没有第二条。连续两轮回拉无增长、且至少等够约 2.5s 才停；
-  // 有增长就重置稳定计数继续确认；总上限 12s（空回复 8s 后走兜底）。
+  // 有增长就重置稳定计数继续确认；总上限 12s（空回复 20s 后走 watcher 兜底）。
   {
     let pull_started = Instant::now();
     let mut stable_rounds: u32 = 0;
     loop {
       let mut grew = false;
-      match pull_recent_conv(&client, cookie_header, 30).await {
+      match pull_recent_conv(&client, cookie_header, 100).await {
         ProtocolOutcome::Ok(snap) => {
           let pull_conv = acc.conversation_id.as_deref()
             .filter(|v| !v.trim().is_empty())
@@ -1968,7 +1975,7 @@ pub async fn send_and_stream_reply(
       }
       let elapsed = pull_started.elapsed();
       let cap = if final_text.is_empty() {
-        Duration::from_secs(8)
+        Duration::from_secs(20)
       } else {
         Duration::from_secs(12)
       };
@@ -1999,6 +2006,11 @@ pub async fn send_and_stream_reply(
   }
 
   if final_text.is_empty() && collected_media.is_empty() {
+    if let Some(err_msg) = stream_error {
+      return ProtocolOutcome::FallbackWebView(format!(
+        "{err_msg}。点「同步回复」可不重发直接拉取原对话。"
+      ));
+    }
     return ProtocolOutcome::FallbackWebView(
       "小豆这轮没有返回可显示的回复（可能还在生成，或被站点拦截）。点「同步回复」可不重发直接拉取原对话；点「前往查看」可到群聊专属对话确认。".to_string(),
     );
@@ -2025,7 +2037,7 @@ pub async fn send_and_stream_reply(
 }
 
 
-/// 群聊 follow-up / 同步回拉：limit=30、按绑定 conversation 过滤，
+/// 群聊 follow-up / 同步回拉：limit=100、按绑定 conversation 过滤，
 /// 返回 started_sec 之后的全部助手气泡。不发送、不触发远程回复。
 pub async fn fetch_group_history_bubbles(
   proxy_url: Option<&url::Url>,
@@ -2045,15 +2057,71 @@ pub async fn fetch_group_history_bubbles(
     Ok(c) => c,
     Err(e) => return ProtocolOutcome::FallbackWebView(e),
   };
-  match pull_recent_conv(&client, cookie_header, 30).await {
-    ProtocolOutcome::Ok(snap) => ProtocolOutcome::Ok(extract_recent_bubbles(
-      &snap.messages, None, started_sec, Some(&conv_id),
-    )),
+  // limit=100：recent_conv 是全局最近链，30 条很容易被其他会话
+  // （单聊/豆包 App 活动）挤掉群气泡，同步就拉不回。
+  match pull_recent_conv(&client, cookie_header, 100).await {
+    ProtocolOutcome::Ok(snap) => {
+      let bubbles = extract_recent_bubbles(&snap.messages, None, started_sec, Some(&conv_id));
+      eprintln!(
+        "[xiaodou] sync pull messages={} bubbles={} conv={} since={}",
+        snap.messages.len(),
+        bubbles.len(),
+        conv_id,
+        started_sec
+      );
+      ProtocolOutcome::Ok(bubbles)
+    }
     other => match other {
       ProtocolOutcome::NeedsAuth(m) => ProtocolOutcome::NeedsAuth(m),
       ProtocolOutcome::FallbackWebView(m) => ProtocolOutcome::FallbackWebView(m),
       _ => ProtocolOutcome::FallbackWebView("同步小豆群聊历史失败，请稍后点「同步回复」重试".to_string()),
     },
+  }
+}
+
+
+/// 单聊历史回拉：主动推送/豆包官方端产生的回复落在最近会话链里，
+/// 本地单聊记录没有。拉最近 100 条，排除群聊专属 conversation
+/// （防群消息串进单聊），其余 assistant 气泡按时间窗返回，
+/// 去重/判新由通用核 `reply_capture::direct_sync_new_bubbles` 做。
+pub async fn fetch_direct_history_bubbles(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  exclude_conversation_ids: &[String],
+  since_sec: i64,
+) -> ProtocolOutcome<Vec<(Option<String>, String, u64)>> {
+  if extract_xiaodou_session(cookie_header).is_none() {
+    return ProtocolOutcome::NeedsAuth("缺少小豆（豆包）登录 Cookie".to_string());
+  }
+  let client = match build_protocol_http_client(proxy_url, 30) {
+    Ok(c) => c,
+    Err(e) => return ProtocolOutcome::FallbackWebView(e),
+  };
+  match pull_recent_conv(&client, cookie_header, 100).await {
+    ProtocolOutcome::Ok(snap) => {
+      let kept: Vec<Value> = snap
+        .messages
+        .into_iter()
+        .filter(|raw| {
+          let msg = normalize_recent_message(raw);
+          match msg_str_field(&msg, &["conversation_id"]) {
+            Some(cid) => !exclude_conversation_ids.iter().any(|x| x == &cid),
+            None => true,
+          }
+        })
+        .collect();
+      let bubbles = extract_recent_bubbles_timed(&kept, None, since_sec, None);
+      eprintln!(
+        "[xiaodou] direct sync pull kept={} bubbles={} since={}",
+        kept.len(),
+        bubbles.len(),
+        since_sec
+      );
+      ProtocolOutcome::Ok(bubbles)
+    }
+    ProtocolOutcome::NeedsAuth(m) => ProtocolOutcome::NeedsAuth(m),
+    ProtocolOutcome::FallbackWebView(m) => ProtocolOutcome::FallbackWebView(m),
+    _ => ProtocolOutcome::FallbackWebView("同步小豆单聊历史失败".to_string()),
   }
 }
 
@@ -3014,6 +3082,27 @@ mod tests {
     let bubbles = extract_recent_bubbles(&msgs, None, 100, Some("g1"));
     let texts: Vec<&str> = bubbles.iter().map(|(_, t)| t.as_str()).collect();
     assert_eq!(texts, vec!["在", "在 https://www.baidu.com"]);
+  }
+
+  #[test]
+  fn sync_extract_tolerates_missing_user_type_and_create_time() {
+    // 同步路径 qid=None：历史条目 user_type/create_time 字段缺失时，
+    // 只要 conversation 明确命中就应认领（曾严格 ==2 + 时间门必空，
+    // 是零回复后同步拉不回的一环）。用户消息（==1）仍排除，
+    // 其他会话仍排除（防串话）。
+    let msgs = vec![
+      json!({ "message_id": "m1", "conversation_id": "g1",
+        "content": "{\"text\":\"在\"}" }),
+      json!({ "message_id": "m2", "conversation_id": "g1",
+        "content": "{\"text\":\"https://www.baidu.com\"}" }),
+      json!({ "user_type": 1, "message_id": "u1", "conversation_id": "g1",
+        "create_time": 100, "content": "{\"text\":\"用户的话\"}" }),
+      json!({ "user_type": 2, "message_id": "x1", "conversation_id": "other",
+        "create_time": 100, "content": "{\"text\":\"别的会话\"}" }),
+    ];
+    let bubbles = extract_recent_bubbles(&msgs, None, 100, Some("g1"));
+    let texts: Vec<&str> = bubbles.iter().map(|(_, t)| t.as_str()).collect();
+    assert_eq!(texts, vec!["在", "https://www.baidu.com"]);
   }
 
   #[test]

@@ -80,6 +80,97 @@ impl ProviderId {
     self.0.starts_with("custom-") && self.0.len() > "custom-".len()
   }
 
+  /// 成员能力注册表：回复抓取/合并/拆分/历史回拉/同步重试/错误状态
+  /// 的通用机制全部按能力标志套用（见 `crate::reply_capture`），
+  /// 执行层不许再写 `if is_xxx()` 成员特判。新成员接入 = 在这里
+  /// 注册一行能力 + 写自己的协议适配层（帧格式/鉴权/会话 id），
+  /// 其余自动生效。未注册的成员默认网页成员能力（WebView 抓取、
+  /// 页面同步），不会被误当成某个已有协议成员。
+  pub fn capabilities(&self) -> MemberCapabilities {
+    match self.as_str() {
+      "muse" => MemberCapabilities {
+        transport: MemberTransport::Protocol(ProtocolKind::Muse),
+        history_pullback: HistoryPullback::ProtocolHistory,
+        force_protocol: false,
+        no_webview_fallback: true,
+        native_uploads: true,
+        summary_sync_to_direct: true,
+        direct_history_sync: true,
+        async_dispatch: false,
+        weak_context: false,
+      },
+      "xiaodou" => MemberCapabilities {
+        transport: MemberTransport::Protocol(ProtocolKind::Xiaodou),
+        history_pullback: HistoryPullback::ProtocolHistory,
+        force_protocol: true,
+        no_webview_fallback: true,
+        native_uploads: true,
+        summary_sync_to_direct: true,
+        direct_history_sync: true,
+        async_dispatch: false,
+        weak_context: false,
+      },
+      "cue" => MemberCapabilities {
+        transport: MemberTransport::Protocol(ProtocolKind::Cue),
+        history_pullback: HistoryPullback::Listener,
+        force_protocol: true,
+        no_webview_fallback: true,
+        native_uploads: false,
+        summary_sync_to_direct: false,
+        direct_history_sync: false,
+        async_dispatch: false,
+        weak_context: false,
+      },
+      "dot" => MemberCapabilities {
+        transport: MemberTransport::Protocol(ProtocolKind::Dot),
+        history_pullback: HistoryPullback::Receipt,
+        force_protocol: false,
+        no_webview_fallback: true,
+        native_uploads: false,
+        summary_sync_to_direct: false,
+        direct_history_sync: false,
+        async_dispatch: true,
+        weak_context: false,
+      },
+      "hark" => MemberCapabilities {
+        transport: MemberTransport::Protocol(ProtocolKind::Hark),
+        history_pullback: HistoryPullback::None,
+        force_protocol: false,
+        no_webview_fallback: false,
+        native_uploads: true,
+        summary_sync_to_direct: false,
+        direct_history_sync: false,
+        async_dispatch: false,
+        weak_context: true,
+      },
+      "api" | "cli" => MemberCapabilities {
+        transport: MemberTransport::External,
+        history_pullback: HistoryPullback::None,
+        force_protocol: false,
+        no_webview_fallback: true,
+        native_uploads: true,
+        summary_sync_to_direct: false,
+        direct_history_sync: false,
+        async_dispatch: false,
+        weak_context: false,
+      },
+      // 网页成员（chatgpt/claude/gemini/deepseek/kimi/qwen/grok/
+      // codex/instinct/custom-* 及未来新站点）：WebView 抓取 +
+      // 页面读回同步，站点差异只进 site_adapters。
+      _ => MemberCapabilities {
+        transport: MemberTransport::WebView,
+        history_pullback: HistoryPullback::WebPage,
+        force_protocol: false,
+        no_webview_fallback: false,
+        native_uploads: false,
+        summary_sync_to_direct: false,
+        direct_history_sync: false,
+        async_dispatch: false,
+        weak_context: false,
+      },
+    }
+  }
+
   pub fn parse(value: &str) -> Option<Self> {
     let clean = value.trim().to_ascii_lowercase();
     let id = Self(clean);
@@ -97,6 +188,72 @@ impl ProviderId {
       }
     } else {
       None
+    }
+  }
+}
+
+/// 原生协议种类。新增协议成员在此加一个变体 + 适配层，
+/// 分发处 match 必须穷尽，漏改直接编译报错，不会 else 落到别人头上。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProtocolKind {
+  Muse,
+  Xiaodou,
+  Cue,
+  Dot,
+  Hark,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemberTransport {
+  Protocol(ProtocolKind),
+  WebView,
+  External,
+}
+
+/// 历史回拉兜底方式：决定 follow-up watcher 与「同步回复」走哪条
+/// 通用路径。`ProtocolHistory` = 拉群专属会话历史气泡（watcher +
+/// 同步重试）；`Listener` = 长驻事件监听补气泡；`Receipt` = 按
+/// 提交回执恢复原请求；`WebPage` = 从网页读回最新回复；
+/// `None` = 无历史可拉（API/CLI/Hark），靠整轮重试。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryPullback {
+  ProtocolHistory,
+  Listener,
+  Receipt,
+  WebPage,
+  None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemberCapabilities {
+  pub transport: MemberTransport,
+  pub history_pullback: HistoryPullback,
+  /// 协议开关关闭时仍强制协议（无网页隔离形态的成员）。
+  pub force_protocol: bool,
+  /// 协议失败不回落 WebView（回落会污染单聊记录的成员）。
+  pub no_webview_fallback: bool,
+  /// 附件真上传；false 时 prompt 里加文字说明代替。
+  pub native_uploads: bool,
+  /// 指挥官结论摘要同步回单聊记录。
+  pub summary_sync_to_direct: bool,
+  /// 单聊打开/静默同步时回拉远程单聊历史，补主动推送与官方端
+  /// 产生的消息（ProtocolHistory 成员；Cue 走 Listener、Dot 走
+  /// Receipt watcher、Hark 无历史接口，均不走此路）。
+  pub direct_history_sync: bool,
+  /// 异步派单型指挥官（空派单摘要即最终答复）。
+  pub async_dispatch: bool,
+  /// 上下文弱、prompt 需瘦身适配的成员（原 is_hark bool 语义）。
+  pub weak_context: bool,
+}
+
+impl MemberCapabilities {
+  pub fn is_protocol(&self) -> bool {
+    matches!(self.transport, MemberTransport::Protocol(_))
+  }
+  pub fn protocol_kind(&self) -> Option<ProtocolKind> {
+    match self.transport {
+      MemberTransport::Protocol(kind) => Some(kind),
+      _ => None,
     }
   }
 }
@@ -540,4 +697,45 @@ pub fn is_verified_callback_origin(spec: &ProviderSpec, url: &Url) -> bool {
     .callback_origins
     .iter()
     .any(|allowed| allowed.eq_ignore_ascii_case(&origin))
+}
+
+#[cfg(test)]
+mod capability_tests {
+  use super::*;
+
+  #[test]
+  fn capabilities_registry_covers_all_member_kinds() {
+    // 原生协议成员：可回拉/监听/回执三类兜底齐全。
+    assert_eq!(
+      ProviderId::muse().capabilities().history_pullback,
+      HistoryPullback::ProtocolHistory
+    );
+    assert_eq!(
+      ProviderId::xiaodou().capabilities().history_pullback,
+      HistoryPullback::ProtocolHistory
+    );
+    assert_eq!(
+      ProviderId::cue().capabilities().history_pullback,
+      HistoryPullback::Listener
+    );
+    assert_eq!(
+      ProviderId::dot().capabilities().history_pullback,
+      HistoryPullback::Receipt
+    );
+    assert!(ProviderId::dot().capabilities().async_dispatch);
+    assert!(ProviderId::hark().capabilities().weak_context);
+    // API/CLI：外部传输，无历史回拉。
+    assert_eq!(
+      ProviderId::api().capabilities().transport,
+      MemberTransport::External
+    );
+    // 网页成员与未来新站点：默认 WebView + 页面同步，
+    // 绝不被误当成某个已有协议成员。
+    for id in ["chatgpt", "qwen", "claude", "custom-future-ai"] {
+      let caps = ProviderId(id.to_string()).capabilities();
+      assert_eq!(caps.transport, MemberTransport::WebView, "{id}");
+      assert_eq!(caps.history_pullback, HistoryPullback::WebPage, "{id}");
+      assert!(!caps.is_protocol(), "{id}");
+    }
+  }
 }

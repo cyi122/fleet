@@ -356,6 +356,30 @@ impl SessionManager {
     }
     self.last_sync_timestamp.store(now, Ordering::SeqCst);
 
+    // 静默同步顺带回拉各协议成员单聊历史：app 在前台时主动推送
+    // 也能及时补进单聊并提醒（后台被系统挂起时靠打开单聊补）。
+    {
+      let keys: Vec<AccountKey> = {
+        let locked = self.inner.lock().await;
+        locked
+          .store
+          .accounts
+          .iter()
+          .filter(|a| {
+            a.auth_state == AuthState::Authenticated
+              && a.provider_id.capabilities().direct_history_sync
+          })
+          .map(|a| AccountKey {
+            provider_id: a.provider_id.clone(),
+            uuid: a.uuid.clone(),
+          })
+          .collect()
+      };
+      for key in keys {
+        self.spawn_direct_history_sync(app, key);
+      }
+    }
+
     #[cfg(not(desktop))]
     {
       let _ = isolate_same_proxy;
@@ -610,6 +634,9 @@ impl SessionManager {
     key: AccountKey,
     is_cold_start: bool,
   ) -> Result<ManagerSnapshot, String> {
+    // 打开单聊即回拉远程单聊历史：主动推送/官方端回复补进本地
+    // 记录（通用机制，能力标志决定成员，20s 冷却防重复打接口）。
+    self.spawn_direct_history_sync(app, key.clone());
     {
       let locked = self.inner.lock().await;
       if locked.active_group_id.is_none() {

@@ -18,6 +18,7 @@ mod protocol_muse;
 mod protocol_xiaodou;
 mod providers;
 mod proxy_bridge;
+mod reply_capture;
 mod self_hosted_sync;
 mod session_manager;
 mod singbox_sidecar;

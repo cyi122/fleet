@@ -1844,7 +1844,25 @@ fn evaluate_hark_poll_state_inner(
         all_media_items.extend(m.artifacts.iter().cloned());
         all_media_items.extend(m.attachments.iter().cloned());
       }
-      return Some(HarkPollDecision::Complete(best.content.clone(), all_media_items));
+      // 多气泡不丢弃：以最长一条为主，其余未被覆盖的助手气泡
+      // （如单独链接条）按通用去重核追加，不再只返回最长一条。
+      let others: Vec<(Option<String>, String)> = new_assistant
+        .iter()
+        .filter(|m| m.id != best.id && !m.content.trim().is_empty())
+        .map(|m| (Some(m.id.clone()), m.content.clone()))
+        .collect();
+      let extra = crate::reply_capture::followup_new_bubbles(
+        &[best.content.clone()],
+        &others,
+      );
+      let mut full = best.content.clone();
+      for (_, text) in extra {
+        if !full.trim().is_empty() {
+          full.push_str("\n\n");
+        }
+        full.push_str(text.trim());
+      }
+      return Some(HarkPollDecision::Complete(full, all_media_items));
     }
   } else if any_active {
     *idle_deadline = (Instant::now() + Duration::from_secs(60)).min(hard_deadline);

@@ -4,7 +4,8 @@ use crate::note_agent;
 use crate::platform::{self, current_platform_name, ProxyTestResult};
 use crate::providers::{
   all_provider_infos, classify_top_level_url, is_verified_callback_origin, resolve_provider,
-  NavigationDecision, ProviderId, ProviderInfo, ProviderSpec,
+  HistoryPullback, MemberTransport, NavigationDecision, ProtocolKind, ProviderId, ProviderInfo,
+  ProviderSpec,
 };
 #[cfg(desktop)]
 use crate::site_adapters::SiteAdapterConfig;

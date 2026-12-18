@@ -280,6 +280,25 @@ pub fn build_openai_endpoint(base_url: &str) -> String {
   }
 }
 
+/// 从 OpenAI 兼容 content 字段抽文本：字符串、或 parts 数组
+/// （[{type:"text",text:"…"}]，GLM/千问等部分厂商流式也用数组）。
+/// reasoning_content 不算正文，不抽。
+pub fn extract_openai_content_text(content: &Value) -> Option<String> {
+  if let Some(text) = content.as_str() {
+    return (!text.is_empty()).then(|| text.to_string());
+  }
+  let parts = content.as_array()?;
+  let mut out = String::new();
+  for part in parts {
+    if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
+      out.push_str(text);
+    } else if let Some(text) = part.as_str() {
+      out.push_str(text);
+    }
+  }
+  (!out.is_empty()).then_some(out)
+}
+
 pub fn extract_openai_sse_delta(line: &str) -> Option<String> {
   let trimmed = line.trim();
   let payload = trimmed.strip_prefix("data:")?.trim();
@@ -288,30 +307,20 @@ pub fn extract_openai_sse_delta(line: &str) -> Option<String> {
   }
   let parsed: Value = serde_json::from_str(payload).ok()?;
   let choice = parsed.get("choices")?.get(0)?;
-  if let Some(text) = choice
-    .get("delta")
-    .and_then(|d| d.get("content"))
+  for key in ["delta", "message"] {
+    if let Some(text) = choice
+      .get(key)
+      .and_then(|d| d.get("content"))
+      .and_then(extract_openai_content_text)
+    {
+      return Some(text);
+    }
+  }
+  choice
+    .get("text")
     .and_then(|v| v.as_str())
-  {
-    if !text.is_empty() {
-      return Some(text.to_string());
-    }
-  }
-  if let Some(text) = choice
-    .get("message")
-    .and_then(|m| m.get("content"))
-    .and_then(|v| v.as_str())
-  {
-    if !text.is_empty() {
-      return Some(text.to_string());
-    }
-  }
-  if let Some(text) = choice.get("text").and_then(|v| v.as_str()) {
-    if !text.is_empty() {
-      return Some(text.to_string());
-    }
-  }
-  None
+    .filter(|t| !t.is_empty())
+    .map(str::to_string)
 }
 
 #[cfg_attr(not(desktop), allow(dead_code))]
@@ -611,7 +620,11 @@ where
   });
   // Groq free tier caps output tokens per minute at 1000; without an
   // explicit max_tokens it reserves 2048 and rejects with HTTP 429.
-  if agent.base_url.contains("api.groq.com") {
+  if url::Url::parse(agent.base_url.trim())
+    .ok()
+    .and_then(|u| u.host_str().map(str::to_string))
+    .is_some_and(|host| host == "api.groq.com")
+  {
     body["max_tokens"] = serde_json::json!(1000);
   }
 
@@ -679,7 +692,7 @@ where
       .and_then(|c| c.get(0))
       .and_then(|c0| c0.get("message"))
       .and_then(|m| m.get("content"))
-      .and_then(|v| v.as_str())
+      .and_then(extract_openai_content_text)
       .map(|s| s.trim().to_string())
       .filter(|s| !s.is_empty())
       .ok_or_else(|| "API 返回的 JSON 中缺少回复内容".to_string())?;
@@ -731,9 +744,9 @@ where
         .and_then(|c| c.get(0))
         .and_then(|c0| c0.get("message"))
         .and_then(|m| m.get("content"))
-        .and_then(|v| v.as_str())
+        .and_then(extract_openai_content_text)
       {
-        accumulated = content.to_string();
+        accumulated = content;
       }
     }
   }
@@ -1623,6 +1636,19 @@ where
 
 #[cfg(test)]
 mod tests {
+  #[test]
+  fn sse_delta_extracts_array_parts_content() {
+    // 部分厂商（GLM/千问等）流式 content 是 parts 数组，
+    // 只认字符串会整段丢弃判空。
+    let line = r#"data: {"choices":[{"delta":{"content":[{"type":"text","text":"在"},{"type":"text","text":"的"}]}}]}"#;
+    assert_eq!(extract_openai_sse_delta(line).as_deref(), Some("在的"));
+    let line2 = r#"data: {"choices":[{"message":{"content":[{"type":"text","text":"完整回复"}]}}]}"#;
+    assert_eq!(extract_openai_sse_delta(line2).as_deref(), Some("完整回复"));
+    // reasoning_content 不是正文。
+    let line3 = r#"data: {"choices":[{"delta":{"reasoning_content":"思考中","content":""}}]}"#;
+    assert_eq!(extract_openai_sse_delta(line3), None);
+  }
+
   use super::{
     build_cli_args_and_stdin, build_openai_endpoint, build_openai_user_content,
     classify_openai_api_error, extract_openai_sse_delta, normalize_external_agent_input,
