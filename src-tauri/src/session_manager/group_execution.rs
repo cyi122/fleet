@@ -69,6 +69,25 @@ pub(super) fn protocol_followup_new_bubbles(
   out
 }
 
+/// Muse 两气泡在 Done 前被合并成一段（「在\n\nhttps://…」）时，
+/// 非指挥官一行折叠只露第一条、链接像丢了一样。尾部纯链接段拆出来
+/// 作为独立 reply_to 气泡显示；返回 (首段, 链接段)。
+fn split_trailing_pure_link_bubble(text: &str) -> Option<(String, String)> {
+  let paras: Vec<&str> = text
+    .split("\n\n")
+    .map(str::trim)
+    .filter(|p| !p.is_empty())
+    .collect();
+  if paras.len() < 2 {
+    return None;
+  }
+  let last = paras[paras.len() - 1];
+  if !protocol_is_pure_link(last) {
+    return None;
+  }
+  Some((paras[..paras.len() - 1].join("\n\n"), last.to_string()))
+}
+
 /// 仅 context 上限才自动新开对话续答一次；额度/限流/图片等一律不重试。
 pub(super) fn context_limit_should_retry(kind: &str, already_retried: bool) -> bool {
   kind == "context" && !already_retried
@@ -158,9 +177,14 @@ impl SessionManager {
       let hard_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
       let mut idle_deadline =
         (tokio::time::Instant::now() + std::time::Duration::from_secs(180)).min(hard_deadline);
+      // 首查提前到 2s：第二气泡常已落历史，8s 首查窗口内同成员下一轮
+      // 发送会 cancel 本 watcher，气泡就永远补不回来。
+      let mut first_poll = true;
       loop {
+        let wait = if first_poll { 2 } else { 8 };
+        first_poll = false;
         tokio::select! {
-          _ = tokio::time::sleep(std::time::Duration::from_secs(8)) => {}
+          _ = tokio::time::sleep(std::time::Duration::from_secs(wait)) => {}
           _ = cancel_rx.changed() => { if *cancel_rx.borrow() { break; } }
         }
         if *cancel_rx.borrow() { break; }
@@ -858,17 +882,68 @@ impl SessionManager {
             .update_group_message_media(app, group_id, msg_id, cached_media)
             .await;
         }
+        // Muse 两气泡合并成一段时把尾部纯链接拆成独立气泡显示
+        // （一行折叠否则只露第一条）；clean_text 本身保持完整，
+        // 指挥官汇总/派活解析仍用全文，watcher existing 含两段不重复补。
+        let muse_link_split = if member_key.provider_id.is_muse() {
+          split_trailing_pure_link_bubble(&clean_text)
+        } else {
+          None
+        };
+        let display_text = muse_link_split
+          .as_ref()
+          .map(|(head, _)| head.clone())
+          .unwrap_or_else(|| clean_text.clone());
         self
           .update_group_message_state(
             app,
             group_id,
             msg_id,
             GroupReplyStatus::Done,
-            Some(clean_text.clone()),
+            Some(display_text),
             Some(None),
             true,
           )
           .await;
+        if let Some((_, link)) = muse_link_split {
+          let snap = {
+            let mut locked = self.inner.lock().await;
+            let alias = Self::resolve_member_alias_locked(&locked, member_key)
+              .unwrap_or_else(|| member_key.uuid.chars().take(6).collect());
+            let mut snap = None;
+            if let Some(g) = locked.store.group_chats.iter_mut().find(|g| g.id == group_id) {
+              let follow_id = format!("proto-grp-{msg_id}-link");
+              if !g.messages.iter().any(|m| m.id == follow_id) {
+                g.messages.push(GroupChatMessage {
+                  id: follow_id,
+                  role: "assistant".to_string(),
+                  sender: Some(member_key.clone()),
+                  sender_name: alias,
+                  content: link,
+                  created_at_ms: now_ms(),
+                  status: GroupReplyStatus::Done,
+                  targets: Vec::new(),
+                  error: None,
+                  stage_label: None,
+                  hop_depth,
+                  auto_routed_channel: None,
+                  media: Vec::new(),
+                  pending_approval: None,
+                  remote_id: None,
+                  note_actions: Vec::new(),
+                  reply_to_id: Some(msg_id.to_string()),
+                  task: None,
+                });
+                locked.persist_or_notify(MessageWrites::All);
+                snap = Some(Self::snapshot_from_locked(&locked));
+              }
+            }
+            snap
+          };
+          if let Some(snap) = snap {
+            self.emit_snapshot(app, &snap);
+          }
+        }
         if member_key.provider_id.is_cue() {
           let (last_eid, asst_rid) = cue_followup_meta.unwrap_or((None, None));
           self.spawn_group_cue_followup_watcher(
@@ -3922,6 +3997,19 @@ mod protocol_followup_tests {
     let bubbles = vec![(None, "第一条\n\n第二条".to_string())];
     let fresh = protocol_followup_new_bubbles(&existing, &bubbles);
     assert_eq!(fresh, vec![(None, "第二条".to_string())]);
+  }
+
+  #[test]
+  fn split_trailing_pure_link_bubble_for_display() {
+    // 两气泡在 Done 前合并成一段时，非指挥官一行折叠只露第一条；
+    // 尾部纯链接段必须拆成独立 reply_to 气泡显示。
+    assert_eq!(
+      split_trailing_pure_link_bubble("在\n\nhttps://www.baidu.com"),
+      Some(("在".to_string(), "https://www.baidu.com".to_string()))
+    );
+    assert_eq!(split_trailing_pure_link_bubble("只有一条 https://www.baidu.com"), None);
+    assert_eq!(split_trailing_pure_link_bubble("第一段\n\n第二段说明"), None);
+    assert_eq!(split_trailing_pure_link_bubble("https://www.baidu.com"), None);
   }
 
   #[test]

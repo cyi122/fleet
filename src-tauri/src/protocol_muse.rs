@@ -3584,30 +3584,124 @@ async fn resolve_muse_media_candidates(
   }
 }
 
+fn normalize_muse_role(raw: &str) -> String {
+  let r = raw.trim().to_ascii_lowercase();
+  if r == "user"
+    || r == "human"
+    || r.ends_with(".user")
+    || r.ends_with("_user")
+    || r.starts_with("user_")
+    || r.starts_with("user.")
+  {
+    "user".to_string()
+  } else if r == "assistant"
+    || r == "model"
+    || r.ends_with(".assistant")
+    || r.ends_with("_assistant")
+    || r.starts_with("assistant_")
+    || r.starts_with("assistant.")
+  {
+    "assistant".to_string()
+  } else {
+    r
+  }
+}
+
 fn history_entry_role(entry: &Value) -> String {
   let payload = entry.get("payload").unwrap_or(entry);
-  if let Some(r) = entry
-    .get("role")
-    .or_else(|| payload.get("role"))
-    .and_then(|v| v.as_str())
+  for container in [
+    Some(entry),
+    Some(payload),
+    entry.get("message"),
+    payload.get("message"),
+  ]
+  .into_iter()
+  .flatten()
   {
-    return r.trim().to_ascii_lowercase();
+    if let Some(r) = container.get("role").and_then(|v| v.as_str()) {
+      return normalize_muse_role(r);
+    }
   }
   let ev_or_type = entry
     .get("event")
     .or_else(|| entry.get("type"))
+    .or_else(|| payload.get("event"))
     .or_else(|| payload.get("type"))
     .and_then(|v| v.as_str())
-    .unwrap_or("")
-    .trim()
-    .to_ascii_lowercase();
-  if ev_or_type == "message.user" || ev_or_type.ends_with(".user") {
-    "user".to_string()
-  } else if ev_or_type == "message.assistant" || ev_or_type.ends_with(".assistant") {
-    "assistant".to_string()
-  } else {
-    ev_or_type
+    .unwrap_or("");
+  normalize_muse_role(ev_or_type)
+}
+
+/// role=user 的 tool_result 条目（Anthropic transcript 形状）不是新一轮
+/// 用户消息，不能当轮次边界，否则两气泡夹一次工具调用时第二气泡被切掉。
+fn muse_value_is_tool_result(v: &Value) -> bool {
+  let payload = v.get("payload").unwrap_or(v);
+  for container in [v, payload] {
+    for key in ["event", "type"] {
+      if container
+        .get(key)
+        .and_then(|t| t.as_str())
+        .is_some_and(|t| t.to_ascii_lowercase().contains("tool_result"))
+      {
+        return true;
+      }
+    }
+    if container.get("tool_result").is_some() || container.get("tool_use_id").is_some() {
+      // 裸 tool_use_id 也可能挂在 assistant tool_use part 上，只认 user 侧。
+      if history_entry_role(v) == "user" {
+        return true;
+      }
+    }
+    for content in [
+      container.get("content"),
+      container.get("message").and_then(|m| m.get("content")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+      if let Some(parts) = content.as_array() {
+        if !parts.is_empty()
+          && parts.iter().all(|p| {
+            p.get("type")
+              .and_then(|t| t.as_str())
+              .is_some_and(|t| t.to_ascii_lowercase().contains("tool_result"))
+          })
+        {
+          return true;
+        }
+      }
+    }
   }
+  false
+}
+
+fn history_entry_is_turn_boundary_user(entry: &Value) -> bool {
+  history_entry_role(entry) == "user" && !muse_value_is_tool_result(entry)
+}
+
+fn muse_history_entries_array(hist_val: &Value) -> Option<&Vec<Value>> {
+  let mut roots: Vec<&Value> = vec![hist_val];
+  for key in ["data", "result"] {
+    if let Some(v) = hist_val.get(key) {
+      roots.push(v);
+      for key2 in ["data", "result"] {
+        if let Some(v2) = v.get(key2) {
+          roots.push(v2);
+        }
+      }
+    }
+  }
+  for root in roots {
+    if let Some(arr) = root.as_array() {
+      return Some(arr);
+    }
+    for key in ["chat_events", "messages", "items", "events", "history"] {
+      if let Some(arr) = root.get(key).and_then(|v| v.as_array()) {
+        return Some(arr);
+      }
+    }
+  }
+  None
 }
 
 fn history_entry_matches_id(entry: &Value, target: &str) -> bool {
@@ -3637,30 +3731,33 @@ fn current_turn_history_entries<'a>(
   seen_message_ids: &HashSet<String>,
   reply_text: &str,
 ) -> Vec<&'a Value> {
-  let root = hist_val.get("data").unwrap_or(hist_val);
-  let Some(entries) = root
-    .get("chat_events")
-    .or_else(|| root.get("messages"))
-    .or_else(|| root.get("items"))
-    .and_then(|v| v.as_array())
-    .or_else(|| hist_val.as_array())
-  else {
+  let Some(entries) = muse_history_entries_array(hist_val) else {
     return Vec::new();
   };
   if entries.is_empty() {
     return Vec::new();
   }
+  let boundary_end = |from: usize| -> usize {
+    entries[from..]
+      .iter()
+      .position(|e| history_entry_is_turn_boundary_user(e))
+      .map(|pos| from + pos)
+      .unwrap_or(entries.len())
+  };
 
   let matched_user_idx = if !sent_node_id.is_empty() {
-    entries
-      .iter()
-      .rposition(|e| history_entry_role(e) == "user" && history_entry_matches_id(e, sent_node_id))
+    entries.iter().rposition(|e| {
+      history_entry_is_turn_boundary_user(e) && history_entry_matches_id(e, sent_node_id)
+    })
   } else {
     None
   };
   let start_idx = if let Some(idx) = matched_user_idx {
     idx + 1
-  } else if let Some(last_u) = entries.iter().rposition(|e| history_entry_role(e) == "user") {
+  } else if let Some(last_u) = entries
+    .iter()
+    .rposition(|e| history_entry_is_turn_boundary_user(e))
+  {
     last_u + 1
   } else if !seen_message_ids.is_empty() {
     entries
@@ -3671,16 +3768,43 @@ fn current_turn_history_entries<'a>(
     entries.len()
   };
 
+  let end_idx = boundary_end(start_idx.min(entries.len()));
+  let tail = &entries[start_idx.min(entries.len())..end_idx];
+
+  // watcher/sync 回拉时 sent=""、seen=∅，reply_text 是本地已有气泡
+  // join 出的 hint。旧逻辑完全不用 hint、只切最后一条 user 之后：
+  // 历史尾部有系统注入的 user 条目（或 user 条目不在窗口内）时，
+  // 本轮气泡整体被切掉，第二气泡永远补不回来。hint 段落不在 tail
+  // 里时，按 hint 锚定到含该段落的最后一条 assistant 条目，
+  // 取到下一条真 user 边界为止。
+  if matched_user_idx.is_none() {
+    let hint_paras: Vec<&str> = reply_text
+      .split("\n\n")
+      .map(str::trim)
+      .filter(|p| !p.is_empty())
+      .collect();
+    if !hint_paras.is_empty() {
+      let entry_has_hint = |e: &Value| -> bool {
+        extract_history_entry_bubbles(e, true).iter().any(|(_, t)| {
+          t.split("\n\n")
+            .map(str::trim)
+            .any(|para| hint_paras.contains(&para))
+        })
+      };
+      if !tail.iter().any(|e| entry_has_hint(e)) {
+        if let Some(anchor) = entries.iter().rposition(|e| {
+          history_entry_role(e) != "user" && entry_has_hint(e)
+        }) {
+          let anchor_end = boundary_end(anchor + 1);
+          return entries[anchor..anchor_end].iter().collect();
+        }
+      }
+    }
+  }
+
   if start_idx >= entries.len() {
     return Vec::new();
   }
-
-  let end_idx = entries[start_idx..]
-    .iter()
-    .position(|e| history_entry_role(e) == "user")
-    .map(|pos| start_idx + pos)
-    .unwrap_or(entries.len());
-  let tail = &entries[start_idx..end_idx];
 
   if matched_user_idx.is_none() && !seen_message_ids.is_empty() {
     let any_id_match = tail
@@ -3734,7 +3858,15 @@ fn extract_current_turn_history_media_candidates(
 
 fn history_entry_message_id(entry: &Value) -> Option<String> {
   let payload = entry.get("payload").unwrap_or(entry);
-  for container in [entry, payload] {
+  for container in [
+    Some(entry),
+    Some(payload),
+    entry.get("message"),
+    payload.get("message"),
+  ]
+  .into_iter()
+  .flatten()
+  {
     for key in ["message_id", "node_id", "id"] {
       if let Some(s) = container
         .get(key)
@@ -3789,16 +3921,30 @@ fn muse_content_parts_text(parts: &[Value]) -> String {
   bubble
 }
 
-fn muse_bubble_text_from_message_obj(m: &Value) -> String {
-  // display_text 是用户可见的渲染文本，优先于原始 content。
-  if let Some(dt) = m
-    .get("display_text")
-    .or_else(|| m.get("displayText"))
-    .and_then(|v| v.as_str())
-    .filter(|t| !t.trim().is_empty())
-  {
+/// display_text 与 content 合并：display 优先，但 content 里 display
+/// 未覆盖的段落（第二气泡常只落在 content、display 停在第一条）
+/// 必须补上，不能被 display_text 吞掉。
+fn muse_merge_display_and_content(display: &str, content: &str) -> String {
+  let dt = display.trim();
+  let ct = content.trim();
+  if dt.is_empty() {
+    return ct.to_string();
+  }
+  if ct.is_empty() || dt == ct {
     return dt.to_string();
   }
+  let mut out = dt.to_string();
+  for para in ct.split("\n\n").map(str::trim).filter(|p| !p.is_empty()) {
+    let covered = dt.split("\n\n").any(|p| p.trim() == para) || dt.contains(para);
+    if !covered {
+      out.push_str("\n\n");
+      out.push_str(para);
+    }
+  }
+  out
+}
+
+fn muse_content_text_of(m: &Value) -> String {
   if let Some(parts) = m.get("content").and_then(|c| c.as_array()) {
     return muse_content_parts_text(parts);
   }
@@ -3806,6 +3952,15 @@ fn muse_bubble_text_from_message_obj(m: &Value) -> String {
     return t.to_string();
   }
   String::new()
+}
+
+fn muse_bubble_text_from_message_obj(m: &Value) -> String {
+  let dt = m
+    .get("display_text")
+    .or_else(|| m.get("displayText"))
+    .and_then(|v| v.as_str())
+    .unwrap_or("");
+  muse_merge_display_and_content(dt, &muse_content_text_of(m))
 }
 
 fn split_muse_message_breaks(text: &str) -> Vec<String> {
@@ -3828,14 +3983,15 @@ fn extract_history_entry_bubbles(
   for container in [payload, entry] {
     if let Some(transcript) = parse_muse_transcript(container.get("transcript")) {
       if let Some(msgs) = transcript.get("messages").and_then(|m| m.as_array()) {
+        // tool_result 的 role=user 不是轮次边界（见上）。
         let start_idx = msgs
           .iter()
-          .rposition(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
+          .rposition(|m| history_entry_is_turn_boundary_user(m))
           .map(|idx| idx + 1)
           .unwrap_or(0);
         let bubbles: Vec<(Option<String>, String)> = msgs[start_idx..]
           .iter()
-          .filter(|m| m.get("role").and_then(|r| r.as_str()) == Some("assistant"))
+          .filter(|m| history_entry_role(m) == "assistant")
           .map(|m| {
             let mid = m
               .get("message_id")
@@ -3863,35 +4019,39 @@ fn extract_history_entry_bubbles(
       }
     }
   }
-  for container in [entry, payload] {
-    for key in ["display_text", "displayText"] {
-      if let Some(dt) = container
-        .get(key)
+  let containers: Vec<&Value> = [
+    Some(entry),
+    Some(payload),
+    entry.get("message"),
+    payload.get("message"),
+  ]
+  .into_iter()
+  .flatten()
+  .collect();
+  let display = containers
+    .iter()
+    .find_map(|c| {
+      c.get("display_text")
+        .or_else(|| c.get("displayText"))
         .and_then(|v| v.as_str())
         .filter(|t| !t.trim().is_empty())
-      {
-        return vec![(entry_id.clone(), dt.to_string())];
-      }
-    }
+    })
+    .unwrap_or("");
+  let content = if allow_content {
+    containers
+      .iter()
+      .map(|c| muse_content_text_of(c))
+      .find(|t| !t.trim().is_empty())
+      .unwrap_or_default()
+  } else {
+    String::new()
+  };
+  let merged = muse_merge_display_and_content(display, &content);
+  if merged.trim().is_empty() {
+    Vec::new()
+  } else {
+    vec![(entry_id, merged)]
   }
-  if allow_content {
-    for container in [payload, entry] {
-      if let Some(parts) = container.get("content").and_then(|c| c.as_array()) {
-        let txt = muse_content_parts_text(parts);
-        if !txt.trim().is_empty() {
-          return vec![(entry_id.clone(), txt)];
-        }
-      }
-      if let Some(t) = container
-        .get("content")
-        .and_then(|c| c.as_str())
-        .filter(|t| !t.trim().is_empty())
-      {
-        return vec![(entry_id.clone(), t.to_string())];
-      }
-    }
-  }
-  Vec::new()
 }
 
 /// 本轮全部 assistant 气泡（历史顺序、去重、纯链接保留）。
@@ -4186,12 +4346,49 @@ fn append_muse_bubble_text(
   if clean.is_empty() {
     return false;
   }
-  if let Some(mid) = msg_id {
-    if state.appended_msg_ids.contains(mid) {
-      return false;
-    }
-  }
-  if state.reply_text.trim() == clean || state.reply_text.contains(clean) {
+  // 段落级去重，不按 id/子串整条跳过：两气泡可能共用 turn 级
+  // message_id、第二帧 display_text 是累计文本（「在\n\n链接」），
+  // 按 id 跳过会把链接确定性丢掉；短气泡（「在」）只是上一条的
+  // 子串也不是重复。只有整段已在回复里才算已覆盖。
+  let existing_paras: Vec<String> = split_muse_message_breaks(&state.reply_text)
+    .iter()
+    .flat_map(|piece| {
+      piece
+        .split("\n\n")
+        .map(|p| p.trim().to_string())
+        .collect::<Vec<_>>()
+    })
+    .filter(|p| !p.is_empty())
+    .collect();
+  let clean_paras: Vec<String> = split_muse_message_breaks(clean)
+    .iter()
+    .flat_map(|piece| {
+      piece
+        .split("\n\n")
+        .map(|p| p.trim().to_string())
+        .collect::<Vec<_>>()
+    })
+    .filter(|p| !p.is_empty())
+    .collect();
+  // 整帧就是已流式文本的复述（段落分隔符不同）时整帧去重；
+  // 否则只认整段相等与长段落子串，短气泡不认子串。
+  let whole_frame_covered = (clean_paras.len() > 1 || clean.chars().count() > 16)
+    && clean_paras
+      .iter()
+      .all(|p| state.reply_text.contains(p.as_str()))
+    && clean.len() <= state.reply_text.trim().len() + 8;
+  let fresh_paras: Vec<String> = if whole_frame_covered {
+    Vec::new()
+  } else {
+    clean_paras
+      .into_iter()
+      .filter(|p| {
+        !existing_paras.contains(p)
+          && !(p.chars().count() > 16 && state.reply_text.contains(p.as_str()))
+      })
+      .collect()
+  };
+  if fresh_paras.is_empty() {
     if let Some(mid) = msg_id {
       state.appended_msg_ids.insert(mid.to_string());
     }
@@ -4200,7 +4397,7 @@ fn append_muse_bubble_text(
   if !state.reply_text.trim().is_empty() {
     state.reply_text.push_str("\n\n");
   }
-  state.reply_text.push_str(clean);
+  state.reply_text.push_str(&fresh_paras.join("\n\n"));
   if let Some(mid) = msg_id {
     state.appended_msg_ids.insert(mid.to_string());
   }
@@ -4597,16 +4794,16 @@ async fn process_muse_event_line(
       if let Some(ref msgs) = msgs_slice_owned {
         let start_idx = msgs
           .iter()
-          .rposition(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
+          .rposition(|m| history_entry_is_turn_boundary_user(m))
           .map(|idx| idx + 1)
           .unwrap_or(0);
         for m in &msgs[start_idx..] {
-          if m.get("role").and_then(|r| r.as_str()) != Some("user") {
+          if history_entry_role(m) != "user" {
             media_candidates.extend(collect_muse_media_candidates(m));
           }
         }
         for m in msgs[start_idx..].iter().rev() {
-          if m.get("role").and_then(|r| r.as_str()) == Some("assistant") {
+          if history_entry_role(m) == "assistant" {
             if let Some(parts) = m.get("content").and_then(|c| c.as_array()) {
               for p in parts {
                 if !state.cur_msg_has_text {
@@ -4642,11 +4839,11 @@ async fn process_muse_event_line(
       if let Some(ref msgs) = msgs_slice_owned {
         let start_idx = msgs
           .iter()
-          .rposition(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
+          .rposition(|m| history_entry_is_turn_boundary_user(m))
           .map(|idx| idx + 1)
           .unwrap_or(0);
         for m in &msgs[start_idx..] {
-          if m.get("role").and_then(|r| r.as_str()) != Some("assistant") {
+          if history_entry_role(m) != "assistant" {
             continue;
           }
           let mid = m
@@ -4657,29 +4854,10 @@ async fn process_muse_event_line(
             .map(str::trim)
             .filter(|v| !v.is_empty())
             .map(ToString::to_string);
-          if let Some(ref id) = mid {
-            if state.appended_msg_ids.contains(id) {
-              continue;
-            }
-          } else if state.cur_msg_has_text {
-            // No id to dedupe against and this bubble already streamed in.
-            continue;
-          }
-          let mut bubble = String::new();
-          if let Some(parts) = m.get("content").and_then(|c| c.as_array()) {
-            bubble.push_str(&muse_content_parts_text(parts));
-          } else if let Some(t) = m.get("content").and_then(|c| c.as_str()) {
-            bubble.push_str(t);
-          }
-          if bubble.trim().is_empty() {
-            if let Some(dt) = m
-              .get("display_text")
-              .or_else(|| m.get("displayText"))
-              .and_then(|v| v.as_str())
-            {
-              bubble.push_str(dt);
-            }
-          }
+          // 不按 id/cur_msg_has_text 整条跳过：共用 turn 级 id 或
+          // display 停在第一条时第二气泡会被吞。段落级去重在
+          // append_muse_bubble_text 里做，已流式文本不会重复。
+          let bubble = muse_bubble_text_from_message_obj(m);
           if append_muse_bubble_text(state, mid.as_deref(), &bubble, progress_tx) {
             appended = true;
           }
@@ -6513,5 +6691,89 @@ mod tests {
       "aid-9".to_string(),
     );
     assert_eq!(req.conversation_id.as_deref(), Some("sid-9"));
+  }
+
+  #[test]
+  fn second_bubble_link_survives_hint_anchor_tool_result_and_envelope() {
+    // 真机复现形状：第一条「在」、第二条纯链接。watcher/sync 以
+    // hint=existing.join、sent=""、seen=∅ 回拉；历史尾部另有系统注入的
+    // user 条目时，旧定位只看最后一条 user，第二气泡被切掉。
+    let hist = serde_json::json!({
+      "result": { "chat_events": [
+        { "event": "message.user", "payload": { "node_id": "cur-node", "content": "单独发两条，第一条在，第二条发百度网址" } },
+        { "event": "message.assistant", "payload": { "message_id": "a1", "display_text": "在" } },
+        { "event": "message.assistant", "payload": { "message_id": "a2", "display_text": "https://www.baidu.com" } },
+        { "event": "message.user", "payload": { "node_id": "sys-node", "content": "（系统注入）" } }
+      ]}
+    });
+    let bubbles = extract_current_turn_history_bubbles(&hist, "", &HashSet::new(), "在");
+    assert_eq!(
+      bubbles,
+      vec![
+        (Some("a1".to_string()), "在".to_string()),
+        (Some("a2".to_string()), "https://www.baidu.com".to_string()),
+      ],
+      "hint 锚点必须找回本轮两条气泡"
+    );
+
+    // Anthropic 式 transcript：两气泡之间夹 role=user 的 tool_result，
+    // 不能把它当下一轮边界切掉第二气泡。
+    let hist_tool = serde_json::json!({
+      "chat_events": [
+        { "event": "message.user", "payload": { "node_id": "cur-node", "content": "单独发两条" } },
+        { "role": "assistant", "message_id": "a1", "content": [{ "type": "text", "text": "在" }] },
+        { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "t1", "content": "ok" }] },
+        { "role": "assistant", "message_id": "a2", "content": [{ "type": "text", "text": "https://www.baidu.com" }] }
+      ]
+    });
+    let bubbles = extract_current_turn_history_bubbles(&hist_tool, "cur-node", &HashSet::new(), "在");
+    assert_eq!(bubbles.len(), 2, "tool_result user 不是轮次边界: {bubbles:?}");
+    assert_eq!(bubbles[1].1, "https://www.baidu.com");
+
+    // transcript 内同样夹 tool_result，且 display_text 停留在第一条、
+    // 第二条只在 content 里时，content 不能被 display_text 吞掉。
+    let hist_t = serde_json::json!({
+      "messages": [
+        { "role": "user", "node_id": "cur-node", "content": "单独发两条" },
+        { "role": "assistant", "message_id": "a2", "display_text": "在", "transcript": { "messages": [
+          { "role": "user", "content": [{ "type": "text", "text": "单独发两条" }] },
+          { "role": "assistant", "message_id": "a1", "content": [{ "type": "text", "text": "在" }] },
+          { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "t1", "content": "ok" }] },
+          { "role": "assistant", "message_id": "a2", "display_text": "在",
+            "content": [{ "type": "text", "text": "https://www.baidu.com" }] }
+        ]}}
+      ]
+    });
+    let bubbles = extract_current_turn_history_bubbles(&hist_t, "cur-node", &HashSet::new(), "在");
+    assert!(
+      bubbles.iter().any(|(_, t)| t.contains("https://www.baidu.com")),
+      "transcript 第二气泡链接不能丢: {bubbles:?}"
+    );
+  }
+
+  #[test]
+  fn append_bubble_shared_id_cumulative_and_short_substring_not_deduped() {
+    // 两气泡共用 turn 级 message_id、第二帧 display_text 为累计文本时，
+    // 旧逻辑按 id 直接跳过，链接确定性丢失。
+    let mut state = test_stream_state("在", "responding", false);
+    state.appended_msg_ids.insert("turn-1".to_string());
+    assert!(append_muse_bubble_text(
+      &mut state,
+      Some("turn-1"),
+      "在\n\nhttps://www.baidu.com",
+      &None
+    ));
+    assert_eq!(state.reply_text, "在\n\nhttps://www.baidu.com");
+    // 同 id 同文本重复帧仍去重。
+    assert!(!append_muse_bubble_text(
+      &mut state,
+      Some("turn-1"),
+      "在\n\nhttps://www.baidu.com",
+      &None
+    ));
+    // 短气泡只是上一条的子串（如「在」⊂「链接在下一条」）不是重复。
+    let mut state2 = test_stream_state("链接在下一条", "responding", false);
+    assert!(append_muse_bubble_text(&mut state2, Some("m2"), "在", &None));
+    assert_eq!(state2.reply_text, "链接在下一条\n\n在");
   }
 }

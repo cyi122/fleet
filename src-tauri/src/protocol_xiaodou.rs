@@ -737,6 +737,16 @@ struct XiaodouAccBlock {
   is_code: bool,
   language: String,
   content: String,
+  /// 所属气泡代次：气泡边界后同 block_id 复用时靠它隔离与分段。
+  generation: u32,
+}
+
+/// user_type 可能是数字也可能是数字字符串，两种都认。
+fn msg_user_type(msg: &Value) -> Option<i64> {
+  msg.get("user_type").and_then(|v| {
+    v.as_i64()
+      .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+  })
 }
 
 fn push_unique_xiaodou_media(
@@ -906,7 +916,14 @@ pub struct XiaodouSseAccumulator {
   pub section_id: Option<String>,
   block_order: Vec<String>,
   blocks: HashMap<String, XiaodouAccBlock>,
-  full_texts: Vec<String>,
+  /// FULL_MSG_NOTIFY 完整气泡：(message_id, 文本)。不同 id 是不同气泡，
+  /// 不能用 contains 互吞；无 id 时才走前缀快照启发式。
+  full_texts: Vec<(Option<String>, String)>,
+  /// 当前气泡代次。FULL/REPLY_END 后置 pending_seal，下一块文本若不是
+  /// 上一气泡的累计快照延续，就换代隔离（block_id 复用不串气泡）。
+  generation: u32,
+  pending_seal: bool,
+  current_message_id: Option<String>,
   pub media: Vec<GroupMediaAttachment>,
   pub finished: bool,
   pub error_code: Option<i64>,
@@ -918,24 +935,66 @@ impl XiaodouSseAccumulator {
     Self::default()
   }
 
+  /// 帧携带的 message_id 变化 = 新气泡：立即换代，后续同 block_id
+  /// 的文本进新代次，不与上一气泡粘连/互覆。
+  fn note_message_id(&mut self, id: Option<String>) {
+    let Some(id) = id.filter(|v| !v.trim().is_empty()) else {
+      return;
+    };
+    if let Some(cur) = &self.current_message_id {
+      if cur != &id {
+        self.generation = self.generation.saturating_add(1);
+        self.pending_seal = false;
+      }
+    }
+    self.current_message_id = Some(id);
+  }
+
+  /// 解析 block 在当前代次下的存储 key。pending_seal（刚过 FULL/
+  /// REPLY_END 气泡边界）时：新文本若是同 block 已有内容的累计快照
+  /// 延续（以已有内容为前缀），视为同一气泡的重复快照不换代；
+  /// 否则换代隔离——第二气泡复用 block_id 时 delta 不粘第一条、
+  /// cumulative 快照不当 delta 追加成垃圾。
+  fn block_key(&mut self, block_id: &str, incoming: &str) -> String {
+    let bid = if block_id.trim().is_empty() {
+      "__default__"
+    } else {
+      block_id.trim()
+    };
+    if self.pending_seal {
+      self.pending_seal = false;
+      let cur_key = format!("g{}:{}", self.generation, bid);
+      let is_snapshot_continuation = self
+        .blocks
+        .get(&cur_key)
+        .is_some_and(|b| !b.content.is_empty() && incoming.starts_with(b.content.as_str()));
+      if !is_snapshot_continuation {
+        self.generation = self.generation.saturating_add(1);
+      }
+    }
+    format!("g{}:{}", self.generation, bid)
+  }
+
   fn upsert_block_text(&mut self, block_id: &str, text: &str, overwrite: bool) {
     if text.is_empty() {
       return;
     }
-    let key = if block_id.trim().is_empty() {
-      "__default__".to_string()
-    } else {
-      block_id.trim().to_string()
-    };
+    let key = self.block_key(block_id, text);
     if !self.block_order.contains(&key) {
       self.block_order.push(key.clone());
     }
-    let entry = self.blocks.entry(key).or_default();
+    let generation = self.generation;
+    let entry = self.blocks.entry(key).or_insert_with(|| XiaodouAccBlock {
+      generation,
+      ..Default::default()
+    });
     if overwrite || entry.content.is_empty() {
       entry.content = text.to_string();
     } else if text.starts_with(entry.content.as_str()) && text.len() >= entry.content.len() {
+      // cumulative 快照：整段替换，不追加。
       entry.content = text.to_string();
     } else {
+      // delta 分片：追加。
       entry.content.push_str(text);
     }
   }
@@ -944,15 +1003,15 @@ impl XiaodouSseAccumulator {
     if code.is_empty() && lang.trim().is_empty() {
       return;
     }
-    let key = if block_id.trim().is_empty() {
-      "__default__".to_string()
-    } else {
-      block_id.trim().to_string()
-    };
+    let key = self.block_key(block_id, code);
     if !self.block_order.contains(&key) {
       self.block_order.push(key.clone());
     }
-    let entry = self.blocks.entry(key).or_default();
+    let generation = self.generation;
+    let entry = self.blocks.entry(key).or_insert_with(|| XiaodouAccBlock {
+      generation,
+      ..Default::default()
+    });
     entry.is_code = true;
     if !lang.trim().is_empty() {
       entry.language = lang.trim().to_string();
@@ -971,6 +1030,7 @@ impl XiaodouSseAccumulator {
 
   pub fn combined_text(&self) -> String {
     let mut joined = String::new();
+    let mut prev_generation: Option<u32> = None;
     for id in &self.block_order {
       let Some(block) = self.blocks.get(id) else {
         continue;
@@ -978,13 +1038,22 @@ impl XiaodouSseAccumulator {
       if block.content.is_empty() {
         continue;
       }
+      // 代次变化 = 新气泡：分段，不与上一气泡粘连成一段。
+      if prev_generation.is_some_and(|g| g != block.generation)
+        && !joined.is_empty()
+        && !joined.ends_with("\n\n")
+      {
+        joined.push_str("\n\n");
+      }
+      prev_generation = Some(block.generation);
       if block.is_code {
         joined.push_str(&format!("\n```{}\n{}\n```\n", block.language, block.content));
       } else {
         joined.push_str(&block.content);
       }
     }
-    merge_full_and_block_texts(&self.full_texts, joined.trim())
+    let full: Vec<String> = self.full_texts.iter().map(|(_, t)| t.clone()).collect();
+    merge_full_and_block_texts(&full, joined.trim())
   }
 
   pub fn push_event(&mut self, event_name: &str, raw_data: &str) -> bool {
@@ -997,6 +1066,9 @@ impl XiaodouSseAccumulator {
     }
     if trimmed_ev == "SSE_REPLY_END" {
       self.finished = true;
+      // 气泡边界：后续帧（第二气泡）换代隔离，不复用上一气泡的 block。
+      self.pending_seal = true;
+      self.current_message_id = None;
       return false;
     }
 
@@ -1064,9 +1136,8 @@ impl XiaodouSseAccumulator {
 
     let user_type = val
       .get("message")
-      .and_then(|m| m.get("user_type"))
-      .or_else(|| val.get("user_type"))
-      .and_then(|v| v.as_i64());
+      .and_then(msg_user_type)
+      .or_else(|| msg_user_type(&val));
     if user_type == Some(1) {
       return false;
     }
@@ -1081,28 +1152,63 @@ impl XiaodouSseAccumulator {
       if self.conversation_id.is_none() {
         self.conversation_id = msg_str_field(msg_obj, &["conversation_id"]);
       }
-      if msg_obj.get("user_type").and_then(|v| v.as_i64()) == Some(2)
-        || user_type.is_none()
-      {
+      // user_type 在 message 或顶层任一处为助手(2)/缺失都收；只有
+      // 用户回声(1)不收（上面已拦）。旧门控要求 message 内为 2 或
+      // 两处都缺失，顶层为 2、message 缺失时整条完整气泡被忽略。
+      if user_type != Some(1) {
         collect_xiaodou_media_from_value(msg_obj, &mut self.media, 0);
         let txt = extract_text_from_message_obj(msg_obj);
         let txt = txt.trim().to_string();
         if !txt.is_empty() {
-          // 追加/去重：与已有条目相同或被包含则跳过；包含已有短条目则替换之；
-          // 否则作为新的一条气泡追加。
-          if self.full_texts.iter().any(|t| t == &txt || t.contains(&txt)) {
-            // duplicate / already covered
-          } else if let Some(pos) = self.full_texts.iter().position(|t| txt.contains(t.as_str())) {
-            self.full_texts[pos] = txt;
+          let mid = msg_str_field(msg_obj, &["message_id", "msg_id"])
+            .or_else(|| msg_str_field(&val, &["message_id", "msg_id"]));
+          if let Some(pos) = mid.as_ref().and_then(|id| {
+            self
+              .full_texts
+              .iter()
+              .position(|(existing, _)| existing.as_deref() == Some(id.as_str()))
+          }) {
+            // 同一气泡的重复/累计 FULL：更新该条，不新增。
+            if txt.len() >= self.full_texts[pos].1.len() {
+              self.full_texts[pos].1 = txt;
+            }
+          } else if mid.is_some() {
+            // 不同 message_id 是不同气泡：哪怕文本互含也逐条保留，
+            // 不许 contains 去重把第一条替换/吞掉。
+            self.full_texts.push((mid, txt));
+          } else if self
+            .full_texts
+            .iter()
+            .any(|(_, t)| t == &txt || t.starts_with(txt.as_str()))
+          {
+            // 无 id 且已被已有完整气泡覆盖（重复/残影）：跳过。
+          } else if let Some(pos) = self
+            .full_texts
+            .iter()
+            .position(|(_, t)| txt.starts_with(t.as_str()))
+          {
+            // 无 id 的累计快照（以已有文本为前缀）：替换为更完整版本。
+            self.full_texts[pos].1 = txt;
           } else {
-            self.full_texts.push(txt);
+            self.full_texts.push((None, txt));
           }
+          // 完整气泡已确认：后续流式帧属于下一气泡，换代隔离。
+          self.pending_seal = true;
+          self.current_message_id = None;
         }
       }
       return self.combined_text() != before;
     }
 
     collect_xiaodou_media_from_value(&val, &mut self.media, 0);
+
+    // 帧携带 message_id 时先记气泡身份：id 变化即换代隔离，
+    // 同 block_id 复用也不会串气泡（patch/message/root 共用）。
+    let frame_mid = val
+      .get("message")
+      .and_then(|m| msg_str_field(m, &["message_id", "msg_id"]))
+      .or_else(|| msg_str_field(&val, &["message_id", "msg_id"]));
+    self.note_message_id(frame_mid.clone());
 
     if let Some(patches) = val.get("patch_op").and_then(|v| v.as_array()) {
       for p in patches {
@@ -1191,10 +1297,18 @@ impl XiaodouSseAccumulator {
     }
 
     if let Some(msg_obj) = val.get("message") {
-      if msg_obj.get("user_type").and_then(|v| v.as_i64()) != Some(1) {
+      if msg_user_type(msg_obj) != Some(1) {
         let txt = extract_text_from_message_obj(msg_obj);
         if !txt.trim().is_empty() {
-          self.upsert_block_text("message", &txt, true);
+          // STREAM_MSG_NOTIFY 是 delta 分片（h / ttps…）：必须按
+          // delta 追加（cumulative 快照由 upsert 前缀启发式整段替换），
+          // 不能固定 key overwrite——旧逻辑第二片吃掉 h、第二气泡
+          // 吃掉第一气泡，最终只剩「ttps://…」。
+          let key = match &frame_mid {
+            Some(id) => format!("message:{id}"),
+            None => "message".to_string(),
+          };
+          self.upsert_block_text(&key, &txt, false);
         }
       }
     }
@@ -1202,7 +1316,11 @@ impl XiaodouSseAccumulator {
     if let Some(blocks) = val.get("content_block").and_then(|v| v.as_array()) {
       let txt = extract_text_from_blocks(blocks);
       if !txt.is_empty() {
-        self.upsert_block_text("root_blocks", &txt, true);
+        let key = match &frame_mid {
+          Some(id) => format!("root_blocks:{id}"),
+          None => "root_blocks".to_string(),
+        };
+        self.upsert_block_text(&key, &txt, false);
       }
     }
 
@@ -1245,14 +1363,17 @@ fn merge_full_and_block_texts(full_texts: &[String], blocks_text: &str) -> Strin
     return parts.join("\n\n");
   }
   // blocks 是累计文本时先剥掉已确认气泡的前缀，剩余即新气泡内容。
+  // 反复尝试所有气泡（不要求与 blocks 顺序一致）：任一气泡是当前
+  // 前缀就剥掉再继续，避免首个不匹配就 break 留下整段重复。
   let mut rest = blocks;
-  for part in &parts {
+  loop {
     let trimmed_rest = rest.trim_start_matches(['\n', ' ', '\t']);
-    if let Some(stripped) = trimmed_rest.strip_prefix(part) {
-      rest = stripped;
-    } else {
-      rest = trimmed_rest;
-      break;
+    match parts.iter().find_map(|part| trimmed_rest.strip_prefix(part)) {
+      Some(stripped) => rest = stripped,
+      None => {
+        rest = trimmed_rest;
+        break;
+      }
     }
   }
   let rest = rest.trim();
@@ -1282,7 +1403,7 @@ fn extract_recent_bubbles(
   let mut found: Vec<(i64, usize, Option<String>, String)> = Vec::new();
   for (idx, raw_msg) in messages.iter().enumerate() {
     let msg = normalize_recent_message(raw_msg);
-    if msg.get("user_type").and_then(|v| v.as_i64()) != Some(2) {
+    if msg_user_type(&msg) != Some(2) {
       continue;
     }
     let reply_id = msg_str_field(&msg, &["reply_id"]).unwrap_or_default();
@@ -1307,22 +1428,34 @@ fn extract_recent_bubbles(
     }
     let bubble_id = msg_str_field(&msg, &["message_id", "msg_id", "id"])
       .or_else(|| (!reply_id.is_empty()).then(|| format!("{reply_id}@{create_time}")));
-    if found.iter().any(|(_, _, id, t)| id == &bubble_id && t == &txt) {
+    if bubble_id.is_some() {
+      // 有 id 就按 id 认气泡：同 id 是同一条的重复/累计版本，更新之；
+      // 不同 id 是不同气泡，哪怕文本相同/互含/纯链接都逐条保留，
+      // 不许 contains 去重吞掉第一条。
+      if let Some(slot) = found.iter_mut().find(|(_, _, id, _)| id == &bubble_id) {
+        if txt.len() >= slot.3.len() {
+          slot.3 = txt;
+        }
+        continue;
+      }
+      found.push((create_time, idx, bubble_id, txt));
       continue;
     }
-    // 纯链接且有 id：不同 id 的同链接是两条真气泡，不去重。
-    if (!xiaodou_is_pure_link(&txt) || bubble_id.is_none())
-      && found.iter().any(|(_, _, _, t)| t.split("\n\n").any(|para| para.trim() == txt))
+    // 无 id 才走文本启发式：已被覆盖跳过，累计快照（前缀）替换。
+    if found
+      .iter()
+      .any(|(_, _, _, t)| t.split("\n\n").any(|para| para.trim() == txt))
     {
       continue;
     }
-    if !xiaodou_is_pure_link(&txt) && found.iter().any(|(_, _, _, t)| t.contains(&txt)) {
+    if !xiaodou_is_pure_link(&txt)
+      && found.iter().any(|(_, _, _, t)| t.starts_with(txt.as_str()))
+    {
       continue;
     }
     if let Some(slot) = found.iter_mut().find(|(_, _, _, t)| {
-      !xiaodou_is_pure_link(t) && txt.len() > t.len() && txt.contains(t.as_str())
+      !xiaodou_is_pure_link(t) && txt.len() > t.len() && txt.starts_with(t.as_str())
     }) {
-      slot.2 = bubble_id;
       slot.3 = txt;
       continue;
     }
@@ -2799,6 +2932,88 @@ mod tests {
       acc.combined_text(),
       "第一条到了\n\nhttps://example.com/only-blocks"
     );
+  }
+
+  #[test]
+  fn two_bubbles_stream_delta_then_full_keeps_first_and_url_h() {
+    // 真机复现：第一条「在」、第二条百度网址，只显示少 h 的第二条。
+    // STREAM_MSG_NOTIFY 是 delta 分片（h / ttps…），旧代码把 message
+    // 文本以固定 key overwrite，第二片吃掉第一片的 h、也吃掉第一气泡；
+    // FULL_MSG_NOTIFY 的 user_type 在顶层时旧门控又把完整气泡整条忽略，
+    // 无从救援，最终只剩「ttps://www.baidu.com」。
+    let mut acc = XiaodouSseAccumulator::new();
+    let stream = |mid: &str, text: &str| {
+      json!({ "message": {
+        "message_id": mid, "user_type": 2,
+        "content_block": [{ "block_id": "b1", "block_type": 10000,
+          "content": { "text_block": { "text": text } } }]
+      }})
+    };
+    let full = |mid: &str, text: &str| {
+      // user_type 只在顶层，message 里没有。
+      json!({ "user_type": 2, "message": {
+        "message_id": mid,
+        "content_block": [{ "block_id": "b1", "block_type": 10000,
+          "content": { "text_block": { "text": text } } }]
+      }})
+    };
+    acc.push_event("STREAM_MSG_NOTIFY", &stream("m1", "在").to_string());
+    acc.push_event("FULL_MSG_NOTIFY", &full("m1", "在").to_string());
+    acc.push_event("SSE_REPLY_END", "{}");
+    acc.push_event("STREAM_MSG_NOTIFY", &stream("m2", "h").to_string());
+    acc.push_event("STREAM_MSG_NOTIFY", &stream("m2", "ttps://www.baidu.com").to_string());
+    acc.push_event("FULL_MSG_NOTIFY", &full("m2", "https://www.baidu.com").to_string());
+    assert_eq!(acc.combined_text(), "在\n\nhttps://www.baidu.com");
+  }
+
+  #[test]
+  fn two_bubbles_patch_block_id_reuse_cumulative_snapshots() {
+    // 第二气泡复用同一 block_id 且 patch 是 cumulative 快照（h→ht→https…）：
+    // 旧 upsert 把快照当 delta 追加到第一气泡的 block 上，拼出垃圾文本，
+    // merge 前缀剥离也救不回。气泡边界（FULL/REPLY_END）后必须换代隔离。
+    let mut acc = XiaodouSseAccumulator::new();
+    let patch = |text: &str| {
+      json!({ "patch_op": [{
+        "patch_type": 1, "patch_object": "b1",
+        "patch_value": { "content_block": [{
+          "block_id": "b1", "block_type": 10000,
+          "content": { "text_block": { "text": text } }
+        }]}
+      }]})
+    };
+    acc.push_event("CHUNK_DELTA", &patch("在").to_string());
+    let full_first = json!({ "message": { "message_id": "m1", "user_type": 2,
+      "content": "{\"text\":\"在\"}" } });
+    acc.push_event("FULL_MSG_NOTIFY", &full_first.to_string());
+    acc.push_event("SSE_REPLY_END", "{}");
+    for snap in ["h", "ht", "https://www.baidu.com"] {
+      acc.push_event("CHUNK_DELTA", &patch(snap).to_string());
+    }
+    assert_eq!(acc.combined_text(), "在\n\nhttps://www.baidu.com");
+  }
+
+  #[test]
+  fn full_msg_notify_distinct_message_ids_not_contains_deduped() {
+    // 不同 message_id 是两条真气泡：第二条包含第一条全文也不能
+    // 被 full_texts 的 contains 去重替换掉第一条。
+    let mut acc = XiaodouSseAccumulator::new();
+    let first = json!({ "message": { "message_id": "m1", "user_type": 2,
+      "content": "{\"text\":\"在\"}" } });
+    let second = json!({ "message": { "message_id": "m2", "user_type": 2,
+      "content": "{\"text\":\"在 https://www.baidu.com\"}" } });
+    acc.push_event("FULL_MSG_NOTIFY", &first.to_string());
+    acc.push_event("FULL_MSG_NOTIFY", &second.to_string());
+    assert_eq!(acc.combined_text(), "在\n\n在 https://www.baidu.com");
+    // 回拉同理：不同 id、文本互含，仍是两条。
+    let msgs = vec![
+      json!({ "user_type": 2, "message_id": "m1", "conversation_id": "g1",
+        "create_time": 100, "content": "{\"text\":\"在\"}" }),
+      json!({ "user_type": 2, "message_id": "m2", "conversation_id": "g1",
+        "create_time": 101, "content": "{\"text\":\"在 https://www.baidu.com\"}" }),
+    ];
+    let bubbles = extract_recent_bubbles(&msgs, None, 100, Some("g1"));
+    let texts: Vec<&str> = bubbles.iter().map(|(_, t)| t.as_str()).collect();
+    assert_eq!(texts, vec!["在", "在 https://www.baidu.com"]);
   }
 
   #[test]

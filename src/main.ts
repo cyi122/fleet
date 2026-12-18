@@ -2466,7 +2466,9 @@ async function openExternalUrlWithFallback(url: string): Promise<void> {
 }
 
 // ---- 检查更新：GitHub Releases latest，失败静默 ----
-const APP_VERSION = "0.3.0";
+// 构建时由 vite.config.ts 从 package.json 注入，禁止手写版本号：
+// 手写曾在 0.3.1/0.3.2 两版漏改，启动误报「0.3.1 已发布（当前 0.3.0）」。
+const APP_VERSION = __APP_VERSION__;
 const UPDATE_RELEASES_URL =
   "https://github.com/cyi122/fleet/releases";
 let updateCheckDone = false;
@@ -2481,7 +2483,7 @@ function compareVersions(a: string, b: string): number {
   return 0;
 }
 
-function showUpdatePrompt(latestVersion: string, releaseUrl: string): void {
+function showUpdatePrompt(latestVersion: string, releaseUrl: string, currentVersion: string): void {
   document.querySelector("#update-prompt-overlay")?.remove();
   const overlay = document.createElement("div");
   overlay.id = "update-prompt-overlay";
@@ -2490,7 +2492,7 @@ function showUpdatePrompt(latestVersion: string, releaseUrl: string): void {
   overlay.innerHTML = `
     <div style="background:var(--surface,#fff);color:var(--text,#111);border-radius:16px;padding:20px;max-width:340px;width:100%;box-shadow:0 12px 40px rgba(0,0,0,.25)">
       <div style="font-size:17px;font-weight:600;margin-bottom:8px">${tHtml("发现新版本")}</div>
-      <div style="font-size:14px;opacity:.8;margin-bottom:18px">${escapeHtml(t("舰队 {0} 已发布（当前 {1}），去下载页更新。升级覆盖前记得先导出加密备份。", latestVersion, APP_VERSION))}</div>
+      <div style="font-size:14px;opacity:.8;margin-bottom:18px">${escapeHtml(t("舰队 {0} 已发布（当前 {1}），去下载页更新。升级覆盖前记得先导出加密备份。", latestVersion, currentVersion))}</div>
       <div style="display:flex;gap:10px;justify-content:flex-end">
         <button id="update-prompt-later" type="button" style="padding:9px 16px;border-radius:10px;border:1px solid rgba(128,128,128,.4);background:transparent;color:inherit">${tHtml("稍后")}</button>
         <button id="update-prompt-go" type="button" style="padding:9px 16px;border-radius:10px;border:none;background:#0a84ff;color:#fff;font-weight:600">${tHtml("去下载")}</button>
@@ -2509,15 +2511,19 @@ async function checkForUpdate(manual: boolean): Promise<void> {
   try {
     // Rust 侧走 releases/latest 跳转解析，避免前端直连 GitHub API 403 限流/CORS。
     const data = await invoke<{
+      currentVersion?: string;
       latestVersion?: string;
       hasUpdate?: boolean;
       releasePageUrl?: string;
     }>("check_for_updates");
     const latest = (data.latestVersion ?? "").replace(/^v/i, "");
-    if (latest && (data.hasUpdate || compareVersions(latest, APP_VERSION) > 0)) {
-      showUpdatePrompt(latest, data.releasePageUrl || UPDATE_RELEASES_URL);
+    // 当前版本以 Rust 侧 package_info 为准（与检查更新页同一来源），
+    // 前端注入值只作兜底，两处显示不再打架。
+    const current = (data.currentVersion ?? "").replace(/^v/i, "") || APP_VERSION;
+    if (latest && (data.hasUpdate || compareVersions(latest, current) > 0)) {
+      showUpdatePrompt(latest, data.releasePageUrl || UPDATE_RELEASES_URL, current);
     } else if (manual && snapshot) {
-      snapshot.notice = t("已是最新版本（{0}）", APP_VERSION);
+      snapshot.notice = t("已是最新版本（{0}）", current);
       render();
     }
   } catch {
