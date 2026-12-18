@@ -862,8 +862,11 @@ impl SessionManager {
         &remote_hosts,
       ));
     }
-    if locked.store.settings.computer_use.phone_control_enabled
-      && crate::phone_control::is_paired_in_dir(&locked.app_data_dir)
+    if locked
+      .store
+      .settings
+      .computer_use
+      .phone_control_allowed(&locked.app_data_dir)
     {
       sections.push(crate::phone_control::build_phone_control_prompt());
     }
@@ -920,6 +923,35 @@ impl SessionManager {
       size_bytes: Some(bytes.len() as u64),
       sync_blob_sha256: None,
     })
+  }
+
+  /// 手机截图落 media_cache 成用户可见图片附件。旧逻辑只把截图
+  /// 作为 DirectUploadAttachment 回喂成员继续推理，用户在对话里
+  /// 看不到图（真机 2026-12-18「图没发给我」）；现在同一张图
+  /// 同时进 collected_outbound_media，挂到成员回复气泡上显示。
+  pub(super) fn cache_phone_screenshot_media(
+    app_data_dir: &Path,
+    step: u8,
+    jpeg_b64: &str,
+  ) -> Option<GroupMediaAttachment> {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+      .decode(jpeg_b64.trim())
+      .ok()?;
+    if bytes.is_empty() {
+      return None;
+    }
+    let att = crate::protocol_client::DirectUploadAttachment {
+      name: format!("phone_step_{step}.jpg"),
+      mime_type: "image/jpeg".to_string(),
+      data_base64: jpeg_b64.to_string(),
+      size: bytes.len(),
+      local_path: None,
+    };
+    Self::cache_user_upload_attachments(app_data_dir, &[att])
+      .ok()?
+      .into_iter()
+      .next()
   }
 
   #[allow(clippy::too_many_arguments)]
@@ -1105,8 +1137,7 @@ impl SessionManager {
       )
     };
     let local_enabled = cfg!(desktop) && cu_settings.enabled;
-    let phone_enabled = cu_settings.phone_control_enabled
-      && crate::phone_control::is_paired_in_dir(&app_data_dir);
+    let phone_enabled = cu_settings.phone_control_allowed(&app_data_dir);
     let has_desktop = actions.iter().any(|a| a.3.is_none());
     let has_phone = actions.iter().any(|a| a.3.is_some());
     if is_emergency_stopped()
@@ -1329,6 +1360,13 @@ impl SessionManager {
                 .decode(b64.trim())
                 .map(|b| b.len())
                 .unwrap_or(0);
+              // 同一张截图两份用途：回喂成员继续推理 + 作为图片
+              // 消息挂到回复气泡发给用户看（旧逻辑只有前者）。
+              if let Some(media) =
+                Self::cache_phone_screenshot_media(&app_data_dir, step, &b64)
+              {
+                collected_outbound_media.push(media);
+              }
               screenshot_atts.push(crate::protocol_client::DirectUploadAttachment {
                 name: format!("phone_step_{step}.jpg"),
                 mime_type: "image/jpeg".to_string(),

@@ -615,62 +615,83 @@ async fn pull_recent_conv(
   })
 }
 
+fn extract_text_from_block_content(content: &Value) -> Option<String> {
+  // content 可能是对象 {text_block/code_block}、JSON 字符串
+  // （{"text":…} / {"text_block":{…}} / {"code":…}）或纯文本。
+  if let Some(txt) = content
+    .get("text_block")
+    .and_then(|t| t.get("text"))
+    .and_then(|v| v.as_str())
+    .filter(|t| !t.is_empty())
+  {
+    return Some(txt.to_string());
+  }
+  if let Some(code) = content
+    .get("code_block")
+    .and_then(|c| c.get("code"))
+    .and_then(|v| v.as_str())
+    .filter(|c| !c.is_empty())
+  {
+    let lang = content
+      .get("code_block")
+      .and_then(|c| c.get("language"))
+      .and_then(|v| v.as_str())
+      .unwrap_or("");
+    return Some(format!("\n```{lang}\n{code}\n```\n"));
+  }
+  if let Some(s) = content.as_str() {
+    let trimmed = s.trim();
+    if trimmed.starts_with('{') {
+      if let Ok(inner) = serde_json::from_str::<Value>(trimmed) {
+        if let Some(code) = inner.get("code").and_then(|v| v.as_str()).filter(|c| !c.is_empty()) {
+          let lang = inner
+            .get("language")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+          return Some(format!("\n```{lang}\n{code}\n```\n"));
+        }
+        if let Some(t) = extract_text_from_block_content(&inner) {
+          return Some(t);
+        }
+        if let Some(t) = inner.get("text").and_then(|v| v.as_str()).filter(|t| !t.is_empty()) {
+          return Some(t.to_string());
+        }
+        return None;
+      }
+    }
+    if !s.is_empty() {
+      return Some(s.to_string());
+    }
+    return None;
+  }
+  if let Some(t) = content.get("text").and_then(|v| v.as_str()).filter(|t| !t.is_empty()) {
+    return Some(t.to_string());
+  }
+  None
+}
+
 fn extract_text_from_blocks(blocks: &[Value]) -> String {
   let mut parts = Vec::new();
   for b in blocks {
     let btype = b.get("block_type").and_then(|v| v.as_i64()).unwrap_or(0);
-    let content = b.get("content").unwrap_or(&Value::Null);
-    if let Some(txt) = content
-      .get("text_block")
-      .and_then(|t| t.get("text"))
-      .and_then(|v| v.as_str())
-    {
-      if !txt.is_empty() {
-        parts.push(txt.to_string());
-        continue;
+    // content 与 content_v2（JSON 字符串或对象）都认：首字/首段可能
+    // 只在其中一种形态里，只读 content 会把那一段整段丢掉。
+    let mut got = None;
+    for key in ["content", "content_v2"] {
+      if let Some(v) = b.get(key) {
+        if let Some(txt) = extract_text_from_block_content(v) {
+          got = Some(txt);
+          break;
+        }
       }
     }
-    if let Some(code) = content
-      .get("code_block")
-      .and_then(|c| c.get("code"))
-      .and_then(|v| v.as_str())
-    {
-      if !code.is_empty() {
-        let lang = content
-          .get("code_block")
-          .and_then(|c| c.get("language"))
-          .and_then(|v| v.as_str())
-          .unwrap_or("");
-        parts.push(format!("\n```{lang}\n{code}\n```\n"));
-        continue;
-      }
+    if let Some(txt) = got {
+      parts.push(txt);
+      continue;
     }
     if btype == 10000 {
-      if let Some(txt) = b.get("text").and_then(|v| v.as_str()) {
-        if !txt.is_empty() {
-          parts.push(txt.to_string());
-          continue;
-        }
-      }
-    }
-    if let Some(s) = content.as_str() {
-      let trimmed = s.trim();
-      if trimmed.starts_with('{') {
-        if let Ok(inner) = serde_json::from_str::<Value>(trimmed) {
-          if let Some(code) = inner.get("code").and_then(|v| v.as_str()).filter(|c| !c.is_empty()) {
-            let lang = inner
-              .get("language")
-              .and_then(|v| v.as_str())
-              .unwrap_or("");
-            parts.push(format!("\n```{lang}\n{code}\n```\n"));
-          } else if let Some(t) = inner.get("text").and_then(|v| v.as_str()) {
-            if !t.is_empty() {
-              parts.push(t.to_string());
-            }
-          }
-        }
-      } else if !s.is_empty() {
-        parts.push(s.to_string());
+      if let Some(txt) = b.get("text").and_then(|v| v.as_str()).filter(|t| !t.is_empty()) {
+        parts.push(txt.to_string());
       }
     }
   }
@@ -679,7 +700,12 @@ fn extract_text_from_blocks(blocks: &[Value]) -> String {
 
 fn extract_text_from_message_obj(msg: &Value) -> String {
   // 双解析：content_block 数组 / JSON 字符串、content JSON 字符串 / 纯文本、
-  // 以及字段嵌在 message 里的形态都认。
+  // 以及字段嵌在 message 里的形态都认。同一条消息的多种表示
+  // （content_block / content / text）逐一收集，选最完整的那份：
+  // 真机出现过 content_block 版少首字（「的，我截取…」）而 content
+  // 版完整（「好的，我截取…」），旧逻辑优先 content_block 直接
+  // 返回缺字版，首字就此丢失。完整版包含缺字版时取完整版；
+  // 互不包含时取最长（带代码围栏的 blocks 版通常更长）。
   let normalized;
   let msg = if msg.get("message").is_some_and(|m| m.is_object())
     || msg.as_str().is_some_and(|t| t.trim().starts_with('{'))
@@ -687,49 +713,50 @@ fn extract_text_from_message_obj(msg: &Value) -> String {
     normalized = normalize_recent_message(msg);
     &normalized
   } else { msg };
+  let mut candidates: Vec<String> = Vec::new();
   if let Some(blocks_str) = msg.get("content_block").and_then(|v| v.as_str()) {
     if let Ok(Value::Array(blocks)) = serde_json::from_str::<Value>(blocks_str.trim()) {
       let txt = extract_text_from_blocks(&blocks);
-      if !txt.trim().is_empty() { return txt; }
+      if !txt.trim().is_empty() { candidates.push(txt); }
     }
   }
   if let Some(blocks) = msg.get("content_block").and_then(|v| v.as_array()) {
     let txt = extract_text_from_blocks(blocks);
     if !txt.trim().is_empty() {
-      return txt;
+      candidates.push(txt);
     }
   }
   if let Some(content_val) = msg.get("content") {
-    if let Some(s) = content_val.as_str() {
-      let trimmed = s.trim();
-      if trimmed.starts_with('{') {
-        if let Ok(inner) = serde_json::from_str::<Value>(trimmed) {
-          if let Some(code) = inner.get("code").and_then(|v| v.as_str()).filter(|c| !c.is_empty()) {
-            let lang = inner
-              .get("language")
-              .and_then(|v| v.as_str())
-              .unwrap_or("");
-            return format!("\n```{lang}\n{code}\n```\n");
-          }
-          if let Some(t) = inner.get("text").and_then(|v| v.as_str()) {
-            if !t.is_empty() {
-              return t.to_string();
-            }
-          }
-        }
-      } else if !trimmed.is_empty() {
-        return trimmed.to_string();
-      }
-    } else if let Some(t) = content_val.get("text").and_then(|v| v.as_str()) {
-      if !t.is_empty() {
-        return t.to_string();
+    if let Some(txt) = extract_text_from_block_content(content_val) {
+      if !txt.trim().is_empty() {
+        candidates.push(txt);
       }
     }
   }
   if let Some(t) = msg.get("text").and_then(|v| v.as_str()).filter(|t| !t.trim().is_empty()) {
-    return t.to_string();
+    candidates.push(t.to_string());
   }
-  String::new()
+  if candidates.is_empty() {
+    // brief/tts_content 是摘要形态，只作最后兜底。
+    for key in ["brief", "tts_content"] {
+      if let Some(t) = msg.get(key).and_then(|v| v.as_str()).filter(|t| !t.trim().is_empty()) {
+        return t.to_string();
+      }
+    }
+    return String::new();
+  }
+  // 包含所有其他候选的那份最完整（缺字版是完整版的子串）。
+  if let Some(full) = candidates.iter().find(|c| {
+    candidates
+      .iter()
+      .all(|o| o.trim().is_empty() || c.contains(o.trim()))
+  }) {
+    return full.clone();
+  }
+  candidates
+    .into_iter()
+    .max_by_key(|c| c.chars().count())
+    .unwrap_or_default()
 }
 
 #[derive(Debug, Default, Clone)]
@@ -1350,6 +1377,18 @@ fn merge_full_and_block_texts(full_texts: &[String], blocks_text: &str) -> Strin
   }
   if blocks.is_empty() {
     return parts.join("\n\n");
+  }
+  // FULL 版少首字、blocks 版完整时（「的，我截取…」vs「好的，我截取…」）：
+  // blocks 以一小段前缀 + 全部 FULL 气泡（仅差空白）构成，把前缀
+  // 补回第一气泡，不许缺字版覆盖完整版、也不重复整段。
+  if let Some(pos) = blocks.find(parts[0]) {
+    if pos > 0 {
+      let head = &blocks[..pos];
+      let compact = |s: &str| -> String { s.chars().filter(|c| !c.is_whitespace()).collect() };
+      if !head.contains('\n') && compact(&blocks[pos..]) == compact(&parts.join("\n\n")) {
+        return format!("{head}{}", parts.join("\n\n"));
+      }
+    }
   }
   // blocks 是累计文本时先剥掉已确认气泡的前缀，剩余即新气泡内容。
   // 反复尝试所有气泡（不要求与 blocks 顺序一致）：任一气泡是当前
@@ -3103,6 +3142,40 @@ mod tests {
     let bubbles = extract_recent_bubbles(&msgs, None, 100, Some("g1"));
     let texts: Vec<&str> = bubbles.iter().map(|(_, t)| t.as_str()).collect();
     assert_eq!(texts, vec!["在", "https://www.baidu.com"]);
+  }
+
+  #[test]
+  fn extract_prefers_complete_candidate_when_blocks_missing_first_char() {
+    // 真机 2026-12-18：「的，我截取当前手机屏幕。」首字「好」丢失。
+    // content_block 版缺首字、content 版完整时必须取完整版；
+    // 首段只在 content_v2 里时也不能整段丢掉。
+    let msg = json!({
+      "user_type": 2,
+      "content_block": [{ "block_type": 10000,
+        "content": { "text_block": { "text": "的，我截取当前手机屏幕。" } } }],
+      "content": "{\"text\":\"好的，我截取当前手机屏幕。\"}"
+    });
+    assert_eq!(extract_text_from_message_obj(&msg), "好的，我截取当前手机屏幕。");
+
+    let msg_v2 = json!({
+      "user_type": 2,
+      "content_block": [
+        { "block_type": 10000,
+          "content_v2": "{\"text_block\":{\"text\":\"好\"}}" },
+        { "block_type": 10000,
+          "content": { "text_block": { "text": "的，我截取当前手机屏幕。" } } }
+      ]
+    });
+    assert_eq!(extract_text_from_message_obj(&msg_v2), "好的，我截取当前手机屏幕。");
+
+    // FULL 版缺首字、blocks 版完整：合并补回首字且不重复。
+    assert_eq!(
+      merge_full_and_block_texts(
+        &["的，我截取当前手机屏幕。".to_string()],
+        "好的，我截取当前手机屏幕。"
+      ),
+      "好的，我截取当前手机屏幕。"
+    );
   }
 
   #[test]

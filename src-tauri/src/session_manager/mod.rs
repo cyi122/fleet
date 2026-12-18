@@ -130,6 +130,9 @@ pub struct ManagerSnapshot {
   pub local_device_name: String,
   #[serde(default)]
   pub remote_hosts: Vec<crate::storage::RemoteHostPresence>,
+  /// iCTRL 已配对（前端据此让 Muse/Hark 单聊走原生路径以注入手机协议）。
+  #[serde(default)]
+  pub phone_paired: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1903,6 +1906,7 @@ impl SessionManager {
       local_device_id: locked.store.settings.webdav.sync_device_id.clone(),
       local_device_name: crate::self_hosted_sync::default_device_name(),
       remote_hosts: locked.remote_hosts.values().cloned().collect(),
+      phone_paired: crate::phone_control::is_paired_in_dir(&locked.app_data_dir),
     }
   }
 

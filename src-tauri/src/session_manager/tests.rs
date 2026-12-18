@@ -1937,6 +1937,31 @@
     let _ = std::fs::remove_dir_all(&temp_dir);
   }
 
+  #[test]
+  fn phone_screenshot_cached_as_user_visible_image_media() {
+    // 真机 2026-12-18：phone_screenshot 只回喂成员，用户看不到图。
+    // 截图必须同时落 media_cache 成图片附件挂到回复气泡。
+    use base64::Engine as _;
+    let app_dir = std::env::temp_dir().join(format!("maam-phone-shot-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&app_dir).expect("create app dir");
+    let jpeg = b"\xff\xd8\xff\xe0fake-jpeg-bytes\xff\xd9";
+    let b64 = base64::engine::general_purpose::STANDARD.encode(jpeg);
+    let media = SessionManager::cache_phone_screenshot_media(&app_dir, 1, &b64)
+      .expect("screenshot media");
+    assert_eq!(media.kind, "image");
+    assert_eq!(media.mime_type.as_deref(), Some("image/jpeg"));
+    assert_eq!(media.name.as_deref(), Some("phone_step_1.jpg"));
+    assert_eq!(media.size_bytes, Some(jpeg.len() as u64));
+    let local = media.local_path.expect("cached local_path");
+    assert_eq!(
+      std::fs::read(app_dir.join("media_cache").join(&local)).unwrap(),
+      jpeg
+    );
+    assert!(media.url.starts_with("data:image/jpeg;base64,"));
+    assert!(SessionManager::cache_phone_screenshot_media(&app_dir, 2, "!!not-b64!!").is_none());
+    let _ = std::fs::remove_dir_all(&app_dir);
+  }
+
   #[cfg(desktop)]
   #[test]
   fn extract_and_cache_local_markdown_media_handles_common_formats() {

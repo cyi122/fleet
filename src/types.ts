@@ -199,6 +199,7 @@ export interface ComputerUseSettings {
   appAllowlist: string[];
   allowRemoteControl?: boolean;
   phoneControlEnabled?: boolean;
+  phoneControlOptOut?: boolean;
   localBrainAgentId?: string | null;
 }
 
@@ -664,6 +665,7 @@ export interface ManagerSnapshot {
   localDeviceId?: string;
   localDeviceName?: string;
   remoteHosts?: RemoteHostPresence[];
+  phonePaired?: boolean;
 }
 
 export interface UpdateCheckResult {

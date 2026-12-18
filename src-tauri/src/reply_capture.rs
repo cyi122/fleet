@@ -118,10 +118,17 @@ pub fn merge_reply_texts(streamed: &str, pulled: &str) -> String {
     .map(str::trim)
     .filter(|para| !para.is_empty())
     .collect();
-  if pulled_paras.iter().all(|para| streamed.contains(para))
-    && streamed.len() <= pulled.len() + 8
-  {
-    return pulled.to_string();
+  if pulled_paras.iter().all(|para| streamed.contains(para)) {
+    // 回拉版段落全在流式版里时，只在「仅差分段空白」或回拉版不更短
+    // 时才优先回拉版（粘连流式靠它恢复分段）。回拉版更短意味着它
+    // 缺了流式版的头/尾（真机：回拉文本少首字「的，我截取…」，
+    // 流式版是完整的「好的，我截取…」），此时选回拉版等于把首字
+    // 删掉，必须保留流式版，合并永不缩水。
+    let compact = |s: &str| -> String { s.chars().filter(|c| !c.is_whitespace()).collect() };
+    if compact(streamed) == compact(pulled) || pulled.len() >= streamed.len() {
+      return pulled.to_string();
+    }
+    return streamed.to_string();
   }
   if streamed.contains(pulled) {
     return streamed.to_string();
@@ -280,6 +287,26 @@ mod tests {
     // 流式粘连「在https://…」，回拉分段版更干净。
     let merged = merge_reply_texts("在https://www.baidu.com", "在\n\nhttps://www.baidu.com");
     assert_eq!(merged, "在\n\nhttps://www.baidu.com");
+  }
+
+  #[test]
+  fn merge_never_shrinks_streamed_when_pullback_missing_first_char() {
+    // 真机 2026-12-18：小豆回复显示「的，我截取当前手机屏幕。」，
+    // 首字「好」丢失。流式版完整、回拉版少首字时旧逻辑因
+    // 「段落全含 + 长度差 ≤8」选了更短的回拉版，把首字删掉。
+    assert_eq!(
+      merge_reply_texts("好的，我截取当前手机屏幕。", "的，我截取当前手机屏幕。"),
+      "好的，我截取当前手机屏幕。"
+    );
+    assert_eq!(
+      merge_reply_texts("我这边没法直接截取屏幕。", "这边没法直接截取屏幕。"),
+      "我这边没法直接截取屏幕。"
+    );
+    // 反过来流式缺字、回拉完整时仍取回拉版补齐。
+    assert_eq!(
+      merge_reply_texts("的，我截取当前手机屏幕。", "好的，我截取当前手机屏幕。"),
+      "好的，我截取当前手机屏幕。"
+    );
   }
 
   #[test]

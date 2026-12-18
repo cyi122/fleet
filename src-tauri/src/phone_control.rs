@@ -512,11 +512,13 @@ pub async fn execute_phone_tool(
 }
 
 pub fn build_phone_control_prompt() -> String {
-    "[手机控制协议]\n\
-你已连接用户授权的「舰队手机控制器」（本机 iCTRL），仅当用户明确要求查看或操作手机时使用。\
-如需调用工具，在回复中输出一个或多个 ```fleet-phone 代码块（每块 JSON，对象或对象数组），\
+    "[手机控制协议·最高优先级]\n\
+你已连接用户授权的「舰队手机控制器」（本机 iCTRL），你真的能截图、读屏幕、点击、滑动、输入、打开 App。\
+用户要求截图/看屏幕/操作手机时，必须直接输出 ```fleet-phone 代码块调用工具，\
+禁止回复「没法截图」「无法直接截取」「请按电源键」之类拒绝话术——那是错的，工具就在你手里。\
+例：用户说「截个图」，你只输出 ```fleet-phone\n{\"tool\":\"phone_screenshot\",\"intent\":\"截图给用户看\",\"args\":{}}\n```\
 系统自动执行并把结果/截图回传给你继续；普通问答勿输出。坐标为屏幕 point（读屏幕返回的坐标）。\
-先读后动：先 phone_read_screen 看清界面，再点击。\n\
+先读后动：操作前先 phone_read_screen 看清界面，再点击。\n\
 格式：```fleet-phone\n{\"tool\":\"工具名\",\"intent\":\"这一步做什么（人话）\",\"args\":{参数}}\n```\n\
 可用工具：\n\
 - phone_read_screen: {} — 读当前界面元素树（优先）\n\
@@ -573,5 +575,13 @@ mod phone_action_tests {
         assert!(phone_tool_rpc(&unknown).is_err());
         let open = PhoneAction { tool: "phone_open_app".into(), intent: "".into(), args: json!({"bundle_id":"com.apple.Preferences"}) };
         assert_eq!(phone_tool_rpc(&open).unwrap(), ("launch_app".into(), json!({"bundle_id":"com.apple.Preferences"})));
+    }
+
+    #[test]
+    fn prompt_forbids_refusal_and_gives_screenshot_example() {
+        let p = build_phone_control_prompt();
+        assert!(p.contains("禁止回复「没法截图」"));
+        assert!(p.contains("phone_screenshot"));
+        assert!(p.contains("截个图"));
     }
 }

@@ -7201,8 +7201,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           </div>
           ${modal.shotDataUrl ? `<img class="phone-shot" src="${modal.shotDataUrl}" alt="" />` : ""}
           ${modal.resultText ? `<pre class="phone-result">${escapeHtml(modal.resultText)}</pre>` : ""}
-          <label class="modal-hint"><input id="phone-auto-toggle" type="checkbox" ${state.settings.computerUse?.phoneControlEnabled ? "checked" : ""} ${busy ? "disabled" : ""} /> ${tHtml("允许成员在对话中自动操控手机（截图/读屏幕/点击/滑动/输入/打开 App）")}</label>
-          <div class="modal-hint">${tHtml("开启后成员才能自动操控；付款、删除、发消息、输入密码/验证码前会先弹窗让你确认，密码和验证码永远你自己输入。")}</div>
+          <label class="modal-hint"><input id="phone-auto-toggle" type="checkbox" ${state.settings.computerUse?.phoneControlOptOut ? "" : "checked"} ${busy ? "disabled" : ""} /> ${tHtml("允许成员在对话中自动操控手机（截图/读屏幕/点击/滑动/输入/打开 App）")}</label>
+          <div class="modal-hint">${tHtml("配对后默认开启，成员单聊/群聊里说「截个图」即可触发；付款、删除、发消息、输入密码/验证码前会先弹窗让你确认，密码和验证码永远你自己输入。")}</div>
           <button id="phone-tutorial-toggle-btn" class="btn" type="button">${modal.showTutorial ? tHtml("收起教程") : tHtml("安装教程")}</button>
           ${modal.showTutorial ? renderPhoneTutorial() : ""}
           <div class="modal-footer">
@@ -11228,7 +11228,8 @@ function usesNativeDirectStage(acc: AccountRecord | undefined): boolean {
   if (acc.providerId === "cue" || acc.providerId === "xiaodou") return true;
   if (acc.providerId === "dot") return Boolean(acc.lightweightChat) || isMobilePlatform(snapshot?.platform);
   if (acc.authState !== "authenticated") return false;
-  return (acc.providerId === "hark" || acc.providerId === "muse") && Boolean(acc.lightweightChat);
+  const phoneReady = Boolean(snapshot?.phonePaired) && !snapshot?.settings.computerUse?.phoneControlOptOut;
+  return (acc.providerId === "hark" || acc.providerId === "muse") && (Boolean(acc.lightweightChat) || phoneReady);
 }
 
 type DirectShellConfig = {
@@ -15761,6 +15762,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           appAllowlist: prev?.appAllowlist ?? [],
           allowRemoteControl: prev?.allowRemoteControl ?? false,
           phoneControlEnabled: enabled,
+          phoneControlOptOut: !enabled,
           localBrainAgentId: prev?.localBrainAgentId ?? null,
         },
       });
@@ -21665,6 +21667,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             appAllowlist: snapshot?.settings.computerUse?.appAllowlist ?? [],
             allowRemoteControl: cur.cuAllowRemoteControlDraft,
             phoneControlEnabled: snapshot?.settings.computerUse?.phoneControlEnabled ?? false,
+            phoneControlOptOut: snapshot?.settings.computerUse?.phoneControlOptOut ?? false,
             localBrainAgentId: hasModelInput ? targetBrainId : (cur.localBrainIdDraft || null),
           },
         });
@@ -21679,6 +21682,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             appAllowlist: prevCu?.appAllowlist ?? [],
             allowRemoteControl: prevCu?.allowRemoteControl ?? false,
             phoneControlEnabled: prevCu?.phoneControlEnabled ?? false,
+            phoneControlOptOut: prevCu?.phoneControlOptOut ?? false,
             localBrainAgentId: hasModelInput ? targetBrainId : (cur.localBrainIdDraft || null),
           },
         });

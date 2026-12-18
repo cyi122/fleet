@@ -424,9 +424,12 @@ pub struct ComputerUseSettings {
   pub app_allowlist: Vec<String>,
   #[serde(default)]
   pub allow_remote_control: bool,
-  /// 第二层：允许成员在对话中自动操控本机手机（iCTRL，需已配对）。
+  /// 旧字段（0.3.4 开关，默认关导致已配对用户也不触发）；保留兼容反序列化，不再作门。
   #[serde(default)]
   pub phone_control_enabled: bool,
+  /// 第二层 opt-out：配对本身即授权，默认允许成员自动操控；用户在操控页关掉才写 true。
+  #[serde(default)]
+  pub phone_control_opt_out: bool,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub local_brain_agent_id: Option<String>,
 }
@@ -441,8 +444,16 @@ impl Default for ComputerUseSettings {
       app_allowlist: Vec::new(),
       allow_remote_control: false,
       phone_control_enabled: false,
+      phone_control_opt_out: false,
       local_brain_agent_id: None,
     }
+  }
+}
+
+impl ComputerUseSettings {
+  /// 成员自动操控手机是否放行：已配对且用户未主动关闭。
+  pub fn phone_control_allowed(&self, app_data_dir: &std::path::Path) -> bool {
+    !self.phone_control_opt_out && crate::phone_control::is_paired_in_dir(app_data_dir)
   }
 }
 
@@ -3004,9 +3015,26 @@ pub fn load_or_migrate_store(path: &Path) -> LoadedAccountsStore {
 #[cfg(test)]
 mod tests {
   use super::{
-    format_cue_role_uuid, migrate_from_value, parse_cue_role_uuid, GroupWorkflowMode, STORE_VERSION,
+    format_cue_role_uuid, migrate_from_value, parse_cue_role_uuid, ComputerUseSettings,
+    GroupWorkflowMode, STORE_VERSION,
   };
   use serde_json::json;
+
+  #[test]
+  fn phone_control_paired_by_default_old_toggle_off_does_not_block() {
+    // 0.3.4 旧 settings：phoneControlEnabled=false 已序列化、无 optOut 字段。
+    let cu: ComputerUseSettings =
+      serde_json::from_value(json!({"phoneControlEnabled": false})).unwrap();
+    let dir = std::env::temp_dir().join(format!("fleet-phone-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    assert!(!cu.phone_control_allowed(&dir), "未配对不放行");
+    std::fs::write(dir.join("ictrl-key.json"), "{}").unwrap();
+    assert!(cu.phone_control_allowed(&dir), "已配对默认放行，旧开关 false 不挡");
+    let off: ComputerUseSettings =
+      serde_json::from_value(json!({"phoneControlOptOut": true})).unwrap();
+    assert!(!off.phone_control_allowed(&dir), "用户主动关才挡");
+    let _ = std::fs::remove_dir_all(&dir);
+  }
 
   #[test]
   fn migrate_proxy_url_accepts_camel_snake_and_malformed_types() {
