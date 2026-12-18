@@ -439,6 +439,7 @@ impl SessionManager {
                       uuid,
                     },
                     false,
+                    false,
                   )
                   .await;
               }
@@ -488,6 +489,7 @@ impl SessionManager {
                   provider_id: ProviderId::hark(),
                   uuid,
                 },
+                false,
                 false,
               )
               .await;

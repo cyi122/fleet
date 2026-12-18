@@ -2538,7 +2538,7 @@ impl SessionManager {
 
     let had_startup_candidate = candidate.is_some();
     if let Some(key) = candidate {
-      let _ = self.switch_account_internal(app, key, true).await;
+      let _ = self.switch_account_internal(app, key, true, false).await;
     } else {
       let snap = self.get_snapshot().await;
       self.emit_snapshot(app, &snap);
@@ -2994,7 +2994,7 @@ impl SessionManager {
           .accounts
           .iter()
           .find(|a| a.provider_id == slot.account_key.provider_id && a.uuid == slot.account_key.uuid)
-          .is_some_and(Self::uses_native_direct_stage);
+          .is_some_and(|a| Self::uses_native_direct_stage(a, Self::phone_ready_locked(locked)));
       let hiding_browser_wait = hiding_native_stage
         || (slot.account_key.provider_id.is_cue()
           && locked.cue_browser_waiting_uuid.as_deref() == Some(slot.account_key.uuid.as_str()))

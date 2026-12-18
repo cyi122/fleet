@@ -41,7 +41,7 @@ impl SessionManager {
 
     #[cfg(desktop)]
     if let Some(restore_key) = warm_restore {
-      return self.switch_account_internal(app, restore_key, false).await;
+      return self.switch_account_internal(app, restore_key, false, false).await;
     }
 
     #[cfg(not(desktop))]
@@ -244,7 +244,7 @@ impl SessionManager {
           .await;
       }
 
-      let _ = self.switch_account_internal(app, created_key, false).await?;
+      let _ = self.switch_account_internal(app, created_key, false, false).await?;
       let snap = {
         let mut locked = self.inner.lock().await;
         locked.notice = Some("已通过 Cookie 添加一个账号".to_string());
@@ -254,7 +254,7 @@ impl SessionManager {
       return Ok(snap);
     }
 
-    self.switch_account_internal(app, created_key, false).await
+    self.switch_account_internal(app, created_key, false, false).await
   }
 
   #[allow(clippy::too_many_arguments)]
@@ -517,7 +517,10 @@ impl SessionManager {
         provider_id: provider_id.clone(),
         uuid: uuid.clone(),
       };
-      let native_stage = Self::uses_native_direct_stage(&locked.store.accounts[index]);
+      let native_stage = Self::uses_native_direct_stage(
+        &locked.store.accounts[index],
+        Self::phone_ready_locked(&locked),
+      );
       let was_active = locked.active_slot.as_ref().is_some_and(|slot| slot.account_key == key);
       locked.prewarm_failed.remove(&key);
       if let Some(entry) = locked.warm_pool.remove(&key) {
@@ -878,7 +881,10 @@ impl SessionManager {
 
     #[cfg(desktop)]
     {
-      let native_stage = Self::uses_native_direct_stage(&locked.store.accounts[index]);
+      let native_stage = Self::uses_native_direct_stage(
+        &locked.store.accounts[index],
+        Self::phone_ready_locked(&locked),
+      );
       let was_active = locked
         .active_slot
         .as_ref()

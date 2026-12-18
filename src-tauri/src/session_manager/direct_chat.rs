@@ -1,13 +1,25 @@
 use super::*;
 
 impl SessionManager {
-  pub(super) fn uses_native_direct_stage(acc: &AccountRecord) -> bool {
+  /// 手机操控已配对且未关闭（与前端 usesNativeDirectStage 的
+  /// phoneReady 同口径）。此前只有前端认 phoneReady、后端不认：
+  /// 首页点 Muse 单聊时后端照常弹出网页 VC，前端又在底下打开
+  /// 原生单聊 modal，返回要按两次（网页 -> 原生 -> 首页）。
+  pub(super) fn phone_ready_locked(locked: &InnerState) -> bool {
+    locked
+      .store
+      .settings
+      .computer_use
+      .phone_control_allowed(&locked.app_data_dir)
+  }
+
+  pub(super) fn uses_native_direct_stage(acc: &AccountRecord, phone_ready: bool) -> bool {
     acc.provider_id.is_cue()
       || acc.provider_id.is_xiaodou()
       || (acc.provider_id.is_dot() && (!cfg!(desktop) || acc.lightweight_chat))
       || (acc.auth_state == AuthState::Authenticated
         && (acc.provider_id.is_hark() || acc.provider_id.is_muse())
-        && acc.lightweight_chat)
+        && (acc.lightweight_chat || phone_ready))
   }
 
   /// 单聊历史同步入口（通用）：打开单聊/静默同步时触发，把主动
@@ -793,7 +805,7 @@ impl SessionManager {
     }
     self.emit_snapshot(app, &snap);
     if !enabled && is_active {
-      return self.switch_account_internal(app, key, true).await;
+      return self.switch_account_internal(app, key, true, true).await;
     }
     if enabled && (!is_authed || provider_id.is_dot()) {
       let _ = self.refresh_lightweight_account_status(app, key, false).await;
@@ -905,7 +917,7 @@ impl SessionManager {
     self.emit_snapshot(app, &snap);
     if let Some(active_key) = need_switch_key {
       if changed_count > 0 {
-        return self.switch_account_internal(app, active_key, true).await;
+        return self.switch_account_internal(app, active_key, true, true).await;
       }
     }
     Ok(snap)
@@ -1718,8 +1730,27 @@ impl SessionManager {
                 true,
               )
               .await;
+            // external（API/CLI，如 GLM）单聊此前只处理笔记动作，
+            // fleet-phone/桌面块只当文本显示、永不执行：补上与
+            // 协议成员相同的执行+续跑，ext 记录透传给第二轮。
+            let has_tool_actions =
+              !crate::desktop_tools::parse_desktop_action_blocks(&final_reply_copy).is_empty()
+                || !crate::phone_control::parse_phone_action_blocks(&final_reply_copy).is_empty();
             mgr
               .handle_direct_reply_note_actions(
+                &app_handle,
+                &key,
+                &proxy_url,
+                &timezone,
+                &Some(ext.clone()),
+                &orig_content,
+                &assistant_msg_id,
+                &final_reply_copy,
+                allow_read_followup && !has_tool_actions,
+              )
+              .await;
+            mgr
+              .handle_direct_reply_desktop_actions(
                 &app_handle,
                 &key,
                 &proxy_url,
@@ -1728,7 +1759,6 @@ impl SessionManager {
                 &orig_content,
                 &assistant_msg_id,
                 &final_reply_copy,
-                allow_read_followup,
               )
               .await;
           }
@@ -2144,6 +2174,7 @@ impl SessionManager {
               &key,
               &proxy_url,
               &timezone,
+              &None,
               &orig_content,
               &assistant_msg_id,
               &final_reply_copy,
@@ -2998,6 +3029,7 @@ impl SessionManager {
               &key,
               &proxy_url,
               &timezone,
+              &None,
               &orig_content,
               &mid,
               &final_text,

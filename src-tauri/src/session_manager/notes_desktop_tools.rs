@@ -935,8 +935,19 @@ impl SessionManager {
     jpeg_b64: &str,
   ) -> Option<GroupMediaAttachment> {
     use base64::Engine as _;
+    // iCTRL data 可能带 data: 前缀或 MIME 折行空白，STANDARD
+    // decode 对两者都直接失败、截图静默丢失：先剥干净再解，
+    // 回喂成员的那份也用剥干净的。
+    let cleaned: String = jpeg_b64
+      .trim()
+      .strip_prefix("data:image/jpeg;base64,")
+      .or_else(|| jpeg_b64.trim().strip_prefix("data:image/png;base64,"))
+      .unwrap_or_else(|| jpeg_b64.trim())
+      .chars()
+      .filter(|c| !c.is_whitespace())
+      .collect();
     let bytes = base64::engine::general_purpose::STANDARD
-      .decode(jpeg_b64.trim())
+      .decode(&cleaned)
       .ok()?;
     if bytes.is_empty() {
       return None;
@@ -944,7 +955,7 @@ impl SessionManager {
     let att = crate::protocol_client::DirectUploadAttachment {
       name: format!("phone_step_{step}.jpg"),
       mime_type: "image/jpeg".to_string(),
-      data_base64: jpeg_b64.to_string(),
+      data_base64: cleaned,
       size: bytes.len(),
       local_path: None,
     };
@@ -998,7 +1009,19 @@ impl SessionManager {
           && c.account_uuid == member_uuid
       }) {
         let thread_url = c.thread_url.clone();
-        if let Some(m) = c.messages.iter_mut().find(|m| m.id == msg_id) {
+        // 归档话题里的气泡也要能挂图（update_direct_reply 是搜的，
+        // 这里旧逻辑只搜当前 messages，归档里触发截图直接丢）。
+        let msg_slot = c
+          .messages
+          .iter_mut()
+          .find(|m| m.id == msg_id)
+          .or_else(|| {
+            c.archived_topics
+              .iter_mut()
+              .flat_map(|t| t.messages.iter_mut())
+              .find(|m| m.id == msg_id)
+          });
+        if let Some(m) = msg_slot {
           m.media.extend(extra_media);
           updated = true;
           sync_payload = Some((
@@ -1109,6 +1132,28 @@ impl SessionManager {
     let desktop_actions = parse_desktop_action_blocks(raw_reply);
     let phone_actions = crate::phone_control::parse_phone_action_blocks(raw_reply);
     if desktop_actions.is_empty() && phone_actions.is_empty() {
+      // 回复里有 fleet-phone 块却一个动作都没解析出来（JSON
+      // 非法/tool 名写错）：旧逻辑静默 return，成员以为执行了、
+      // 用户只看到代码块。把失败回喂成员自纠，消耗一步防死循环。
+      let lower = raw_reply.to_ascii_lowercase();
+      if lower.contains("fleet-phone") || lower.contains("fleet_phone") {
+        let (cu_settings, app_data_dir) = {
+          let locked = self.inner.lock().await;
+          (
+            locked.store.settings.computer_use.clone(),
+            locked.app_data_dir.clone(),
+          )
+        };
+        if cu_settings.phone_control_allowed(&app_data_dir)
+          && next_chat_desktop_step(chat_key, cu_settings.max_steps.min(100)).is_some()
+        {
+          return Some((
+            "[本机控制执行结果]\n[工具 fleet-phone 解析失败] 代码块没有解析出可执行动作：每块必须是合法 JSON 对象或数组，tool 必须是可用工具名，参数放 args 对象。请修正后重新输出 fleet-phone 代码块，或直接向用户说明。".to_string(),
+            Vec::new(),
+            false,
+          ));
+        }
+      }
       return None;
     }
     let mut actions: Vec<(
@@ -1283,7 +1328,17 @@ impl SessionManager {
             )
             .await;
         }
-        let decision = rx.await.unwrap_or_else(|_| "deny".to_string());
+        // 审批无超时会整轮挂死（用户没看到确认卡 = 动作永远
+        // 不落地且无提示）：120s 未确认按拒绝回喂成员。
+        let decision = match tokio::time::timeout(
+          std::time::Duration::from_secs(120),
+          rx,
+        )
+        .await
+        {
+          Ok(Ok(d)) => d,
+          _ => "deny".to_string(),
+        };
         if is_group {
           let _ = self
             .update_group_message_approval_state(
@@ -1362,10 +1417,11 @@ impl SessionManager {
                 .unwrap_or(0);
               // 同一张截图两份用途：回喂成员继续推理 + 作为图片
               // 消息挂到回复气泡发给用户看（旧逻辑只有前者）。
-              if let Some(media) =
-                Self::cache_phone_screenshot_media(&app_data_dir, step, &b64)
-              {
-                collected_outbound_media.push(media);
+              match Self::cache_phone_screenshot_media(&app_data_dir, step, &b64) {
+                Some(media) => collected_outbound_media.push(media),
+                None => result_blocks.push(
+                  "[工具 phone_screenshot] 截图已拿到但缓存成图片消息失败，用户看不到图，请如实告诉用户。".to_string(),
+                ),
               }
               screenshot_atts.push(crate::protocol_client::DirectUploadAttachment {
                 name: format!("phone_step_{step}.jpg"),
@@ -1569,6 +1625,7 @@ impl SessionManager {
     key: &AccountKey,
     proxy_url: &Option<Url>,
     timezone: &Option<String>,
+    external_agent: &Option<ExternalAgentRecord>,
     orig_content: &str,
     assistant_msg_id: &str,
     raw_reply: &str,
@@ -1581,6 +1638,7 @@ impl SessionManager {
         .iter()
         .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
         .map(|a| a.alias.clone())
+        .or_else(|| external_agent.as_ref().map(|e| e.name.clone()))
         .unwrap_or_else(|| "助手".to_string())
     };
     let chat_key = format!("direct:{}:{}", key.provider_id.as_str(), key.uuid);
@@ -1693,6 +1751,13 @@ impl SessionManager {
     };
     let effective_followup = if key.provider_id.is_muse() {
       Self::build_muse_direct_prompt(&prep.3, &followup_prompt).unwrap_or(followup_prompt)
+    } else if external_agent.is_some() {
+      // API/CLI 成员无状态：续跑只发工具结果会丢原任务
+      // （GLM 读完屏幕不知道要输入什么）。把原请求与上一条
+      // 回复一并回喂，续跑才知道下一步干什么。
+      format!(
+        "[用户原请求]\n{orig_content}\n\n[你上一条回复]\n{raw_reply}\n\n{followup_prompt}"
+      )
     } else {
       followup_prompt
     };
@@ -1709,7 +1774,7 @@ impl SessionManager {
       key.clone(),
       proxy_url.clone(),
       timezone.clone(),
-      None,
+      external_agent.clone(),
       orig_content.to_string(),
       followup_atts,
       prep.1,
@@ -2430,7 +2495,7 @@ impl SessionManager {
           drop(locked);
           return self.refresh_cue_account_status(app, &uuid).await;
         }
-        if Self::uses_native_direct_stage(&acc) {
+        if Self::uses_native_direct_stage(&acc, Self::phone_ready_locked(&locked)) {
           drop(locked);
           return self.refresh_lightweight_account_status(app, key, true).await;
         }
@@ -2484,7 +2549,7 @@ impl SessionManager {
         drop(locked);
         return self.refresh_cue_account_status(app, &uuid).await;
       }
-      if Self::uses_native_direct_stage(&acc) {
+      if Self::uses_native_direct_stage(&acc, Self::phone_ready_locked(&locked)) {
         drop(locked);
         return self.refresh_lightweight_account_status(app, key, true).await;
       }
@@ -2600,7 +2665,7 @@ impl SessionManager {
           Self::snapshot_from_locked(&locked)
         };
         if was_active {
-          return self.switch_account_internal(app, key, false).await;
+          return self.switch_account_internal(app, key, false, false).await;
         }
         Ok(snap)
       }

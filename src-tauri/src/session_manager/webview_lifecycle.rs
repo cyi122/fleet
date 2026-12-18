@@ -305,7 +305,7 @@ impl SessionManager {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
     let key = AccountKey { provider_id, uuid };
-    self.switch_account_internal(app, key, false).await
+    self.switch_account_internal(app, key, false, false).await
   }
 
   pub async fn switch_account_by_index(
@@ -628,11 +628,15 @@ impl SessionManager {
     }
   }
 
+  /// force_webview：用户在原生单聊页主动切网页时为 true——即使
+  /// phone_ready 让该账号默认走原生，也要真的打开网页层（返回
+  /// 时落回底下的原生页）。普通进单聊为 false，原生账号不弹网页。
   pub(super) async fn switch_account_internal(
     self: &Arc<Self>,
     app: &AppHandle,
     key: AccountKey,
     is_cold_start: bool,
+    force_webview: bool,
   ) -> Result<ManagerSnapshot, String> {
     // 打开单聊即回拉远程单聊历史：主动推送/官方端回复补进本地
     // 记录（通用机制，能力标志决定成员，20s 冷却防重复打接口）。
@@ -787,7 +791,7 @@ impl SessionManager {
           locked.notice = None;
           locked.prewarm_failed.remove(&key);
           self.hide_foreground_slot(app, next_seq, &mut locked).await;
-          if Self::uses_native_direct_stage(&acc) {
+          if !force_webview && Self::uses_native_direct_stage(&acc, Self::phone_ready_locked(&locked)) {
             if let Some(entry) = locked.warm_pool.remove(&key) {
               Self::close_warm_entry(app, entry);
             }
@@ -1070,7 +1074,7 @@ impl SessionManager {
         locked.selected_provider_id = key.provider_id.clone();
         locked.notice = None;
         self.hide_foreground_slot(app, next_seq, &mut locked).await;
-        if Self::uses_native_direct_stage(&acc) {
+        if !force_webview && Self::uses_native_direct_stage(&acc, Self::phone_ready_locked(&locked)) {
           locked.active_slot = Some(ActiveSessionSlot {
             account_key: key.clone(),
             view_instance_id,
@@ -2677,7 +2681,11 @@ impl SessionManager {
           .store
           .accounts
           .iter()
-          .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid && !Self::uses_native_direct_stage(a))
+          .find(|a| {
+            a.provider_id == key.provider_id
+              && a.uuid == key.uuid
+              && !Self::uses_native_direct_stage(a, Self::phone_ready_locked(&locked))
+          })
           .cloned()
         else {
           return Ok(());
@@ -3438,7 +3446,7 @@ impl SessionManager {
           locked.store.last_committed.clone()
         };
         if let Some(committed_key) = fallback {
-          let _ = self.switch_account_internal(app, committed_key, true).await;
+          let _ = self.switch_account_internal(app, committed_key, true, false).await;
         } else {
           let snap = self.get_snapshot().await;
           self.emit_snapshot(app, &snap);

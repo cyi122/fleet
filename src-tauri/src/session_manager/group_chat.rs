@@ -1854,7 +1854,8 @@ impl SessionManager {
       };
 
       self.emit_snapshot(app, &snap);
-      #[cfg(desktop)]
+      // 步数计数每轮重置不分平台：旧 cfg(desktop) 让移动端
+      // step 跨轮累积，设了 max_steps 后会莫名达到上限中止。
       crate::desktop_tools::reset_chat_desktop_session(&format!("group:{group_id}"));
 
       match workflow_mode {

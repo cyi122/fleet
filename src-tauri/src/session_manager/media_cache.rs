@@ -1463,6 +1463,7 @@ impl SessionManager {
                   &key,
                   &proxy_url,
                   &timezone,
+                  &None,
                   &orig_content,
                   &mid,
                   &txt,

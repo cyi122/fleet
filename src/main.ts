@@ -19420,7 +19420,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
 
     const switchBackToWebView = async () => {
-      if (modal.kind === "cue-auth") {
+      // 移动端主动切网页：原生单聊 modal 留在网页层底下，网页
+      // 顶栏点返回落回原生页，再返回才回首页。桌面端无 modal 层。
+      if (modal.kind === "cue-auth" && !isMobilePlatform(state.platform)) {
         await setModal({ kind: "none" });
       }
       await runCueStageAction(async () => {
@@ -23580,6 +23582,10 @@ async function bootstrap(): Promise<void> {
         msgContainer.innerHTML = renderGroupMessagesHtml(snapshot, nextGroup, memberAliases);
         bindGroupMessageRegionEvents(snapshot, msgContainer);
         bindChatMessageScrollTracking();
+        // 局部渲染不走全量 render 的水合：>256KB 截图 url 为空、
+        // 只剩 localPath，不补水合就是无 src 空图（真机截图
+        // 「没出现在对话里」）。群输入框聚焦时正走这条分支。
+        hydrateCachedMediaElements();
         restoreScrollPosition();
         pendingFullRenderAfterBlur = true;
         return;

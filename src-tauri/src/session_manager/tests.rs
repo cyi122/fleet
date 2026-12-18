@@ -28,6 +28,32 @@
     }
   }
 
+  #[test]
+  fn native_direct_stage_matches_frontend_phone_ready_rule() {
+    // 真机 2026-12-18：首页进 Muse 单聊先弹网页层、返回落到
+    // 原生页、再返回才到首页。根因是前端 usesNativeDirectStage
+    // 认 phoneReady（已配对手机操控）走原生，后端不认照常弹
+    // 网页 VC，两层叠在一起。前后端判定必须同口径。
+    let mut muse = make_test_account(
+      ProviderId::muse(),
+      "00000000-0000-4000-8000-0000000000aa",
+      "muse",
+    );
+    muse.auth_state = AuthState::Authenticated;
+    assert!(!muse.lightweight_chat);
+    // 未配对、未开轻量：网页模式。
+    assert!(!SessionManager::uses_native_direct_stage(&muse, false));
+    // 已配对手机操控：原生单聊，后端不许再弹网页层。
+    assert!(SessionManager::uses_native_direct_stage(&muse, true));
+    // 未登录时 phone_ready 不强拉原生（先走网页登录）。
+    muse.auth_state = AuthState::Unknown;
+    assert!(!SessionManager::uses_native_direct_stage(&muse, true));
+    // 开了轻量：与配对无关都原生。
+    muse.auth_state = AuthState::Authenticated;
+    muse.lightweight_chat = true;
+    assert!(SessionManager::uses_native_direct_stage(&muse, false));
+  }
+
   #[tokio::test]
   async fn reorder_accounts_updates_only_target_provider_and_validates() {
     let temp_dir = std::env::temp_dir().join(format!("maam-reorder-test-{}", Uuid::new_v4()));
@@ -1959,6 +1985,30 @@
     );
     assert!(media.url.starts_with("data:image/jpeg;base64,"));
     assert!(SessionManager::cache_phone_screenshot_media(&app_dir, 2, "!!not-b64!!").is_none());
+    // 真机全屏截图 >256KB：url 为空、只剩 localPath，前端靠
+    // hydrate 水合（局部渲染分支已补调）。data: 前缀/折行
+    // 空白的 b64 也必须能缓存，不许静默丢图。
+    let big = vec![0xabu8; 300 * 1024];
+    let big_b64 = base64::engine::general_purpose::STANDARD.encode(&big);
+    let wrapped = format!(
+      "data:image/jpeg;base64,{}",
+      big_b64
+        .as_bytes()
+        .chunks(76)
+        .map(|c| std::str::from_utf8(c).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n")
+    );
+    let big_media = SessionManager::cache_phone_screenshot_media(&app_dir, 3, &wrapped)
+      .expect("big screenshot media");
+    assert_eq!(big_media.kind, "image");
+    assert_eq!(big_media.size_bytes, Some(big.len() as u64));
+    assert!(big_media.url.is_empty());
+    let big_local = big_media.local_path.expect("big cached local_path");
+    assert_eq!(
+      std::fs::read(app_dir.join("media_cache").join(&big_local)).unwrap(),
+      big
+    );
     let _ = std::fs::remove_dir_all(&app_dir);
   }
 

@@ -319,11 +319,30 @@ fn push_phone_value(val: Value, out: &mut Vec<PhoneAction>) {
         if !is_phone_tool(&tool) {
             continue;
         }
-        let args = item
-            .get("args")
-            .or_else(|| item.get("arguments"))
-            .cloned()
-            .unwrap_or_else(|| json!({}));
+        // args 兼容三种形态：args 对象、args 字符串化 JSON、
+        // 参数平铺在顶层（{"tool":"phone_type","text":"你好"}）。
+        // 旧逻辑只认 args 对象，平铺时 phone_type 直接缺 text。
+        let args = match item.get("args").or_else(|| item.get("arguments")) {
+            Some(Value::Object(_)) => item
+                .get("args")
+                .or_else(|| item.get("arguments"))
+                .cloned()
+                .unwrap_or_else(|| json!({})),
+            Some(Value::String(raw)) => {
+                serde_json::from_str::<Value>(raw.trim()).unwrap_or_else(|_| json!({}))
+            }
+            _ => {
+                let mut flat = serde_json::Map::new();
+                if let Some(obj) = item.as_object() {
+                    for (k, v) in obj {
+                        if !matches!(k.as_str(), "tool" | "name" | "intent" | "label" | "args" | "arguments") {
+                            flat.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                Value::Object(flat)
+            }
+        };
         let intent = item
             .get("intent")
             .or_else(|| item.get("label"))
@@ -343,27 +362,53 @@ pub fn parse_phone_action_blocks(reply: &str) -> Vec<PhoneAction> {
     let mut rest = reply;
     while let Some(start) = rest.find("```") {
         let after = &rest[start + 3..];
-        let Some(line_end) = after.find('\n') else { break };
-        let tag = after[..line_end].trim().to_ascii_lowercase();
-        let explicit = tag == "fleet-phone" || tag.starts_with("fleet-phone ");
-        let generic = tag.is_empty() || tag == "json" || tag == "jsonc";
+        // 同行 JSON 可能整块没有换行（```fleet-phone {...}```）。
+        let line_end = after.find('\n').unwrap_or(after.len());
+        let tag_line = after[..line_end].trim();
+        // tag 归一化：fleet_phone / fleet phone / Fleet-Phone 都认；
+        // 同行写 JSON（```fleet-phone {"tool":...}）时 tag 后面
+        // 就是块体，不能整行当 tag 吞掉。
+        let (tag, inline_body) = match tag_line.find(['{', '[']) {
+            Some(pos) => (tag_line[..pos].trim(), Some(tag_line[pos..].to_string())),
+            None => (tag_line, None),
+        };
+        let tag_norm = tag.to_ascii_lowercase().replace(['_', ' '], "-");
+        let explicit = tag_norm == "fleet-phone" || tag_norm.starts_with("fleet-phone-");
+        let generic = tag_norm.is_empty() || tag_norm == "json" || tag_norm == "jsonc";
         if !explicit && !generic {
-            rest = &after[line_end + 1..];
+            rest = after.get(line_end + 1..).unwrap_or("");
             continue;
         }
-        let body = &after[line_end + 1..];
+        let body_owned;
+        let body: &str = match &inline_body {
+            Some(inline) => {
+                body_owned = format!("{inline}\n{}", after.get(line_end + 1..).unwrap_or(""));
+                &body_owned
+            }
+            None => after.get(line_end + 1..).unwrap_or(""),
+        };
         let (block, next) = if let Some((ls, le)) =
             crate::note_agent::find_closing_fence_line(body)
         {
-            (&body[..ls], le)
+            (body[..ls].to_string(), le)
         } else if let Some(end) = body.find("```") {
-            (&body[..end], end + 3)
+            (body[..end].to_string(), end + 3)
         } else if explicit {
-            (body, body.len())
+            (body.to_string(), body.len())
         } else {
             break;
         };
-        rest = &body[next.min(body.len())..];
+        // inline_body 时 body 是拼出来的 owned 串，rest 只能按
+        // 原文偏移推进：块体在原文里从 line_end+1 开始，next 含
+        // inline 前缀长度，扣掉后即原文内偏移。
+        let orig_body = after.get(line_end + 1..).unwrap_or("");
+        rest = if inline_body.is_some() {
+            let inline_len = inline_body.as_ref().map(|v| v.len() + 1).unwrap_or(0);
+            let off = next.saturating_sub(inline_len).min(orig_body.len());
+            &orig_body[off..]
+        } else {
+            &orig_body[next.min(orig_body.len())..]
+        };
         if let Ok(val) = serde_json::from_str::<Value>(block.trim()) {
             let before = out.len();
             push_phone_value(val, &mut out);
@@ -484,6 +529,29 @@ pub fn phone_tool_rpc(action: &PhoneAction) -> Result<(String, Value), String> {
 }
 
 
+/// 工具结果截断：按字符截，不许字节 truncate——page_source 是
+/// 中文元素树 JSON，字节 6000 大概率切在汉字中间，String::truncate
+/// 直接 panic，整轮执行静默死亡（真机 GLM read 后 type 没落地）。
+pub fn truncate_tool_text(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars).collect();
+    out.push_str("…（已截断）");
+    out
+}
+
+/// 截图 b64 清洗：剥 data: 前缀与折行空白。源头清洗保证
+/// 回喂成员与缓存成图片消息两份都可用（此前只有缓存那份洗）。
+pub fn clean_screenshot_b64(raw: &str) -> String {
+    let t = raw.trim();
+    let body = t
+        .strip_prefix("data:image/jpeg;base64,")
+        .or_else(|| t.strip_prefix("data:image/png;base64,"))
+        .unwrap_or(t);
+    body.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
 pub struct PhoneToolOutput {
     pub text: String,
     pub screenshot_jpeg_b64: Option<String>,
@@ -493,22 +561,42 @@ pub async fn execute_phone_tool(
     app: &tauri::AppHandle,
     action: &PhoneAction,
 ) -> Result<PhoneToolOutput, String> {
+    // phone_type 带 element_id/ref/x/y 时先 tap 聚焦再输入：
+    // iCTRL type 是往当前焦点打字，无焦点（键盘未起）会成功
+    // 返回却没落地。聚焦失败直接报错回喂，不假装输入成功。
+    if action.tool == "phone_type" {
+        let a = &action.args;
+        let has_focus_target = a.get("element_id").and_then(|v| v.as_str()).is_some_and(|v| !v.trim().is_empty())
+            || a.get("ref").and_then(|v| v.as_str()).is_some_and(|v| !v.trim().is_empty())
+            || (a.get("x").is_some() && a.get("y").is_some());
+        if has_focus_target {
+            let tap = PhoneAction {
+                tool: "phone_tap".into(),
+                args: action.args.clone(),
+                intent: action.intent.clone(),
+            };
+            let (tap_method, tap_params) = phone_tool_rpc(&tap)?;
+            rpc_call(app, &tap_method, tap_params)
+                .await
+                .map_err(|e| format!("输入前点击聚焦失败：{e}"))?;
+            tokio::time::sleep(Duration::from_millis(450)).await;
+        }
+    }
     let (method, params) = phone_tool_rpc(action)?;
     let mut result = rpc_call(app, &method, params).await?;
     let mut shot = None;
     if method == "screenshot" {
         if let Some(obj) = result.as_object_mut() {
             if let Some(data) = obj.remove("data") {
-                shot = data.as_str().map(|s| s.to_string());
+                shot = data.as_str().map(clean_screenshot_b64).filter(|s| !s.is_empty());
             }
         }
     }
-    let mut text = serde_json::to_string(&result).unwrap_or_else(|_| "null".into());
-    if text.len() > 6000 {
-        text.truncate(6000);
-        text.push_str("…（已截断）");
-    }
-    Ok(PhoneToolOutput { text, screenshot_jpeg_b64: shot })
+    let text = serde_json::to_string(&result).unwrap_or_else(|_| "null".into());
+    Ok(PhoneToolOutput {
+        text: truncate_tool_text(&text, 6000),
+        screenshot_jpeg_b64: shot,
+    })
 }
 
 pub fn build_phone_control_prompt() -> String {
@@ -518,7 +606,7 @@ pub fn build_phone_control_prompt() -> String {
 禁止回复「没法截图」「无法直接截取」「请按电源键」之类拒绝话术——那是错的，工具就在你手里。\
 例：用户说「截个图」，你只输出 ```fleet-phone\n{\"tool\":\"phone_screenshot\",\"intent\":\"截图给用户看\",\"args\":{}}\n```\
 系统自动执行并把结果/截图回传给你继续；普通问答勿输出。坐标为屏幕 point（读屏幕返回的坐标）。\
-先读后动：操作前先 phone_read_screen 看清界面，再点击。\n\
+先读后动：操作前先 phone_read_screen 看清界面，再点击。输入文字固定套路：先 phone_read_screen 找到输入框，再输出 phone_type 并在 args 里带 element_id（输入框文字/占位符，系统会先点它聚焦再输入），输入后必须再 phone_read_screen 验证文字真的进去了，没进去就重试或如实报告，不许假装成功。\n\
 格式：```fleet-phone\n{\"tool\":\"工具名\",\"intent\":\"这一步做什么（人话）\",\"args\":{参数}}\n```\n\
 可用工具：\n\
 - phone_read_screen: {} — 读当前界面元素树（优先）\n\
@@ -527,7 +615,7 @@ pub fn build_phone_control_prompt() -> String {
 - phone_find_element: {\"element_id\":\"元素文字\"}\n\
 - phone_tap: {\"element_id\":\"按钮文字\"} 或 {\"x\":100,\"y\":200}\n\
 - phone_swipe: {\"direction\":\"up|down|left|right\",\"distance\":300}\n\
-- phone_type: {\"text\":\"要输入的文字\"}\n\
+- phone_type: {\"text\":\"要输入的文字\",\"element_id\":\"输入框文字\"}（element_id 必带，先聚焦后输入）\n\
 - phone_open_app: {\"bundle_id\":\"com.example.app\"}\n\
 - phone_open_url: {\"url\":\"https://...\"}\n\
 - phone_home: {}\n\
@@ -547,6 +635,54 @@ mod phone_action_tests {
         assert_eq!(acts[0].tool, "phone_read_screen");
         assert_eq!(acts[1].args["element_id"], "设置");
         assert!(parse_phone_action_blocks("普通回复").is_empty());
+    }
+
+    #[test]
+    fn clean_screenshot_b64_strips_prefix_and_wrapping() {
+        assert_eq!(clean_screenshot_b64("data:image/jpeg;base64,ab\ncd "), "abcd");
+        assert_eq!(clean_screenshot_b64(" ab cd "), "abcd");
+    }
+
+    #[test]
+    fn truncate_tool_text_never_panics_on_cjk_boundary() {
+        // 真机 GLM：page_source 中文元素树 >6000 字节，旧字节
+        // truncate(6000) 切在汉字中间 panic，read 后 type 没落地。
+        let tree = format!("{{\"elements\":[{}]}}", "\"输入框你好舰队\"".repeat(800));
+        assert!(tree.len() > 6000);
+        let out = truncate_tool_text(&tree, 6000);
+        assert!(out.ends_with("…（已截断）"));
+        assert_eq!(out.chars().count(), 6000 + "…（已截断）".chars().count());
+        assert_eq!(truncate_tool_text("短", 6000), "短");
+    }
+
+    #[test]
+    fn parse_flat_args_stringified_args_and_tag_variants() {
+        // 平铺参数（无 args 包裹）
+        let acts = parse_phone_action_blocks(
+            "```fleet-phone\n{\"tool\":\"phone_type\",\"text\":\"你好\",\"element_id\":\"输入消息\"}\n```",
+        );
+        assert_eq!(acts.len(), 1);
+        assert_eq!(acts[0].args["text"], "你好");
+        assert_eq!(acts[0].args["element_id"], "输入消息");
+        // args 字符串化 JSON
+        let acts = parse_phone_action_blocks(
+            "```fleet_phone\n{\"tool\":\"phone_type\",\"args\":\"{\\\"text\\\":\\\"你好\\\"}\"}\n```",
+        );
+        assert_eq!(acts.len(), 1);
+        assert_eq!(acts[0].args["text"], "你好");
+        // 同行 JSON
+        let acts = parse_phone_action_blocks(
+            "先读屏 ```fleet-phone {\"tool\":\"phone_read_screen\",\"args\":{}}``` 然后输入",
+        );
+        assert_eq!(acts.len(), 1);
+        assert_eq!(acts[0].tool, "phone_read_screen");
+        // 多块顺序保留：read 在前、type 在后
+        let acts = parse_phone_action_blocks(
+            "```fleet-phone\n{\"tool\":\"phone_read_screen\",\"args\":{}}\n```\n```fleet-phone\n{\"tool\":\"phone_type\",\"args\":{\"text\":\"你好\",\"element_id\":\"输入消息\"}}\n```",
+        );
+        assert_eq!(acts.len(), 2);
+        assert_eq!(acts[0].tool, "phone_read_screen");
+        assert_eq!(acts[1].tool, "phone_type");
     }
 
     #[test]

@@ -1739,10 +1739,15 @@ impl SessionManager {
       return None;
     };
 
+    // 工具续跑截图附件：协议路径会 take，external 路径旧逻辑
+    // 永不取，截图在 map 里泄漏、API 成员第二轮看不到图。
+    let followup_atts = crate::desktop_tools::take_group_followup_attachments(msg_id);
     let should_attach_uploads = self
       .should_attach_user_uploads_for_msg(group_id, msg_id, hop_depth, false)
       .await;
-    let user_uploads_with_paths = if should_attach_uploads {
+    let user_uploads_with_paths = if !followup_atts.is_empty() {
+      followup_atts.into_iter().map(|att| (att, std::path::PathBuf::new())).collect()
+    } else if should_attach_uploads {
       self.load_user_turn_attachments(group_id, user_msg_id).await
     } else {
       Vec::new()

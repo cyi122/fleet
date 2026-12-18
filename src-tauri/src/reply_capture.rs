@@ -29,7 +29,91 @@ pub fn text_covered_by(existing: &[String], needle: &str) -> bool {
   {
     return true;
   }
+  // 短段落（≤2 字，如被切成独立段的首字「截」）不认子串覆盖：
+  // 正文里有「截图」就会把首字段吞掉、首字干净丢失。短段只认
+  // 上面的整段相等。
+  if n.chars().count() <= 2 {
+    // 例外：短段是某段的开头且该段只多 ≤2 字（流式残影
+    // 「收到」vs 完整「收到！」）仍算覆盖；埋在长句中间的
+    // 子串（「截」在「截图工具」里）不算。
+    return existing.iter().any(|e| {
+      e.split("\n\n").any(|para| {
+        let para = para.trim();
+        para.starts_with(n) && para.chars().count() <= n.chars().count() + 2
+      })
+    });
+  }
   !is_pure_link(n) && existing.iter().any(|e| e.contains(n))
+}
+
+/// 归一化核心文本：去空白、去代码围栏行。同一回复的不同表示
+/// （纯文本版 / 带 ```fleet-phone 围栏版 / 分段版）靠它对齐，
+/// 原始长度不能当完整度——缺首字但带围栏的版本更长，旧逻辑
+/// 按长度选它，首字就丢了（真机小豆「截：先调用…」变「：…」）。
+pub fn compact_reply_text(text: &str) -> String {
+  text
+    .lines()
+    .filter(|line| !line.trim_start().starts_with("```"))
+    .flat_map(|line| line.chars())
+    .filter(|c| !c.is_whitespace())
+    .collect()
+}
+
+/// `missing` 是否是 `complete` 缺了短首字/首段的版本：归一化后
+/// missing 是 complete 的后缀、且缺的头 ≤16 字。返回补回首字
+/// 后的 missing（保留 missing 自己的分段/围栏）。
+pub fn restore_head_prefix(complete: &str, missing: &str) -> Option<String> {
+  let c = compact_reply_text(complete);
+  let m = compact_reply_text(missing);
+  if m.is_empty() || c.is_empty() || m.starts_with(&c) {
+    return None;
+  }
+  // missing = core + 额外内容（代码块/后续段落），complete =
+  // 短首字 + core：core 是 missing 的前缀即判定缺首字。
+  // 也覆盖 missing 恰为 complete 后缀（无额外内容）的形态。
+  let c_chars: Vec<(usize, char)> = c.char_indices().collect();
+  for head_chars in 1..=16usize.min(c_chars.len().saturating_sub(1)) {
+    let byte_pos = c_chars[head_chars].0;
+    let (head, core) = c.split_at(byte_pos);
+    if !core.is_empty() && m.starts_with(core) {
+      return Some(format!("{head}{}", missing.trim_start()));
+    }
+  }
+  None
+}
+
+/// 在同一回复的多个表示里选最完整的一份：归一化互含取包含者，
+/// 差首字取带首字者（哪怕缺字版带围栏更长），其余取归一化更长者。
+/// 所有成员/所有表示共用，合并永不缩水、首字永不被选输。
+pub fn pick_complete_reply<'a>(candidates: &[&'a str]) -> &'a str {
+  let mut best: &str = "";
+  for cand in candidates {
+    if cand.trim().is_empty() {
+      continue;
+    }
+    if best.trim().is_empty() {
+      best = cand;
+      continue;
+    }
+    let cb = compact_reply_text(best);
+    let cc = compact_reply_text(cand);
+    if cb == cc {
+      if cand.len() > best.len() {
+        best = cand;
+      }
+    } else if cc.contains(&cb) {
+      best = cand;
+    } else if cb.contains(&cc) {
+      // best 已包含 cand，保持
+    } else if restore_head_prefix(cand, best).is_some() {
+      best = cand;
+    } else if restore_head_prefix(best, cand).is_some() {
+      // best 带首字、cand 缺首字，保持（哪怕 cand 原始更长）
+    } else if cc.chars().count() > cb.chars().count() {
+      best = cand;
+    }
+  }
+  best
 }
 
 /// 从历史回拉气泡里挑出本地还没有的新气泡：id+文本去重，
@@ -113,6 +197,19 @@ pub fn merge_reply_texts(streamed: &str, pulled: &str) -> String {
   if streamed.is_empty() || pulled.contains(streamed) {
     return pulled.to_string();
   }
+  // 差首字关系先对齐：回拉版缺首字但带代码块/分段更长时，
+  // 把首字补回回拉版；流式版缺首字时同理补回流式版。
+  // 旧逻辑靠长度选边，分段/围栏能把缺字版撑得更长。
+  if let Some(restored) = restore_head_prefix(streamed, pulled) {
+    return restored;
+  }
+  if let Some(restored) = restore_head_prefix(pulled, streamed) {
+    // 流式版补齐首字后若回拉版还有更多段落，继续走下面合并；
+    // 归一化相等说明只是分段差异，直接用补齐版。
+    if compact_reply_text(&restored) == compact_reply_text(pulled) {
+      return restored;
+    }
+  }
   let pulled_paras: Vec<&str> = pulled
     .split("\n\n")
     .map(str::trim)
@@ -124,8 +221,9 @@ pub fn merge_reply_texts(streamed: &str, pulled: &str) -> String {
     // 缺了流式版的头/尾（真机：回拉文本少首字「的，我截取…」，
     // 流式版是完整的「好的，我截取…」），此时选回拉版等于把首字
     // 删掉，必须保留流式版，合并永不缩水。
-    let compact = |s: &str| -> String { s.chars().filter(|c| !c.is_whitespace()).collect() };
-    if compact(streamed) == compact(pulled) || pulled.len() >= streamed.len() {
+    // 只在仅差分段/围栏（归一化相等）时用回拉版恢复分段；
+    // 长度条件已删——分段分隔符能把缺首字版撑得比完整版长。
+    if compact_reply_text(streamed) == compact_reply_text(pulled) {
       return pulled.to_string();
     }
     return streamed.to_string();
@@ -307,6 +405,37 @@ mod tests {
       merge_reply_texts("的，我截取当前手机屏幕。", "好的，我截取当前手机屏幕。"),
       "好的，我截取当前手机屏幕。"
     );
+  }
+
+  #[test]
+  fn pick_complete_never_loses_first_char_to_fenced_missing_head() {
+    // 真机小豆：缺首字版带 fleet-phone 围栏、原始更长，
+    // 完整版只有正文。按长度选会丢首字「截」。
+    let missing = "：先调用截图工具。\n```fleet-phone\n{\"tool\":\"phone_screenshot\"}\n```";
+    let complete = "截：先调用截图工具。";
+    assert_eq!(pick_complete_reply(&[missing, complete]), complete);
+    assert_eq!(pick_complete_reply(&[complete, missing]), complete);
+    // 补首字保留缺字版自己的围栏。
+    assert_eq!(
+      restore_head_prefix(complete, missing).unwrap(),
+      format!("截{missing}")
+    );
+    // merge：回拉缺首字+分段更长也不缩水。
+    assert_eq!(
+      merge_reply_texts("截：先调用phone_screenshot工具。", "：先调用\n\nphone_screenshot\n\n工具。"),
+      "截：先调用\n\nphone_screenshot\n\n工具。"
+    );
+    // 短首字段不被正文子串覆盖吞掉。
+    assert!(!text_covered_by(
+      &[":先调用截图工具。".to_string()],
+      "截"
+    ));
+    let fresh = followup_new_bubbles(
+      &[":先调用截图工具。".to_string()],
+      &bubbles(&[(Some("a1"), "截\n\n:先调用截图工具。")]),
+    );
+    assert_eq!(fresh.len(), 1);
+    assert_eq!(fresh[0].1, "截");
   }
 
   #[test]
