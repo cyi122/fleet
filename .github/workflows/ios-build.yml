@@ -81,5 +81,5 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: ios-unsigned-ipa
-          path: src-tauri/target/ios/account-manager-ios-unsigned.ipa
+          path: src-tauri/target/ios/fleet-ios-unsigned.ipa
           if-no-files-found: error
