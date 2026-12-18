@@ -198,6 +198,7 @@ export interface ComputerUseSettings {
   appBlocklist: string[];
   appAllowlist: string[];
   allowRemoteControl?: boolean;
+  phoneControlEnabled?: boolean;
   localBrainAgentId?: string | null;
 }
 

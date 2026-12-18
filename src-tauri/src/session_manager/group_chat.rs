@@ -3984,11 +3984,7 @@ impl SessionManager {
     } else {
       None
     };
-    let desktop_section = if !member_key.provider_id.is_external() {
-      Self::build_context_desktop_prompt(&locked)
-    } else {
-      None
-    };
+    let desktop_section = Self::build_context_desktop_prompt(&locked);
 
     let mut cutoff = group
       .messages

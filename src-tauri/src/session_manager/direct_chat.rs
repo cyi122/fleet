@@ -1404,7 +1404,7 @@ impl SessionManager {
         });
         ctx_prompt = Some(format!("{note_prefix}\n\n{base_user}"));
       }
-      if !key.provider_id.is_external() {
+      {
         if let Some(cu_prefix) = Self::build_context_desktop_prompt(&locked) {
           let chat_key = format!("direct:{}:{}", key.provider_id.as_str(), uuid);
           crate::desktop_tools::reset_chat_desktop_session(&chat_key);
@@ -2524,7 +2524,7 @@ impl SessionManager {
         });
         ctx_prompt = Some(format!("{note_prefix}\n\n{base_user}"));
       }
-      if !key.provider_id.is_external() {
+      {
         if let Some(cu_prefix) = Self::build_context_desktop_prompt(&locked) {
           let chat_key = format!("direct:{}:{}", key.provider_id.as_str(), uuid);
           crate::desktop_tools::reset_chat_desktop_session(&chat_key);

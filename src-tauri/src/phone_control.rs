@@ -266,3 +266,312 @@ pub async fn phone_call(
 ) -> Result<Value, String> {
     rpc_call(&app, &method, params.unwrap_or_else(|| json!({}))).await
 }
+
+// ---- 第二层：成员自动操控（通用 fleet-phone 代码块）----
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PhoneAction {
+    pub tool: String,
+    pub args: Value,
+    pub intent: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhoneRisk {
+    ReadOnly,
+    Gui,
+    Sensitive,
+}
+
+pub fn is_phone_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "phone_screenshot"
+            | "phone_read_screen"
+            | "phone_screen_text"
+            | "phone_find_element"
+            | "phone_tap"
+            | "phone_swipe"
+            | "phone_type"
+            | "phone_open_app"
+            | "phone_open_url"
+            | "phone_home"
+    )
+}
+
+pub fn is_paired_in_dir(dir: &std::path::Path) -> bool {
+    dir.join("ictrl-key.json").exists()
+}
+
+fn push_phone_value(val: Value, out: &mut Vec<PhoneAction>) {
+    let items = match val {
+        Value::Array(a) => a,
+        other => vec![other],
+    };
+    for item in items {
+        let tool = item
+            .get("tool")
+            .or_else(|| item.get("name"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        if !is_phone_tool(&tool) {
+            continue;
+        }
+        let args = item
+            .get("args")
+            .or_else(|| item.get("arguments"))
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let intent = item
+            .get("intent")
+            .or_else(|| item.get("label"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        out.push(PhoneAction { tool, args, intent });
+        if out.len() >= 6 {
+            break;
+        }
+    }
+}
+
+pub fn parse_phone_action_blocks(reply: &str) -> Vec<PhoneAction> {
+    let mut out = Vec::new();
+    let mut rest = reply;
+    while let Some(start) = rest.find("```") {
+        let after = &rest[start + 3..];
+        let Some(line_end) = after.find('\n') else { break };
+        let tag = after[..line_end].trim().to_ascii_lowercase();
+        let explicit = tag == "fleet-phone" || tag.starts_with("fleet-phone ");
+        let generic = tag.is_empty() || tag == "json" || tag == "jsonc";
+        if !explicit && !generic {
+            rest = &after[line_end + 1..];
+            continue;
+        }
+        let body = &after[line_end + 1..];
+        let (block, next) = if let Some((ls, le)) =
+            crate::note_agent::find_closing_fence_line(body)
+        {
+            (&body[..ls], le)
+        } else if let Some(end) = body.find("```") {
+            (&body[..end], end + 3)
+        } else if explicit {
+            (body, body.len())
+        } else {
+            break;
+        };
+        rest = &body[next.min(body.len())..];
+        if let Ok(val) = serde_json::from_str::<Value>(block.trim()) {
+            let before = out.len();
+            push_phone_value(val, &mut out);
+            if generic && out.len() == before {
+                // 普通 JSON 不是手机指令，忽略
+            }
+        }
+        if out.len() >= 6 {
+            break;
+        }
+    }
+    out
+}
+
+const SENSITIVE_WORDS: &[&str] = &[
+    "付款", "支付", "转账", "汇款", "下单", "购买", "删除", "移除", "注销",
+    "发送", "发消息", "回复消息", "密码", "验证码", "校验码", "口令",
+    "pay", "payment", "transfer", "delete", "remove", "send message",
+    "password", "passcode", "verification code", "otp", "checkout",
+];
+
+pub fn classify_phone_risk(action: &PhoneAction) -> PhoneRisk {
+    if matches!(
+        action.tool.as_str(),
+        "phone_screenshot" | "phone_read_screen" | "phone_screen_text" | "phone_find_element"
+    ) {
+        return PhoneRisk::ReadOnly;
+    }
+    let hay = format!("{} {}", action.intent, action.args).to_lowercase();
+    if SENSITIVE_WORDS.iter().any(|w| hay.contains(w)) {
+        return PhoneRisk::Sensitive;
+    }
+    // 输入纯数字串（疑似验证码）或打开拨号/短信/支付 scheme 一律确认
+    if action.tool == "phone_type" {
+        if let Some(text) = action.args.get("text").and_then(|v| v.as_str()) {
+            let t = text.trim();
+            if (4..=8).contains(&t.len()) && t.chars().all(|c| c.is_ascii_digit()) {
+                return PhoneRisk::Sensitive;
+            }
+        }
+    }
+    if action.tool == "phone_open_url" {
+        if let Some(url) = action.args.get("url").and_then(|v| v.as_str()) {
+            let u = url.to_lowercase();
+            if u.starts_with("tel:") || u.starts_with("sms:") || u.contains("alipays://")
+                || u.contains("pay") {
+                return PhoneRisk::Sensitive;
+            }
+        }
+    }
+    PhoneRisk::Gui
+}
+
+pub fn summarize_phone_action(action: &PhoneAction) -> String {
+    if !action.intent.is_empty() {
+        return format!("手机：{}", action.intent);
+    }
+    let detail = match action.tool.as_str() {
+        "phone_screenshot" => "截图".into(),
+        "phone_read_screen" => "读屏幕".into(),
+        "phone_screen_text" => "读屏幕文字".into(),
+        "phone_find_element" => format!("查找元素 {}", action.args.get("element_id").and_then(|v| v.as_str()).unwrap_or("")),
+        "phone_tap" => format!("点击 {}", action.args.get("element_id").and_then(|v| v.as_str()).unwrap_or("坐标")),
+        "phone_swipe" => format!("滑动 {}", action.args.get("direction").and_then(|v| v.as_str()).unwrap_or("")),
+        "phone_type" => "输入文字".into(),
+        "phone_open_app" => format!("打开 App {}", action.args.get("bundle_id").or_else(|| action.args.get("name")).and_then(|v| v.as_str()).unwrap_or("")),
+        "phone_open_url" => format!("打开链接 {}", action.args.get("url").and_then(|v| v.as_str()).unwrap_or("")),
+        "phone_home" => "回桌面".into(),
+        other => other.to_string(),
+    };
+    format!("手机：{detail}")
+}
+
+/// 工具 -> iCTRL RPC (method, params)。未知/参数不全返回 Err。
+pub fn phone_tool_rpc(action: &PhoneAction) -> Result<(String, Value), String> {
+    let a = &action.args;
+    let get_str = |k: &str| a.get(k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+    Ok(match action.tool.as_str() {
+        "phone_screenshot" => ("screenshot".into(), json!({"format":"jpeg","quality":0.6})),
+        "phone_read_screen" => ("page_source".into(), json!({"visible_only":true,"max_children":50})),
+        "phone_screen_text" => ("screen_text".into(), json!({})),
+        "phone_find_element" => {
+            let id = get_str("element_id").ok_or("phone_find_element 缺 element_id")?;
+            ("find_element".into(), json!({"element_id": id}))
+        }
+        "phone_tap" => {
+            if let Some(id) = get_str("element_id") {
+                ("find_and_tap".into(), json!({"element_id": id}))
+            } else if let Some(r) = get_str("ref") {
+                ("tap".into(), json!({"ref": r}))
+            } else {
+                let x = a.get("x").and_then(|v| v.as_f64()).ok_or("phone_tap 缺 x/y 或 element_id")?;
+                let y = a.get("y").and_then(|v| v.as_f64()).ok_or("phone_tap 缺 x/y 或 element_id")?;
+                ("tap".into(), json!({"x": x, "y": y}))
+            }
+        }
+        "phone_swipe" => {
+            let dir = get_str("direction").unwrap_or("up");
+            let mut p = json!({"direction": dir});
+            if let Some(d) = a.get("distance") { p["distance"] = d.clone(); }
+            ("swipe".into(), p)
+        }
+        "phone_type" => {
+            let text = a.get("text").and_then(|v| v.as_str()).ok_or("phone_type 缺 text")?;
+            ("type".into(), json!({"text": text}))
+        }
+        "phone_open_app" => {
+            let id = get_str("bundle_id").ok_or("phone_open_app 缺 bundle_id（先用 intent 说明 App 名并给出 bundle_id）")?;
+            ("launch_app".into(), json!({"bundle_id": id}))
+        }
+        "phone_open_url" => {
+            let url = get_str("url").ok_or("phone_open_url 缺 url")?;
+            ("open_url".into(), json!({"url": url}))
+        }
+        "phone_home" => ("home".into(), json!({})),
+        other => return Err(format!("未知手机工具 {other}")),
+    })
+}
+
+
+pub struct PhoneToolOutput {
+    pub text: String,
+    pub screenshot_jpeg_b64: Option<String>,
+}
+
+pub async fn execute_phone_tool(
+    app: &tauri::AppHandle,
+    action: &PhoneAction,
+) -> Result<PhoneToolOutput, String> {
+    let (method, params) = phone_tool_rpc(action)?;
+    let mut result = rpc_call(app, &method, params).await?;
+    let mut shot = None;
+    if method == "screenshot" {
+        if let Some(obj) = result.as_object_mut() {
+            if let Some(data) = obj.remove("data") {
+                shot = data.as_str().map(|s| s.to_string());
+            }
+        }
+    }
+    let mut text = serde_json::to_string(&result).unwrap_or_else(|_| "null".into());
+    if text.len() > 6000 {
+        text.truncate(6000);
+        text.push_str("…（已截断）");
+    }
+    Ok(PhoneToolOutput { text, screenshot_jpeg_b64: shot })
+}
+
+pub fn build_phone_control_prompt() -> String {
+    "[手机控制协议]\n\
+你已连接用户授权的「舰队手机控制器」（本机 iCTRL），仅当用户明确要求查看或操作手机时使用。\
+如需调用工具，在回复中输出一个或多个 ```fleet-phone 代码块（每块 JSON，对象或对象数组），\
+系统自动执行并把结果/截图回传给你继续；普通问答勿输出。坐标为屏幕 point（读屏幕返回的坐标）。\
+先读后动：先 phone_read_screen 看清界面，再点击。\n\
+格式：```fleet-phone\n{\"tool\":\"工具名\",\"intent\":\"这一步做什么（人话）\",\"args\":{参数}}\n```\n\
+可用工具：\n\
+- phone_read_screen: {} — 读当前界面元素树（优先）\n\
+- phone_screen_text: {} — OCR 读屏幕文字\n\
+- phone_screenshot: {} — 截图\n\
+- phone_find_element: {\"element_id\":\"元素文字\"}\n\
+- phone_tap: {\"element_id\":\"按钮文字\"} 或 {\"x\":100,\"y\":200}\n\
+- phone_swipe: {\"direction\":\"up|down|left|right\",\"distance\":300}\n\
+- phone_type: {\"text\":\"要输入的文字\"}\n\
+- phone_open_app: {\"bundle_id\":\"com.example.app\"}\n\
+- phone_open_url: {\"url\":\"https://...\"}\n\
+- phone_home: {}\n\
+敏感动作（付款、删除、发消息、输入密码/验证码）执行前系统会弹窗请用户确认；\
+intent 必须如实写明，不得隐瞒。密码和验证码永远由用户自己输入，不要索要或代填。".to_string()
+}
+
+#[cfg(test)]
+mod phone_action_tests {
+    use super::*;
+
+    #[test]
+    fn parse_explicit_and_array_and_ignore_plain_json() {
+        let reply = "好的\n```fleet-phone\n[{\"tool\":\"phone_read_screen\",\"intent\":\"看界面\",\"args\":{}},{\"tool\":\"phone_tap\",\"args\":{\"element_id\":\"设置\"}}]\n```\n```json\n{\"tool\":\"desktop_mouse\",\"args\":{}}\n```";
+        let acts = parse_phone_action_blocks(reply);
+        assert_eq!(acts.len(), 2);
+        assert_eq!(acts[0].tool, "phone_read_screen");
+        assert_eq!(acts[1].args["element_id"], "设置");
+        assert!(parse_phone_action_blocks("普通回复").is_empty());
+    }
+
+    #[test]
+    fn sensitive_classification() {
+        let mk = |tool: &str, intent: &str, args: Value| PhoneAction {
+            tool: tool.into(), intent: intent.into(), args,
+        };
+        assert_eq!(classify_phone_risk(&mk("phone_screenshot", "", json!({}))), PhoneRisk::ReadOnly);
+        assert_eq!(classify_phone_risk(&mk("phone_tap", "点确认付款", json!({"element_id":"确认"}))), PhoneRisk::Sensitive);
+        assert_eq!(classify_phone_risk(&mk("phone_tap", "删除这条记录", json!({}))), PhoneRisk::Sensitive);
+        assert_eq!(classify_phone_risk(&mk("phone_type", "输入验证码", json!({"text":"123456"}))), PhoneRisk::Sensitive);
+        assert_eq!(classify_phone_risk(&mk("phone_type", "", json!({"text":"654321"}))), PhoneRisk::Sensitive);
+        assert_eq!(classify_phone_risk(&mk("phone_type", "搜索关键词", json!({"text":"舰队"}))), PhoneRisk::Gui);
+        assert_eq!(classify_phone_risk(&mk("phone_tap", "点发送按钮发消息", json!({}))), PhoneRisk::Sensitive);
+        assert_eq!(classify_phone_risk(&mk("phone_open_url", "", json!({"url":"tel:10086"}))), PhoneRisk::Sensitive);
+        assert_eq!(classify_phone_risk(&mk("phone_swipe", "上滑", json!({"direction":"up"}))), PhoneRisk::Gui);
+    }
+
+    #[test]
+    fn rpc_mapping_and_validation() {
+        let tap = PhoneAction { tool: "phone_tap".into(), intent: "".into(), args: json!({"element_id":"确定"}) };
+        assert_eq!(phone_tool_rpc(&tap).unwrap().0, "find_and_tap");
+        let bad = PhoneAction { tool: "phone_tap".into(), intent: "".into(), args: json!({}) };
+        assert!(phone_tool_rpc(&bad).is_err());
+        let unknown = PhoneAction { tool: "phone_shell".into(), intent: "".into(), args: json!({}) };
+        assert!(phone_tool_rpc(&unknown).is_err());
+        let open = PhoneAction { tool: "phone_open_app".into(), intent: "".into(), args: json!({"bundle_id":"com.apple.Preferences"}) };
+        assert_eq!(phone_tool_rpc(&open).unwrap(), ("launch_app".into(), json!({"bundle_id":"com.apple.Preferences"})));
+    }
+}

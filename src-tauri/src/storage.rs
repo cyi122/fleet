@@ -424,6 +424,9 @@ pub struct ComputerUseSettings {
   pub app_allowlist: Vec<String>,
   #[serde(default)]
   pub allow_remote_control: bool,
+  /// 第二层：允许成员在对话中自动操控本机手机（iCTRL，需已配对）。
+  #[serde(default)]
+  pub phone_control_enabled: bool,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub local_brain_agent_id: Option<String>,
 }
@@ -437,6 +440,7 @@ impl Default for ComputerUseSettings {
       app_blocklist: default_computer_use_blocklist(),
       app_allowlist: Vec::new(),
       allow_remote_control: false,
+      phone_control_enabled: false,
       local_brain_agent_id: None,
     }
   }

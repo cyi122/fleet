@@ -7201,7 +7201,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           </div>
           ${modal.shotDataUrl ? `<img class="phone-shot" src="${modal.shotDataUrl}" alt="" />` : ""}
           ${modal.resultText ? `<pre class="phone-result">${escapeHtml(modal.resultText)}</pre>` : ""}
-          <div class="modal-hint">${tHtml("本版先提供连接、配对和手动测试；成员自动操控后续版本再加，届时付款、删除、发消息前会先让你确认。")}</div>
+          <label class="modal-hint"><input id="phone-auto-toggle" type="checkbox" ${state.settings.computerUse?.phoneControlEnabled ? "checked" : ""} ${busy ? "disabled" : ""} /> ${tHtml("允许成员在对话中自动操控手机（截图/读屏幕/点击/滑动/输入/打开 App）")}</label>
+          <div class="modal-hint">${tHtml("开启后成员才能自动操控；付款、删除、发消息、输入密码/验证码前会先弹窗让你确认，密码和验证码永远你自己输入。")}</div>
           <button id="phone-tutorial-toggle-btn" class="btn" type="button">${modal.showTutorial ? tHtml("收起教程") : tHtml("安装教程")}</button>
           ${modal.showTutorial ? renderPhoneTutorial() : ""}
           <div class="modal-footer">
@@ -10410,16 +10411,16 @@ function renderPhoneTutorial(): string {
       <ol class="phone-tutorial-list">
         <li><strong>${tHtml("准备")}</strong>：${tHtml("iOS 17.4 或更高；一根数据线和一台电脑（第一次设置用，之后不用）。")}</li>
         <li><strong>${tHtml("开开发者模式")}</strong>：${tHtml("设置 › 隐私与安全性 › 开发者模式，打开后手机会重启。")}</li>
-        <li><strong>${tHtml("装 LocalDevVPN")}</strong>：${tHtml("从 App Store 安装，打开点 Connect。它让手机上的 App 能连到手机自己的调试服务。")}</li>
+        <li><strong>${tHtml("开本机回环")}</strong>：${tHtml("LocalDevVPN 已下架。已有就打开点 Connect；没有就用代理工具回环：小火箭 设置›其它›包含路由 10.7.0.1/32；Surge 5.23+ 增强模式加 tun-included-routes 和 10.7.0.1=reflect；Loon 3.5.3+ 插件 include-tun=10.7.0.1/32 加 reflect；圈X reflected_routes=10.7.0.1/32；sing-box/Stash tun.loopback-address；Karing/Egern 回环地址填 10.7.0.1；或免费 WireGuard 导入回环配置。")}</li>
         <li><strong>${tHtml("下载 iCTRL 两个包")}</strong>：${tHtml("点下方按钮去官方发布页，下载 iCTRL.ipa 和 iCTRLUITests-Runner.ipa（开源项目 OpenMinis/iCTRL）。")}</li>
         <li><strong>${tHtml("签名安装（按你的情况选一条路线）")}</strong>：
           <ul class="phone-tutorial-list">
-            <li><strong>${tHtml("路线一：免费 Apple ID + SideStore（没证书的人用这条）")}</strong>：${tHtml("电脑装 iLoader，数据线连手机，用免费 Apple ID 装 SideStore 并导入配对文件；再在 SideStore 里装这两个包（先装 Runner，再装 iCTRL）。免费签最多同时 3 个侧载 App，名额正好是 SideStore + iCTRL + Runner；7 天过期，过期前连着 LocalDevVPN 在 SideStore 里点刷新。舰队如果用付费证书签，不占这 3 个名额。")}</li>
-            <li><strong>${tHtml("路线二：付费证书")}</strong>：${tHtml("证书必须支持多个或通配 App ID，才能同时签舰队 + iCTRL + Runner，一年有效、不用每周刷新。只有单个显式 App ID 的证书（某些购买的证书就是这种）名额已被舰队占用，签不了这两个包，不要硬试，请走路线一，或换支持多 App ID 的证书。")}</li>
+            <li><strong>${tHtml("路线一：免费 Apple ID + SideStore（没证书的人用这条）")}</strong>：${tHtml("电脑装 iLoader，数据线连手机，用免费 Apple ID 装 SideStore 并导入配对文件；再在 SideStore 里装这两个包（先装 Runner，再装 iCTRL）。免费签最多同时 3 个侧载 App，名额正好是 SideStore + iCTRL + Runner；7 天过期，过期前连着回环在 SideStore 里点刷新。舰队如果用付费证书签，不占这 3 个名额。")}</li>
+            <li><strong>${tHtml("路线二：付费证书")}</strong>：${tHtml("用付费证书分别签舰队、iCTRL、Runner，三个包保持各自不同的 Bundle ID，不要改成同一个，一年有效不用每周刷新。")}</li>
             <li><strong>${tHtml("路线三：付费开发者账号 / Xcode")}</strong>：${tHtml("有开发者账号的可用自己的证书自签，或用 Xcode 编译安装，具体参考 iCTRL 官方仓库说明。")}</li>
           </ul>
         </li>
-        <li><strong>${tHtml("挂载并启动")}</strong>：${tHtml("连着 LocalDevVPN 打开 iCTRL，开发者磁盘镜像显示已挂载后点「启动服务」。第一次挂载要联网下载镜像。")}</li>
+        <li><strong>${tHtml("挂载并启动")}</strong>：${tHtml("连着回环打开 iCTRL，开发者磁盘镜像显示已挂载后点「启动服务」。第一次挂载要联网下载镜像。")}</li>
         <li><strong>${tHtml("回舰队配对")}</strong>：${tHtml("回到本页点「配对」，手机会弹通知，长按通知点「允许」。配对一次即可。")}</li>
       </ol>
       <button id="phone-download-btn" class="btn" type="button">${tHtml("去下载 iCTRL（官方发布页）")}</button>
@@ -10429,7 +10430,7 @@ function renderPhoneTutorial(): string {
         <li>${tHtml("成员看到的屏幕文字/截图会随对话发给模型服务商；付款、删除、发消息前舰队会先弹窗让你确认，密码和验证码永远你自己输入。")}</li>
         <li>${tHtml("iCTRL 的远程访问和近场发现保持关闭，舰队只连本机，不对外开放。")}</li>
         <li>${tHtml("重启手机后要重新打开 iCTRL 挂载镜像并启动服务（iOS 17.4–26.3 每次重启都要；更新系统后也要）。")}</li>
-        <li>${tHtml("LocalDevVPN 只在挂载和刷新签名时需要，服务启动后可切回你平时用的 VPN。")}</li>
+        <li>${tHtml("回环只在挂载和刷新签名时需要，服务启动后可切回你平时用的 VPN。")}</li>
       </ul>
     </div>`;
 }
@@ -15747,6 +15748,28 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector("#phone-read-btn")?.addEventListener("click", () => void phoneTest("page_source"));
   document.querySelector("#phone-shot-btn")?.addEventListener("click", () => void phoneTest("screenshot", { format: "jpeg", quality: 0.6 }));
   document.querySelector("#phone-home-btn")?.addEventListener("click", () => void phoneTest("home"));
+  document.querySelector<HTMLInputElement>("#phone-auto-toggle")?.addEventListener("change", async (ev) => {
+    const enabled = (ev.target as HTMLInputElement).checked;
+    const prev = snapshot?.settings.computerUse;
+    try {
+      snapshot = await invoke<ManagerSnapshot>("update_computer_use_settings", {
+        settings: {
+          enabled: prev?.enabled ?? false,
+          approvalMode: prev?.approvalMode ?? "auto_gui_ask_shell",
+          maxSteps: prev?.maxSteps ?? 0,
+          appBlocklist: prev?.appBlocklist ?? [],
+          appAllowlist: prev?.appAllowlist ?? [],
+          allowRemoteControl: prev?.allowRemoteControl ?? false,
+          phoneControlEnabled: enabled,
+          localBrainAgentId: prev?.localBrainAgentId ?? null,
+        },
+      });
+      rerenderPreservingScroll();
+    } catch (err) {
+      if (modal.kind === "phone-control") modal = { ...modal, statusText: String(err) };
+      rerenderPreservingScroll();
+    }
+  });
   document.querySelector("#phone-tutorial-toggle-btn")?.addEventListener("click", () => {
     if (modal.kind !== "phone-control") return;
     modal = { ...modal, showTutorial: !modal.showTutorial };
@@ -21641,6 +21664,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             appBlocklist: blocklist,
             appAllowlist: snapshot?.settings.computerUse?.appAllowlist ?? [],
             allowRemoteControl: cur.cuAllowRemoteControlDraft,
+            phoneControlEnabled: snapshot?.settings.computerUse?.phoneControlEnabled ?? false,
             localBrainAgentId: hasModelInput ? targetBrainId : (cur.localBrainIdDraft || null),
           },
         });
@@ -21654,6 +21678,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             appBlocklist: prevCu?.appBlocklist ?? [],
             appAllowlist: prevCu?.appAllowlist ?? [],
             allowRemoteControl: prevCu?.allowRemoteControl ?? false,
+            phoneControlEnabled: prevCu?.phoneControlEnabled ?? false,
             localBrainAgentId: hasModelInput ? targetBrainId : (cur.localBrainIdDraft || null),
           },
         });

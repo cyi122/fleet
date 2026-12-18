@@ -855,13 +855,23 @@ impl SessionManager {
       None
     };
     let remote_hosts = Self::collect_online_remote_control_hosts(locked);
-    if local_os.is_none() && remote_hosts.is_empty() {
-      return None;
+    let mut sections: Vec<String> = Vec::new();
+    if local_os.is_some() || !remote_hosts.is_empty() {
+      sections.push(crate::desktop_tools::build_desktop_control_prompt_with_hosts(
+        local_os,
+        &remote_hosts,
+      ));
     }
-    Some(crate::desktop_tools::build_desktop_control_prompt_with_hosts(
-      local_os,
-      &remote_hosts,
-    ))
+    if locked.store.settings.computer_use.phone_control_enabled
+      && crate::phone_control::is_paired_in_dir(&locked.app_data_dir)
+    {
+      sections.push(crate::phone_control::build_phone_control_prompt());
+    }
+    if sections.is_empty() {
+      None
+    } else {
+      Some(sections.join("\n\n"))
+    }
   }
 
   #[cfg(desktop)]
@@ -1064,10 +1074,25 @@ impl SessionManager {
     };
     use crate::storage::{ComputerUseApprovalMode, DirectApprovalOption};
 
-    let actions = parse_desktop_action_blocks(raw_reply);
-    if actions.is_empty() {
+    let desktop_actions = parse_desktop_action_blocks(raw_reply);
+    let phone_actions = crate::phone_control::parse_phone_action_blocks(raw_reply);
+    if desktop_actions.is_empty() && phone_actions.is_empty() {
       return None;
     }
+    let mut actions: Vec<(
+      String,
+      serde_json::Value,
+      Option<String>,
+      Option<crate::phone_control::PhoneAction>,
+    )> = desktop_actions
+      .into_iter()
+      .map(|a| (a.tool, a.args, a.target, None))
+      .collect();
+    actions.extend(
+      phone_actions
+        .into_iter()
+        .map(|a| (a.tool.clone(), a.args.clone(), None, Some(a))),
+    );
     #[allow(unused_variables)]
     let (cu_settings, remote_hosts, webdav_cfg, app_data_dir, local_dev_id) = {
       let locked = self.inner.lock().await;
@@ -1080,7 +1105,14 @@ impl SessionManager {
       )
     };
     let local_enabled = cfg!(desktop) && cu_settings.enabled;
-    if (!local_enabled && remote_hosts.is_empty()) || is_emergency_stopped() {
+    let phone_enabled = cu_settings.phone_control_enabled
+      && crate::phone_control::is_paired_in_dir(&app_data_dir);
+    let has_desktop = actions.iter().any(|a| a.3.is_none());
+    let has_phone = actions.iter().any(|a| a.3.is_some());
+    if is_emergency_stopped()
+      || (has_desktop && !local_enabled && remote_hosts.is_empty() && !has_phone)
+      || (has_phone && !phone_enabled && !has_desktop)
+    {
       return None;
     }
 
@@ -1090,7 +1122,7 @@ impl SessionManager {
     let mut collected_outbound_media: Vec<GroupMediaAttachment> = Vec::new();
     let mut aborted = false;
 
-    for act in actions {
+    for (act_tool, act_args, act_target, phone_action) in actions {
       if is_emergency_stopped() {
         result_blocks.push("[已触发急停，桌面控制任务已中止]".to_string());
         aborted = true;
@@ -1102,17 +1134,38 @@ impl SessionManager {
         break;
       };
 
-      let risk = classify_tool_risk(&act.tool, &act.args);
-      let summary = summarize_tool_call(&act.tool, &act.args);
-      let (allow_gui, allow_high_risk) = get_chat_desktop_session_allows(chat_key);
-      let need_approval = match (cu_settings.approval_mode, risk) {
-        (_, DesktopToolRisk::ReadOnly) => false,
-        (ComputerUseApprovalMode::AutoAll, _) => false,
-        (ComputerUseApprovalMode::AutoGuiAskShell, DesktopToolRisk::Gui) => false,
-        (ComputerUseApprovalMode::AutoGuiAskShell, DesktopToolRisk::HighRisk) => !allow_high_risk,
-        (ComputerUseApprovalMode::AlwaysAsk, DesktopToolRisk::Gui) => !allow_gui,
-        (ComputerUseApprovalMode::AlwaysAsk, DesktopToolRisk::HighRisk) => !allow_high_risk,
+      let phone_risk = phone_action
+        .as_ref()
+        .map(crate::phone_control::classify_phone_risk);
+      let risk = match phone_risk {
+        Some(crate::phone_control::PhoneRisk::ReadOnly) => DesktopToolRisk::ReadOnly,
+        Some(crate::phone_control::PhoneRisk::Sensitive) => DesktopToolRisk::HighRisk,
+        Some(crate::phone_control::PhoneRisk::Gui) => DesktopToolRisk::Gui,
+        None => classify_tool_risk(&act_tool, &act_args),
       };
+      let summary = match &phone_action {
+        Some(a) => crate::phone_control::summarize_phone_action(a),
+        None => summarize_tool_call(&act_tool, &act_args),
+      };
+      let (allow_gui, allow_high_risk) = get_chat_desktop_session_allows(chat_key);
+      // 手机敏感动作（付款/删除/发消息/密码验证码）无论审批模式都必须当次确认
+      let need_approval =
+        if phone_risk == Some(crate::phone_control::PhoneRisk::Sensitive) {
+          true
+        } else {
+          match (cu_settings.approval_mode, risk) {
+            (_, DesktopToolRisk::ReadOnly) => false,
+            (ComputerUseApprovalMode::AutoAll, _) => false,
+            (ComputerUseApprovalMode::AutoGuiAskShell, DesktopToolRisk::Gui) => false,
+            (ComputerUseApprovalMode::AutoGuiAskShell, DesktopToolRisk::HighRisk) => {
+              !allow_high_risk
+            }
+            (ComputerUseApprovalMode::AlwaysAsk, DesktopToolRisk::Gui) => !allow_gui,
+            (ComputerUseApprovalMode::AlwaysAsk, DesktopToolRisk::HighRisk) => {
+              !allow_high_risk
+            }
+          }
+        };
 
       let _ = app.emit(
         "desktop-control-progress",
@@ -1137,7 +1190,7 @@ impl SessionManager {
           approval_id: approval_id.clone(),
           conversation_id: None,
           dispatch_id: None,
-          display_hint: Some("电脑控制授权".to_string()),
+          display_hint: Some(if phone_action.is_some() { "手机控制授权".to_string() } else { "电脑控制授权".to_string() }),
           message_revision: None,
           allow_always_scope: None,
           input_mode: None,
@@ -1147,23 +1200,26 @@ impl SessionManager {
           } else {
             format!("步骤 {step}/{max_steps}（{target_name}）：{summary}")
           },
-          options: vec![
-            DirectApprovalOption {
+          options: {
+            let mut opts = vec![DirectApprovalOption {
               label: "允许本次".to_string(),
               decision: "allow_once".to_string(),
               destructive: false,
-            },
-            DirectApprovalOption {
-              label: "本轮允许同类".to_string(),
-              decision: "allow_session".to_string(),
-              destructive: false,
-            },
-            DirectApprovalOption {
+            }];
+            if phone_risk != Some(crate::phone_control::PhoneRisk::Sensitive) {
+              opts.push(DirectApprovalOption {
+                label: "本轮允许同类".to_string(),
+                decision: "allow_session".to_string(),
+                destructive: false,
+              });
+            }
+            opts.push(DirectApprovalOption {
               label: "拒绝".to_string(),
               decision: "deny".to_string(),
               destructive: true,
-            },
-          ],
+            });
+            opts
+          },
         };
         let rx = register_approval_waiter(approval_id);
         if is_group {
@@ -1244,7 +1300,7 @@ impl SessionManager {
       }
 
       if !approved {
-        result_blocks.push(format!("[工具 {}] 用户拒绝执行（{summary}）", act.tool));
+        result_blocks.push(format!("[工具 {}] 用户拒绝执行（{summary}）", act_tool));
         continue;
       }
 
@@ -1259,12 +1315,41 @@ impl SessionManager {
         },
       );
 
+      if let Some(pa) = &phone_action {
+        if !phone_enabled {
+          result_blocks.push(format!("[工具 {act_tool}] 手机控制未开启或未配对"));
+          continue;
+        }
+        match crate::phone_control::execute_phone_tool(app, pa).await {
+          Ok(out) => {
+            let clipped: String = out.text.chars().take(6000).collect();
+            result_blocks.push(format!("[工具 {act_tool} · {summary}]\n{clipped}"));
+            if let Some(b64) = out.screenshot_jpeg_b64 {
+              let size = base64::engine::general_purpose::STANDARD
+                .decode(b64.trim())
+                .map(|b| b.len())
+                .unwrap_or(0);
+              screenshot_atts.push(crate::protocol_client::DirectUploadAttachment {
+                name: format!("phone_step_{step}.jpg"),
+                mime_type: "image/jpeg".to_string(),
+                data_base64: b64,
+                size,
+                local_path: None,
+              });
+            }
+          }
+          Err(err) => {
+            result_blocks.push(format!("[工具 {act_tool} 执行失败 · {summary}]\n{err}"));
+          }
+        }
+        continue;
+      }
       let remote_dest =
-        Self::resolve_remote_host_target(act.target.as_deref(), &remote_hosts, !local_enabled);
+        Self::resolve_remote_host_target(act_target.as_deref(), &remote_hosts, !local_enabled);
       if remote_dest.is_none() && !local_enabled {
         result_blocks.push(format!(
           "[工具 {}] 未找到匹配的在线远程电脑（可用设备：{}）",
-          act.tool,
+          act_tool,
           remote_hosts
             .iter()
             .map(|h| format!("{}({})", h.1, h.2))
@@ -1277,7 +1362,7 @@ impl SessionManager {
       match remote_dest {
         Some((target_dev_id, target_dev_name)) => {
           if local_dev_id.is_empty() {
-            result_blocks.push(format!("[工具 {}] 本机同步设备标识未初始化", act.tool));
+            result_blocks.push(format!("[工具 {}] 本机同步设备标识未初始化", act_tool));
             continue;
           }
           let call_id = Uuid::new_v4().hyphenated().to_string();
@@ -1295,8 +1380,8 @@ impl SessionManager {
               call_id: call_id.clone(),
               target_device_id: target_dev_id,
               source_device_id: local_dev_id.clone(),
-              tool: act.tool.clone(),
-              args: act.args.clone(),
+              tool: act_tool.clone(),
+              args: act_args.clone(),
               caller_name: target_name.to_string(),
               approved_by_user: true,
             },
@@ -1311,12 +1396,12 @@ impl SessionManager {
               if remote_out.ok {
                 result_blocks.push(format!(
                   "[远程:{target_dev_name} · {} · {summary}]\n{clipped}",
-                  act.tool
+                  act_tool
                 ));
               } else {
                 result_blocks.push(format!(
                   "[远程:{target_dev_name} · {} 执行失败 · {summary}]\n{clipped}",
-                  act.tool
+                  act_tool
                 ));
               }
               if let Some(b64) = remote_out.screenshot_jpeg_b64 {
@@ -1354,20 +1439,20 @@ impl SessionManager {
               }
             }
             Ok(Err(_)) => {
-              result_blocks.push(format!("[远程:{target_dev_name} · {}] 远程响应通道已关闭", act.tool));
+              result_blocks.push(format!("[远程:{target_dev_name} · {}] 远程响应通道已关闭", act_tool));
             }
             Err(_) => {
               result_blocks.push(format!(
                 "[远程:{target_dev_name} · {}] 等待远程电脑执行超时（120 秒）",
-                act.tool
+                act_tool
               ));
             }
           }
         }
-        None => match execute_desktop_tool(&act.tool, &act.args, &cu_settings).await {
+        None => match execute_desktop_tool(&act_tool, &act_args, &cu_settings).await {
           Ok(out) => {
             let clipped: String = out.text.chars().take(6000).collect();
-            result_blocks.push(format!("[工具 {} · {summary}]\n{clipped}", act.tool));
+            result_blocks.push(format!("[工具 {} · {summary}]\n{clipped}", act_tool));
             if let Some(b64) = out.screenshot_jpeg_b64 {
               let size = base64::engine::general_purpose::STANDARD
                 .decode(b64.trim())
@@ -1393,7 +1478,7 @@ impl SessionManager {
             }
           }
           Err(err) => {
-            result_blocks.push(format!("[工具 {} 执行失败 · {summary}]\n{err}", act.tool));
+            result_blocks.push(format!("[工具 {} 执行失败 · {summary}]\n{err}", act_tool));
           }
         },
       }
@@ -1429,12 +1514,12 @@ impl SessionManager {
     }
 
     let summary_text = result_blocks.join("\n\n");
-    let mut trace = format!("[本机桌面控制执行结果]\n{summary_text}");
+    let mut trace = format!("[本机控制执行结果]\n{summary_text}");
     if !screenshot_atts.is_empty() {
       trace.push_str(&format!("\n\n（已附带 {} 张最新屏幕截图，请结合截图继续）", screenshot_atts.len()));
     }
     if !aborted {
-      trace.push_str("\n\n请根据以上执行结果继续下一步操作（输出 ```diehao-desktop 代码块），或若任务已完成则直接向用户汇报结果（不要再输出代码块）。");
+      trace.push_str("\n\n请根据以上执行结果继续下一步操作（电脑输出 ```diehao-desktop、手机输出 ```fleet-phone 代码块），或若任务已完成则直接向用户汇报结果（不要再输出代码块）。");
     }
     Some((trace, screenshot_atts, aborted))
   }

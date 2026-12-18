@@ -1637,7 +1637,7 @@ impl SessionManager {
           }
         }
       }
-      if !member_key.provider_id.is_external() {
+      {
         if let Some((followup_prompt, followup_atts, aborted)) = self
           .process_desktop_actions_for_group(app, group_id, member_key, msg_id, reply_text)
           .await
