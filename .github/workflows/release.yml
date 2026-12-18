@@ -36,7 +36,7 @@ jobs:
             artifact: macos-universal-dmg
             path: |
               src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
-              src-tauri/target/universal-apple-darwin/release/bundle/macos/account-manager-macos-universal.app.tar.gz
+              src-tauri/target/universal-apple-darwin/release/bundle/macos/fleet-macos-universal.app.tar.gz
           - name: Windows
             runner: windows-2025
             targets: x86_64-pc-windows-msvc
@@ -110,7 +110,7 @@ jobs:
             exit 1
           fi
           app_name=$(basename "$app_path")
-          COPYFILE_DISABLE=1 tar -czf "$macos_dir/account-manager-macos-universal.app.tar.gz" -C "$macos_dir" "$app_name"
+          COPYFILE_DISABLE=1 tar -czf "$macos_dir/fleet-macos-universal.app.tar.gz" -C "$macos_dir" "$app_name"
 
           dmg_stage="$RUNNER_TEMP/dmg-stage"
           rm -rf "$dmg_stage" "$dmg_dir"
@@ -119,7 +119,7 @@ jobs:
           ln -s /Applications "$dmg_stage/Applications"
           touch "$dmg_stage/.metadata_never_index"
 
-          dmg_out="$dmg_dir/account-manager-macos-universal.dmg"
+          dmg_out="$dmg_dir/fleet-macos-universal.dmg"
           ok=0
           for attempt in 1 2 3 4 5; do
             if hdiutil create -volname "舰队" -srcfolder "$dmg_stage" -ov -format UDZO "$dmg_out"; then
@@ -228,7 +228,7 @@ jobs:
           if [ "$ok" -ne 1 ]; then
             exit 1
           fi
-          cp src-tauri/gen/android/app/build/outputs/apk/universal/debug/*.apk "$RUNNER_TEMP/account-manager-debug.apk"
+          cp src-tauri/gen/android/app/build/outputs/apk/universal/debug/*.apk "$RUNNER_TEMP/fleet-debug.apk"
       - name: Build release APK
         if: env.APK_VARIANT == 'release'
         run: |
@@ -260,14 +260,14 @@ jobs:
           "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" sign \
             --ks "$keystore" --ks-key-alias "$ANDROID_KEY_ALIAS" \
             --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD \
-            --out "$RUNNER_TEMP/account-manager-release.apk" \
+            --out "$RUNNER_TEMP/fleet-release.apk" \
             src-tauri/gen/android/app/build/outputs/apk/universal/release/*-unsigned.apk
       - name: Verify APK signature
-        run: '"$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" verify "$RUNNER_TEMP"/account-manager-*.apk'
+        run: '"$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" verify "$RUNNER_TEMP"/fleet-*.apk'
       - uses: actions/upload-artifact@v7
         with:
           name: android-universal-${{ env.APK_VARIANT }}
-          path: ${{ runner.temp }}/account-manager-*.apk
+          path: ${{ runner.temp }}/fleet-*.apk
           if-no-files-found: error
 
   ios:
@@ -344,7 +344,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: ios-unsigned-ipa
-          path: src-tauri/target/ios/account-manager-ios-unsigned.ipa
+          path: src-tauri/target/ios/fleet-ios-unsigned.ipa
           if-no-files-found: error
 
   publish:
@@ -391,17 +391,17 @@ jobs:
             exit 1
           fi
 
-          cp "$mac_tar" "$pub_dir/account-manager-macos-universal.app.tar.gz"
-          cp "$mac_dmg" "$pub_dir/account-manager-macos-universal.dmg"
-          cp "$win_exe" "$pub_dir/account-manager-windows-x64-setup.exe"
-          cp "$android_apk" "$pub_dir/account-manager-android-universal-release.apk"
-          cp "$ios_ipa" "$pub_dir/account-manager-ios-unsigned.ipa"
+          cp "$mac_tar" "$pub_dir/fleet-macos-universal.app.tar.gz"
+          cp "$mac_dmg" "$pub_dir/fleet-macos-universal.dmg"
+          cp "$win_exe" "$pub_dir/fleet-windows-x64-setup.exe"
+          cp "$android_apk" "$pub_dir/fleet-android-universal-release.apk"
+          cp "$ios_ipa" "$pub_dir/fleet-ios-unsigned.ipa"
 
           if [ ! -f browser-extension/manifest.json ]; then
             echo "Missing browser-extension/manifest.json" >&2
             exit 1
           fi
-          zip -r "$pub_dir/account-manager-browser-extension.zip" browser-extension \
+          zip -r "$pub_dir/fleet-browser-extension.zip" browser-extension \
             -x '*.DS_Store' '*__MACOSX*' '*.map'
 
           cfg_version=$(jq -r '.version' src-tauri/tauri.conf.json)
@@ -413,14 +413,14 @@ jobs:
             tag="v${version}"
           fi
 
-          mac_sha=$(sha256sum "$pub_dir/account-manager-macos-universal.app.tar.gz" | awk '{print $1}')
-          mac_size=$(stat -c%s "$pub_dir/account-manager-macos-universal.app.tar.gz")
-          win_sha=$(sha256sum "$pub_dir/account-manager-windows-x64-setup.exe" | awk '{print $1}')
-          win_size=$(stat -c%s "$pub_dir/account-manager-windows-x64-setup.exe")
-          apk_sha=$(sha256sum "$pub_dir/account-manager-android-universal-release.apk" | awk '{print $1}')
-          apk_size=$(stat -c%s "$pub_dir/account-manager-android-universal-release.apk")
-          ipa_sha=$(sha256sum "$pub_dir/account-manager-ios-unsigned.ipa" | awk '{print $1}')
-          ipa_size=$(stat -c%s "$pub_dir/account-manager-ios-unsigned.ipa")
+          mac_sha=$(sha256sum "$pub_dir/fleet-macos-universal.app.tar.gz" | awk '{print $1}')
+          mac_size=$(stat -c%s "$pub_dir/fleet-macos-universal.app.tar.gz")
+          win_sha=$(sha256sum "$pub_dir/fleet-windows-x64-setup.exe" | awk '{print $1}')
+          win_size=$(stat -c%s "$pub_dir/fleet-windows-x64-setup.exe")
+          apk_sha=$(sha256sum "$pub_dir/fleet-android-universal-release.apk" | awk '{print $1}')
+          apk_size=$(stat -c%s "$pub_dir/fleet-android-universal-release.apk")
+          ipa_sha=$(sha256sum "$pub_dir/fleet-ios-unsigned.ipa" | awk '{print $1}')
+          ipa_size=$(stat -c%s "$pub_dir/fleet-ios-unsigned.ipa")
 
           base_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}"
           pub_date=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
@@ -437,16 +437,16 @@ jobs:
             --arg notes "$notes" \
             --arg pub_date "$pub_date" \
             --arg release_page_url "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${tag}" \
-            --arg mac_url "${base_url}/account-manager-macos-universal.app.tar.gz" \
+            --arg mac_url "${base_url}/fleet-macos-universal.app.tar.gz" \
             --arg mac_sha "$mac_sha" \
             --argjson mac_size "$mac_size" \
-            --arg win_url "${base_url}/account-manager-windows-x64-setup.exe" \
+            --arg win_url "${base_url}/fleet-windows-x64-setup.exe" \
             --arg win_sha "$win_sha" \
             --argjson win_size "$win_size" \
-            --arg apk_url "${base_url}/account-manager-android-universal-release.apk" \
+            --arg apk_url "${base_url}/fleet-android-universal-release.apk" \
             --arg apk_sha "$apk_sha" \
             --argjson apk_size "$apk_size" \
-            --arg ipa_url "${base_url}/account-manager-ios-unsigned.ipa" \
+            --arg ipa_url "${base_url}/fleet-ios-unsigned.ipa" \
             --arg ipa_sha "$ipa_sha" \
             --argjson ipa_size "$ipa_size" \
             '{
@@ -458,25 +458,25 @@ jobs:
                 macos: {
                   url: $mac_url,
                   sha256: $mac_sha,
-                  filename: "account-manager-macos-universal.app.tar.gz",
+                  filename: "fleet-macos-universal.app.tar.gz",
                   size: $mac_size
                 },
                 windows: {
                   url: $win_url,
                   sha256: $win_sha,
-                  filename: "account-manager-windows-x64-setup.exe",
+                  filename: "fleet-windows-x64-setup.exe",
                   size: $win_size
                 },
                 android: {
                   url: $apk_url,
                   sha256: $apk_sha,
-                  filename: "account-manager-android-universal-release.apk",
+                  filename: "fleet-android-universal-release.apk",
                   size: $apk_size
                 },
                 ios: {
                   url: $ipa_url,
                   sha256: $ipa_sha,
-                  filename: "account-manager-ios-unsigned.ipa",
+                  filename: "fleet-ios-unsigned.ipa",
                   size: $ipa_size
                 }
               }
@@ -490,12 +490,12 @@ jobs:
         run: |
           pub_dir="$RUNNER_TEMP/publish"
           files=(
-            "$pub_dir/account-manager-macos-universal.app.tar.gz"
-            "$pub_dir/account-manager-macos-universal.dmg"
-            "$pub_dir/account-manager-windows-x64-setup.exe"
-            "$pub_dir/account-manager-android-universal-release.apk"
-            "$pub_dir/account-manager-ios-unsigned.ipa"
-            "$pub_dir/account-manager-browser-extension.zip"
+            "$pub_dir/fleet-macos-universal.app.tar.gz"
+            "$pub_dir/fleet-macos-universal.dmg"
+            "$pub_dir/fleet-windows-x64-setup.exe"
+            "$pub_dir/fleet-android-universal-release.apk"
+            "$pub_dir/fleet-ios-unsigned.ipa"
+            "$pub_dir/fleet-browser-extension.zip"
             "$pub_dir/latest.json"
           )
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
