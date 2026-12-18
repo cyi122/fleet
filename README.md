@@ -285,7 +285,7 @@
 | Windows | `fleet-windows-x64-setup.exe` | x64（Windows 10 / 11） |
 | Android | `fleet-android-universal-release.apk` | 通用 ABI（Android 7.0+） |
 | iOS | `fleet-ios-unsigned.ipa` | arm64 未签名安装包（iOS 16.0+，需自签） |
-| Chrome 浏览器伴侣扩展 | `account-manager-browser-extension.zip` | Chrome / Edge 解压安装（开发者模式） |
+| Chrome 浏览器伴侣扩展 | `fleet-browser-extension.zip` | Chrome / Edge 解压安装（开发者模式） |
 
 > 文件名以 Release 页实际附件为准；某个平台当期没有附件时即为该期未提供，不要去第三方站点下载同名包。
 

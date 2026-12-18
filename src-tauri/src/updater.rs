@@ -196,11 +196,11 @@ fn default_filename_for_platform(version: &str, url: &str) -> String {
   }
   let ver = clean_version(version);
   match crate::platform::current_platform_name() {
-    "macos" => format!("account-manager-{ver}-macos.app.tar.gz"),
-    "windows" => format!("account-manager-{ver}-windows-setup.exe"),
-    "android" => format!("account-manager-{ver}-android.apk"),
-    "ios" => "account-manager-ios-unsigned.ipa".to_string(),
-    _ => format!("account-manager-{ver}.bin"),
+    "macos" => format!("fleet-{ver}-macos.app.tar.gz"),
+    "windows" => format!("fleet-{ver}-windows-setup.exe"),
+    "android" => format!("fleet-{ver}-android.apk"),
+    "ios" => "fleet-ios-unsigned.ipa".to_string(),
+    _ => format!("fleet-{ver}.bin"),
   }
 }
 

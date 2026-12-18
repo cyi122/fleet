@@ -169,7 +169,7 @@ BUILD_DIR="$OUT_DIR/Build"
 SYM_DIR="$OUT_DIR/Sym"
 OBJ_DIR="$OUT_DIR/Obj"
 PAYLOAD_DIR="$OUT_DIR/Payload"
-IPA_PATH="$OUT_DIR/account-manager-ios-unsigned.ipa"
+IPA_PATH="$OUT_DIR/fleet-ios-unsigned.ipa"
 
 rm -rf "$BUILD_DIR" "$PAYLOAD_DIR" "$IPA_PATH"
 mkdir -p "$BUILD_DIR" "$SYM_DIR" "$OBJ_DIR"
@@ -219,7 +219,7 @@ rm -rf "$PAYLOAD_DIR/$APP_BASENAME/_CodeSignature"
 
 (
   cd "$OUT_DIR"
-  zip -qry "account-manager-ios-unsigned.ipa" "Payload"
+  zip -qry "fleet-ios-unsigned.ipa" "Payload"
 )
 rm -rf "$PAYLOAD_DIR"
 
