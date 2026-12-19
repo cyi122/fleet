@@ -286,8 +286,8 @@
 | 平台 | 下载文件 | 架构 / 系统要求 |
 | --- | --- | --- |
 | macOS | 暂未提供 Release 包 | 可按下方「本地开发」自行构建（macOS 14.0+） |
-| Windows | `fleet-windows-setup.exe` | x64（Windows 10 / 11） |
-| Android | `fleet-android.apk` | 通用 ABI（Android 7.0+） |
+| Windows | `fleet-windows-x64-setup.exe` | x64（Windows 10 / 11） |
+| Android | `fleet-android-universal-release.apk` | 通用 ABI（Android 7.0+） |
 | iOS | `fleet-ios-unsigned.ipa` | arm64 未签名安装包（iOS 16.0+，需自签） |
 | Chrome 浏览器伴侣扩展 | `fleet-browser-extension.zip` | Chrome / Edge 解压安装（开发者模式） |
 
