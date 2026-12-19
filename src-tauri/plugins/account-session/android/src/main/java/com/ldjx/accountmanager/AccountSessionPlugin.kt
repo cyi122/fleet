@@ -101,6 +101,8 @@ class OpenSessionArgs {
     var viewInstanceId: Long = 0L
     var isColdStart: Boolean = false
     var desktopBridgeScript: String? = null
+    var supportsDirectToggle: Boolean = false
+    var directToggleReady: Boolean = false
 }
 
 @InvokeArg
@@ -328,6 +330,8 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                         viewInstanceId = args.viewInstanceId,
                         isColdStart = args.isColdStart,
                         desktopBridgeScript = args.desktopBridgeScript,
+                        supportsDirectToggle = args.supportsDirectToggle,
+                        directToggleReady = args.directToggleReady,
                     )
 
                     val existing = AccountSessionCoordinator.beginSession(spec)

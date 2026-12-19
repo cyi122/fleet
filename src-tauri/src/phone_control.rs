@@ -612,11 +612,17 @@ pub fn type_rpc_params(action: &PhoneAction) -> Result<Value, String> {
 /// iCTRL type 无焦点时不报错：synthesize 成功就回 message:"Typed: …"
 /// 只在 warning 里 advisory 提示「Could not confirm a focused text
 /// field」。旧逻辑把这当成功回喂，成员以为输入了——假成功根因。
+/// 措辞随 iCTRL 版本会变（官方 schema 只承诺 warning 存在），按
+/// focused/keyboard 关键词认，不绑死整句；输入法改字类 warning
+/// （如大小写丢失）不含这两个词，不会误触发重试。
 fn type_warning_unconfirmed(result: &Value) -> bool {
     result
         .get("warning")
         .and_then(|v| v.as_str())
-        .is_some_and(|w| w.contains("Could not confirm a focused text field"))
+        .is_some_and(|w| {
+            let w = w.to_lowercase();
+            w.contains("focused") || w.contains("keyboard")
+        })
 }
 
 fn normalize_for_match(s: &str) -> String {
@@ -684,7 +690,12 @@ async fn verify_text_on_screen(rpc: RpcFn<'_>, text: &str) -> Option<bool> {
     if text.trim().chars().count() < 2 {
         return None;
     }
-    match rpc("screen_text".into(), json!({"element_id": text})).await {
+    // 不带 element_id：iCTRL 的 element_id 是服务端单盒子串过滤，
+    // 输入文字被 OCR 拆成多个 text box（如「你」「好」）时过滤
+    // 直接返回空，本地拼接匹配永远等不到——回读假阴性会误判
+    // 未落地、诱发重复输入。全量 OCR 成本相同（服务端先 OCR
+    // 再过滤），items 只含目标 App 文字、系统横幅在 overlay_text。
+    match rpc("screen_text".into(), json!({})).await {
         Ok(result) => Some(screen_text_contains(&result, text)),
         Err(_) => None,
     }
@@ -706,6 +717,7 @@ async fn execute_phone_type(
     // 原生先点后打；什么都没带则假设上一动作已聚焦（靠下面的
     // warning+回读兜底，不再假成功）。
     let mut found: Option<Value> = None;
+    let mut focus_ref: Option<String> = None;
     if let Some(id) = arg_str(a, "element_id") {
         found = Some(
             tap_element_id(&mut *rpc, id)
@@ -717,6 +729,7 @@ async fn execute_phone_type(
         rpc("tap".into(), json!({"ref": r}))
             .await
             .map_err(|e| format!("输入前点击聚焦失败，未输入任何文字：{e}"))?;
+        focus_ref = Some(r.to_string());
         tokio::time::sleep(focus_wait).await;
     }
 
@@ -780,16 +793,41 @@ async fn execute_phone_type(
                     "输入未落地：iCTRL 未能确认输入框焦点，回读也没看到「{text}」（软键盘方式已试过）。请先读屏找到输入框，带 element_id 或坐标重试。iCTRL 原始结果：{raw}"
                 ));
             }
-            if let Some(f) = &found {
-                // ref 可能已失效，失败就退坐标点。
-                if tap_found_element(&mut *rpc, f).await.is_err() {
-                    if let (Some(x), Some(y)) = (
-                        f.get("center_x").and_then(|v| v.as_f64()),
-                        f.get("center_y").and_then(|v| v.as_f64()),
-                    ) {
-                        let _ = rpc("tap".into(), json!({"x": x, "y": y})).await;
+            // 重新聚焦：element_id 的 ref 可能已失效，失败退坐标点；
+            // ref 聚焦的重新 tap ref。聚焦全失败就报错，绝不盲打
+            // 软键盘（旧逻辑吞掉坐标 tap 的失败照样重试输入）。
+            // 纯坐标聚焦时 x/y 还在 retry_params 里，由 iCTRL 原生
+            // 先点后打；什么都没带则靠软键盘本身（键盘没起会报错）。
+            let refocus: Result<(), String> = if let Some(f) = &found {
+                match tap_found_element(&mut *rpc, f).await {
+                    Ok(()) => Ok(()),
+                    Err(ref_err) => {
+                        if let (Some(x), Some(y)) = (
+                            f.get("center_x").and_then(|v| v.as_f64()),
+                            f.get("center_y").and_then(|v| v.as_f64()),
+                        ) {
+                            rpc("tap".into(), json!({"x": x, "y": y}))
+                                .await
+                                .map(|_| ())
+                                .map_err(|coord_err| {
+                                    format!("ref 点击失败（{ref_err}），坐标点击也失败（{coord_err}）")
+                                })
+                        } else {
+                            Err(ref_err)
+                        }
                     }
                 }
+            } else if let Some(r) = &focus_ref {
+                rpc("tap".into(), json!({"ref": r})).await.map(|_| ())
+            } else {
+                Ok(())
+            };
+            if let Err(e) = refocus {
+                return Err(format!(
+                    "输入未落地且重新聚焦失败，未再输入任何文字：{e}。请先读屏找到输入框，带 element_id 或坐标重试。iCTRL 原始结果：{raw}"
+                ));
+            }
+            if found.is_some() || focus_ref.is_some() {
                 tokio::time::sleep(focus_wait).await;
             }
             let mut retry_params = params.clone();
@@ -804,12 +842,16 @@ async fn execute_phone_type(
             let retry_raw =
                 serde_json::to_string(&retry_result).unwrap_or_else(|_| "null".into());
             match verify_text_on_screen(&mut *rpc, &text).await {
-                Some(true) if pre_present != Some(true) => {
+                Some(true) => {
+                    // 输入前屏幕已有同文时回读到也不能算独立证据，
+                    // 但文字确实在屏上，不许误报「仍未回读到」诱发重输。
+                    let note = if pre_present == Some(true) {
+                        "[输入验证] 首次输入未落地，已重新聚焦并用软键盘重试；屏幕上原有相同文字，无法独立确认本次落地，请读屏核对输入框，不要盲目重输。"
+                    } else {
+                        "[输入验证] 首次输入未落地，已重新聚焦并用软键盘重试，回读确认文字已落地。"
+                    };
                     return Ok(PhoneToolOutput {
-                        text: truncate_tool_text(
-                            &format!("{retry_raw}\n[输入验证] 首次输入未落地，已重新聚焦并用软键盘重试，回读确认文字已落地。"),
-                            6000,
-                        ),
+                        text: truncate_tool_text(&format!("{retry_raw}\n{note}"), 6000),
                         screenshot_jpeg_b64: None,
                     });
                 }
@@ -1158,6 +1200,187 @@ mod phone_action_tests {
             .await.expect("ok with inconclusive note");
         assert!(out.text.contains("无法独立确认"), "got: {}", out.text);
         assert!(!out.text.contains("确认落地"), "got: {}", out.text);
+    }
+
+    #[tokio::test]
+    async fn type_verify_uses_unfiltered_ocr_and_joins_split_boxes() {
+        // iCTRL element_id 是服务端单盒子串过滤：文字被 OCR 拆成
+        // 「你」「好」两盒时带过滤回读必空。必须全量 OCR 本地拼接。
+        let mut fake = FakeRpc::new(vec![
+            ocr(&["发送"]),
+            Ok(json!({"message":"Typed: 你好"})),
+            ocr(&["你", "好", "发送"]),
+        ]);
+        let out = run_fake(&type_action(json!({"text":"你好"})), &mut fake)
+            .await.expect("split-box OCR should verify");
+        assert!(out.text.contains("确认落地"), "got: {}", out.text);
+        for (method, params) in &fake.calls {
+            if method == "screen_text" {
+                assert_eq!(*params, json!({}), "回读不许带 element_id 过滤");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn type_retry_refocus_failure_never_types_blind() {
+        // 首次无焦点未落地；重新聚焦 ref 与坐标都失败时绝不盲打
+        // 软键盘（旧逻辑吞掉坐标 tap 失败照样重试）。
+        let mut fake = FakeRpc::new(vec![
+            Ok(json!({"exists":true,"ref":"r1","label":"输入消息","center_x":200.0,"center_y":700.0})),
+            Ok(json!({"message":"Tapped"})),
+            ocr(&["发送"]),
+            Ok(json!({"message":"Typed: 你好","warning":UNCONFIRMED_WARNING})),
+            ocr(&["发送"]),
+            Err("ref stale".into()),
+            Err("tap refused".into()),
+        ]);
+        let err = run_fake(
+            &type_action(json!({"text":"你好","element_id":"输入消息"})),
+            &mut fake,
+        )
+        .await
+        .err()
+        .expect("refocus failure must fail honestly");
+        assert!(err.contains("重新聚焦失败"), "got: {err}");
+        assert_eq!(
+            fake.calls.iter().filter(|(m, _)| m == "type").count(),
+            1,
+            "聚焦失败绝不盲打: {:?}",
+            fake.methods()
+        );
+    }
+
+    #[tokio::test]
+    async fn type_retry_refocuses_by_ref() {
+        // ref 聚焦首次未落地：重试前重新 tap ref，再软键盘输入。
+        let mut fake = FakeRpc::new(vec![
+            Ok(json!({"message":"Tapped"})),
+            ocr(&[]),
+            Ok(json!({"message":"Typed: 你好","warning":UNCONFIRMED_WARNING})),
+            ocr(&[]),
+            Ok(json!({"message":"Tapped"})),
+            Ok(json!({"message":"Typed: 你好","via":"keyboard"})),
+            ocr(&["你好"]),
+        ]);
+        let out = run_fake(&type_action(json!({"text":"你好","ref":"r7"})), &mut fake)
+            .await.expect("ref refocus retry should land");
+        assert!(out.text.contains("软键盘重试"), "got: {}", out.text);
+        assert_eq!(
+            fake.methods(),
+            ["tap", "screen_text", "type", "screen_text", "tap", "type", "screen_text"]
+        );
+        assert_eq!(fake.calls[4].1["ref"], "r7");
+    }
+
+    #[tokio::test]
+    async fn type_keyboard_already_unconfirmed_does_not_retry_again() {
+        let mut fake = FakeRpc::new(vec![
+            ocr(&[]),
+            Ok(json!({"message":"Typed: 你好","via":"keyboard","warning":UNCONFIRMED_WARNING})),
+            ocr(&[]),
+        ]);
+        let err = run_fake(
+            &type_action(json!({"text":"你好","via":"keyboard"})),
+            &mut fake,
+        )
+        .await
+        .err()
+        .expect("must not fake success or double-type");
+        assert!(err.contains("输入未落地"), "got: {err}");
+        assert_eq!(fake.calls.iter().filter(|(m, _)| m == "type").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn type_submit_unconfirmed_warns_without_resend() {
+        // submit 已回车：无焦点 warning 必须如实标注，不自动重发。
+        let mut fake = FakeRpc::new(vec![
+            Ok(json!({"message":"Typed: 你好","warning":UNCONFIRMED_WARNING})),
+        ]);
+        let out = run_fake(&type_action(json!({"text":"你好","submit":true})), &mut fake)
+            .await.expect("submit returns with warning note");
+        assert!(out.text.contains("可能没落地"), "got: {}", out.text);
+        assert_eq!(fake.calls.iter().filter(|(m, _)| m == "type").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn type_ocr_unavailable_or_single_char_never_retypes() {
+        // 回读不可用（OCR 报错）+ 无焦点 warning：无法区分落地与
+        // 未落地，不自动重输防打两遍，如实标注未确认。
+        let mut fake = FakeRpc::new(vec![
+            Err("ocr timeout".into()),
+            Ok(json!({"message":"Typed: 你好","warning":UNCONFIRMED_WARNING})),
+            Err("ocr timeout".into()),
+        ]);
+        let out = run_fake(&type_action(json!({"text":"你好"})), &mut fake)
+            .await.expect("ok with unverified note");
+        assert!(out.text.contains("可能没落地"), "got: {}", out.text);
+        assert_eq!(fake.calls.iter().filter(|(m, _)| m == "type").count(), 1);
+        // 单字回读不可靠（<2 字不验证）：同理不重输、标注未确认。
+        let mut fake = FakeRpc::new(vec![
+            Ok(json!({"message":"Typed: 好","warning":UNCONFIRMED_WARNING})),
+        ]);
+        let out = run_fake(&type_action(json!({"text":"好"})), &mut fake)
+            .await.expect("ok with unverified note");
+        assert!(out.text.contains("可能没落地"), "got: {}", out.text);
+        assert_eq!(fake.calls.iter().filter(|(m, _)| m == "type").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn type_preexisting_unconfirmed_does_not_retry() {
+        // 屏幕原有同文 + 无焦点 warning：回读到也分不清是谁的，
+        // 不重试（防重复），标注无法确认。
+        let mut fake = FakeRpc::new(vec![
+            ocr(&["你好"]),
+            Ok(json!({"message":"Typed: 你好","warning":UNCONFIRMED_WARNING})),
+            ocr(&["你好"]),
+        ]);
+        let out = run_fake(&type_action(json!({"text":"你好"})), &mut fake)
+            .await.expect("ok with inconclusive note");
+        assert!(out.text.contains("无法确认"), "got: {}", out.text);
+        assert_eq!(fake.calls.iter().filter(|(m, _)| m == "type").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn type_retry_after_preexisting_gone_reports_inconclusive_not_failure() {
+        // 输入前有同文、输入后回读无（被清掉/滚走）+ 无焦点：
+        // 软键盘重试后回读到文字，不许误报「仍未回读到」。
+        let mut fake = FakeRpc::new(vec![
+            ocr(&["你好"]),
+            Ok(json!({"message":"Typed: 你好","warning":UNCONFIRMED_WARNING})),
+            ocr(&["发送"]),
+            Ok(json!({"message":"Typed: 你好","via":"keyboard"})),
+            ocr(&["你好"]),
+        ]);
+        let out = run_fake(&type_action(json!({"text":"你好"})), &mut fake)
+            .await.expect("retry readback present must not be failure");
+        assert!(out.text.contains("无法独立确认"), "got: {}", out.text);
+    }
+
+    #[tokio::test]
+    async fn type_retry_drops_clear_keeps_coords_and_warning_wording_variant() {
+        // clear 与 via:keyboard 互斥必须去掉；坐标聚焦保留给
+        // iCTRL 先点后打；warning 措辞变体也要认出无焦点。
+        let mut fake = FakeRpc::new(vec![
+            ocr(&[]),
+            Ok(json!({"message":"Typed: 你好","warning":"No focused keyboard could be confirmed"})),
+            ocr(&[]),
+            Ok(json!({"message":"Typed: 你好","via":"keyboard"})),
+            ocr(&["你好"]),
+        ]);
+        let out = run_fake(
+            &type_action(json!({"text":"你好","x":100,"y":700,"clear":true})),
+            &mut fake,
+        )
+        .await
+        .expect("retry should land");
+        assert!(out.text.contains("软键盘重试"), "got: {}", out.text);
+        let type_calls: Vec<&Value> = fake.calls.iter()
+            .filter(|(m, _)| m == "type").map(|(_, p)| p).collect();
+        assert_eq!(type_calls.len(), 2);
+        assert_eq!(type_calls[1]["via"], "keyboard");
+        assert!(type_calls[1].get("clear").is_none(), "clear 必须去掉: {}", type_calls[1]);
+        assert_eq!(type_calls[1]["x"], 100.0);
+        assert_eq!(type_calls[1]["y"], 700.0);
     }
 
     #[tokio::test]

@@ -198,6 +198,8 @@ export const english = {
   "代理池: {0} · {1}": "Proxy pool: {0} · {1}",
   "代理池: {0}": "Proxy pool: {0}",
   "对话模式切换": "Switch chat mode",
+  "对话模式切换（当前：协议）": "Switch chat mode (current: Direct)",
+  "对话模式切换（当前：网页）": "Switch chat mode (current: Web)",
   "切换到轻量原生协议对话": "Switch to lightweight chat",
   "⚡ 协议": "⚡ Direct",
   "网页隔离": "Isolated web",

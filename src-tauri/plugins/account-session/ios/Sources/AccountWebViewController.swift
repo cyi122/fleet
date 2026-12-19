@@ -19,6 +19,10 @@ struct MobileAccountSessionSpec {
   let viewInstanceId: UInt64
   let isColdStart: Bool
   let desktopBridgeScript: String?
+  // 双模式成员（协议/网页可切）：顶栏显示「⚡ 协议」切回原生单聊。
+  let supportsDirectToggle: Bool
+  // 打开时已登录则按钮立即可见；未登录等探针确认后再显示。
+  let directToggleReady: Bool
 }
 
 private final class WeakScriptMessageProxy: NSObject, WKScriptMessageHandler {
@@ -426,6 +430,16 @@ final class AccountSessionCoordinator {
     ])
   }
 
+  func emitSwitchToDirect(spec: MobileAccountSessionSpec) {
+    sendEvent(switchSeq: spec.switchSeq, viewInstanceId: spec.viewInstanceId, [
+      "kind": "switchToDirect",
+      "providerId": spec.providerId,
+      "uuid": spec.uuid,
+      "switchSeq": spec.switchSeq,
+      "viewInstanceId": spec.viewInstanceId,
+    ])
+  }
+
   func emitWebReplyReceived(spec: MobileAccountSessionSpec, snippet: String) {
     sendEvent(switchSeq: spec.switchSeq, viewInstanceId: spec.viewInstanceId, [
       "kind": "webReplyReceived",
@@ -446,10 +460,15 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
   private var probeTimer: Timer?
   private var staleResetDone = false
   private var hasConfirmedAuth = false
+  // 「⚡ 协议」按钮当前是否可显示的登录态：打开时取 spec 的
+  // directToggleReady，之后跟随探针登录/登出翻转。
+  private var directToggleAuthConfirmed = false
 
   private let headerView = UIView()
   private let backButton = UIButton(type: .system)
   private let titleLabel = UILabel()
+  private let directButton = UIButton(type: .system)
+  private var directButtonWidthConstraint: NSLayoutConstraint?
   private let reloadButton = UIButton(type: .system)
   private let spinner = UIActivityIndicatorView(style: .medium)
   private let contentContainer = UIView()
@@ -551,6 +570,12 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     titleLabel.translatesAutoresizingMaskIntoConstraints = false
     headerView.addSubview(titleLabel)
 
+    directButton.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
+    directButton.addTarget(self, action: #selector(handleDirectTapped), for: .touchUpInside)
+    directButton.translatesAutoresizingMaskIntoConstraints = false
+    directButton.isHidden = true
+    headerView.addSubview(directButton)
+
     spinner.hidesWhenStopped = true
     spinner.translatesAutoresizingMaskIntoConstraints = false
     headerView.addSubview(spinner)
@@ -586,6 +611,10 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     popupWebSlot.translatesAutoresizingMaskIntoConstraints = false
     popupContainer.addSubview(popupWebSlot)
 
+    // 隐藏时宽度归零，标题不被空按钮挤窄；显示时给足「⚡ 协议」宽度。
+    directButtonWidthConstraint = directButton.widthAnchor.constraint(equalToConstant: 0)
+    directButtonWidthConstraint?.isActive = true
+
     NSLayoutConstraint.activate([
       headerView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
       headerView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
@@ -606,8 +635,11 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       spinner.trailingAnchor.constraint(equalTo: reloadButton.leadingAnchor, constant: -8),
       spinner.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
 
+      directButton.trailingAnchor.constraint(equalTo: spinner.leadingAnchor, constant: -8),
+      directButton.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
+
       titleLabel.leadingAnchor.constraint(greaterThanOrEqualTo: backButton.trailingAnchor, constant: 8),
-      titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: spinner.leadingAnchor, constant: -8),
+      titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: directButton.leadingAnchor, constant: -8),
       titleLabel.centerXAnchor.constraint(equalTo: headerView.centerXAnchor),
       titleLabel.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
 
@@ -650,8 +682,12 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     capturedTypedIdentity = ""
     staleResetDone = false
     hasConfirmedAuth = false
+    directToggleAuthConfirmed = spec.directToggleReady
     backButton.setTitle(AccountSessionLanguage.text("← 返回", "← Back"), for: .normal)
+    directButton.setTitle(AccountSessionLanguage.text("⚡ 协议", "⚡ Direct"), for: .normal)
+    directButton.isEnabled = true
     reloadButton.setTitle(AccountSessionLanguage.text("刷新", "Refresh"), for: .normal)
+    refreshDirectButtonVisibility()
     popupCloseButton.setTitle(AccountSessionLanguage.text("关闭弹窗", "Close"), for: .normal)
     titleLabel.text = AccountSessionLanguage.localizeTitle("\(spec.providerName) · \(spec.alias)")
 
@@ -954,6 +990,25 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     let spec = currentSpec
     AccountSessionCoordinator.shared.emitActivityClosed(spec: spec)
     dismiss(animated: true)
+  }
+
+  private func refreshDirectButtonVisibility() {
+    let show = currentSpec.supportsDirectToggle && directToggleAuthConfirmed
+    directButton.isHidden = !show
+    directButtonWidthConstraint?.constant = show ? 72 : 0
+  }
+
+  @objc private func handleDirectTapped() {
+    // 认证弹窗打开时不切协议，避免打断登录流程。
+    guard popupContainer.isHidden, directButton.isEnabled else { return }
+    directButton.isEnabled = false
+    persistLegacyCookiesIfNeeded()
+    AccountSessionCoordinator.shared.emitSwitchToDirect(spec: currentSpec)
+    // Rust 收到后会关掉本层；若事件被拒（过期等）2 秒后恢复可点，
+    // 不把用户困在禁用按钮上。
+    DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+      self?.directButton.isEnabled = true
+    }
   }
 
   @objc private func handleReloadTapped() {
@@ -1345,6 +1400,8 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
 
       if isAuth {
         self.hasConfirmedAuth = true
+        self.directToggleAuthConfirmed = true
+        self.refreshDirectButtonVisibility()
         self.consecutiveLoggedOutCount = 0
         self.staleResetDone = false
         self.persistLegacyCookiesIfNeeded()
@@ -1382,6 +1439,8 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
             }
           }
           self.hasConfirmedAuth = false
+          self.directToggleAuthConfirmed = false
+          self.refreshDirectButtonVisibility()
         }
       }
     }

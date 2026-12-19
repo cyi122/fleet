@@ -32,6 +32,15 @@ pub struct OpenMobileAccountPayload {
   pub is_cold_start: bool,
   #[serde(default)]
   pub desktop_bridge_script: Option<String>,
+  /// 该成员支持协议/网页双模式：移动端网页层顶栏显示「⚡ 协议」
+  /// 按钮（与桌面端 seg 对齐），点了切回原生单聊。纯原生/普通
+  /// 网页成员为 false，不显示。
+  #[serde(default)]
+  pub supports_direct_toggle: bool,
+  /// 打开网页层时账号已登录：按钮立即可见；未登录时先藏起，
+  /// 原生探针确认登录后再显示（登录页不给协议入口）。
+  #[serde(default)]
+  pub direct_toggle_ready: bool,
 }
 
 #[cfg(mobile)]
@@ -78,6 +87,14 @@ pub enum MobileSessionEvent {
   },
   #[serde(rename_all = "camelCase")]
   ActivityClosed {
+    switch_seq: u64,
+    view_instance_id: u64,
+  },
+  /// 网页层顶栏点「⚡ 协议」：切回协议/原生单聊并持久化偏好。
+  #[serde(rename_all = "camelCase")]
+  SwitchToDirect {
+    provider_id: String,
+    uuid: String,
     switch_seq: u64,
     view_instance_id: u64,
   },

@@ -42,6 +42,17 @@ impl SessionManager {
     }
   }
 
+  /// 该成员是否支持协议/网页双模式切换（通用口径，按能力注册表）：
+  /// 协议成员且非纯原生（force_protocol）才有网页形态可切；
+  /// Dot 移动端无网页模式。移动端网页层「⚡ 协议」按钮与
+  /// switchToDirect 事件校验共用此判定，不硬编码单个成员。
+  pub(super) fn supports_direct_web_toggle(provider_id: &ProviderId) -> bool {
+    let caps = provider_id.capabilities();
+    caps.is_protocol()
+      && !caps.force_protocol
+      && !(cfg!(mobile) && provider_id.is_dot())
+  }
+
   /// 单聊历史同步入口（通用）：打开单聊/静默同步时触发，把主动
   /// 推送、官方端产生的回复补进本地单聊记录并提醒。按能力注册表
   /// 分发：direct_history_sync 成员回拉协议历史，Cue 走已有
@@ -98,7 +109,7 @@ impl SessionManager {
     if has_inflight {
       return;
     }
-    let (proxy_url, alias, existing_texts, existing_ids, last_local_ms, hint, exclude_convs) = {
+    let (proxy_url, alias, existing_entries, last_local_ms, hint, exclude_convs) = {
       let locked = self.inner.lock().await;
       let Some(acc) = locked
         .store
@@ -118,21 +129,26 @@ impl SessionManager {
         c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id
           && c.account_uuid == key.uuid
       });
-      let mut texts = Vec::new();
-      let mut ids = HashSet::new();
+      // 已有助手气泡条目（消息 id, 内容, remote_id, 时间），
+      // 归档话题在前、当前话题在后（时间序）：同步补头靠下标
+      // 定位要更新的气泡，与群聊 head_restore 同口径。
+      let mut entries: Vec<(String, String, Option<String>, u64)> = Vec::new();
       let mut last_ms = 0u64;
       let mut hint = String::new();
       if let Some(chat) = chat {
         for m in chat
-          .messages
+          .archived_topics
           .iter()
-          .chain(chat.archived_topics.iter().flat_map(|t| t.messages.iter()))
+          .flat_map(|t| t.messages.iter())
+          .chain(chat.messages.iter())
         {
-          if let Some(rid) = &m.remote_id {
-            ids.insert(rid.clone());
-          }
           if m.role == "assistant" && !m.content.trim().is_empty() {
-            texts.push(m.content.clone());
+            entries.push((
+              m.id.clone(),
+              m.content.clone(),
+              m.remote_id.clone(),
+              m.created_at_ms,
+            ));
             hint = m.content.clone();
           }
         }
@@ -155,7 +171,7 @@ impl SessionManager {
             .map(|(cid, _)| cid)
         })
         .collect();
-      (proxy, acc.alias.clone(), texts, ids, last_ms, hint, exclude)
+      (proxy, acc.alias.clone(), entries, last_ms, hint, exclude)
     };
     let cookie_header = self
       .read_protocol_cookie_header_for_key(app, key)
@@ -192,17 +208,42 @@ impl SessionManager {
       crate::protocol_client::ProtocolOutcome::Ok(b) => b,
       _ => return,
     };
-    let mut fresh = crate::reply_capture::direct_sync_new_bubbles(
+    let existing_texts: Vec<String> =
+      existing_entries.iter().map(|(_, t, _, _)| t.clone()).collect();
+    let existing_remote_ids: Vec<Option<String>> =
+      existing_entries.iter().map(|(_, _, rid, _)| rid.clone()).collect();
+    let existing_ms: Vec<u64> =
+      existing_entries.iter().map(|(_, _, _, ms)| *ms).collect();
+    let plan = crate::reply_capture::direct_sync_plan(
       &existing_texts,
-      &existing_ids,
+      &existing_remote_ids,
+      &existing_ms,
       last_local_ms,
       &bubbles,
     );
+    let mut fresh = plan.fresh;
     if fresh.len() > 20 {
       fresh = fresh.split_off(fresh.len() - 20);
     }
-    if fresh.is_empty() {
-      return;
+    // 补头更新：完整版气泡清洗后与已有气泡当前内容合并，
+    // 更新原气泡而不是追加新气泡（群聊早有、单聊此前没有）。
+    let mut cleaned_updates: Vec<(String, Option<String>, String)> = Vec::new();
+    for (idx, rid, text) in plan.updates {
+      let Some((msg_id, _, _, _)) = existing_entries.get(idx) else {
+        continue;
+      };
+      let (clean, _media) = self
+        .process_reply_text_and_media(
+          text,
+          Vec::new(),
+          &key.provider_id,
+          proxy_url.as_ref(),
+          &cookie_header,
+        )
+        .await;
+      if !clean.trim().is_empty() {
+        cleaned_updates.push((msg_id.clone(), rid, clean));
+      }
     }
     let mut cleaned = Vec::new();
     for (rid, text, ms) in fresh {
@@ -219,7 +260,7 @@ impl SessionManager {
         cleaned.push((rid, clean, ms));
       }
     }
-    if cleaned.is_empty() {
+    if cleaned.is_empty() && cleaned_updates.is_empty() {
       return;
     }
     let notify_preview = cleaned.last().map(|(_, t, _)| {
@@ -250,6 +291,30 @@ impl SessionManager {
         });
       let chat = &mut locked.store.cue_direct_chats[pos];
       let mut mutated = false;
+      for (msg_id, rid, clean) in cleaned_updates {
+        // 目标可能在当前话题或归档话题里，逐处找。
+        let in_current = chat.messages.iter().position(|m| m.id == msg_id);
+        let target = if let Some(i) = in_current {
+          Some(&mut chat.messages[i])
+        } else {
+          chat
+            .archived_topics
+            .iter_mut()
+            .flat_map(|t| t.messages.iter_mut())
+            .find(|m| m.id == msg_id)
+        };
+        if let Some(m) = target {
+          let merged = crate::reply_capture::merge_reply_texts(&m.content, &clean);
+          if merged != m.content {
+            m.content = merged;
+            mutated = true;
+          }
+          if m.remote_id.is_none() && rid.is_some() {
+            m.remote_id = rid;
+            mutated = true;
+          }
+        }
+      }
       for (rid, clean, ms) in cleaned {
         let suffix = rid.clone().unwrap_or_else(|| {
           use std::hash::{Hash, Hasher};

@@ -55,6 +55,8 @@ private struct OpenSessionArgs: Decodable {
   let viewInstanceId: UInt64
   let isColdStart: Bool
   let desktopBridgeScript: String?
+  let supportsDirectToggle: Bool?
+  let directToggleReady: Bool?
 }
 
 fileprivate struct OpenHiddenSessionArgs: Decodable {
@@ -399,7 +401,9 @@ public class AccountSessionPlugin: Plugin {
         switchSeq: args.switchSeq,
         viewInstanceId: args.viewInstanceId,
         isColdStart: args.isColdStart,
-        desktopBridgeScript: args.desktopBridgeScript
+        desktopBridgeScript: args.desktopBridgeScript,
+        supportsDirectToggle: args.supportsDirectToggle ?? false,
+        directToggleReady: args.directToggleReady ?? false
       )
       guard let parsedUuid = UUID(uuidString: spec.uuid) else {
         invoke.reject(AccountSessionLanguage.text("账号资料 UUID 无效", "Invalid account profile UUID"))

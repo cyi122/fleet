@@ -47,7 +47,29 @@ pub fn format_xiaodou_thread_url(conversation_id: &str, section_id: Option<&str>
   }
 }
 
+/// 携带回复文本的字段名：同一条消息的多种表示靠它们收集候选。
+const XIAODOU_TEXT_KEYS: &[&str] = &[
+  "content",
+  "content_v2",
+  "content_block",
+  "text",
+  "text_block",
+  "brief",
+  "tts_content",
+];
+
+fn value_is_empty_repr(v: &Value) -> bool {
+  v.is_null()
+    || v.as_str().is_some_and(|t| t.trim().is_empty())
+    || v.as_array().is_some_and(|a| a.is_empty())
+}
+
 /// 回拉消息双解析：条目可能是对象、JSON 字符串，或字段嵌在 message 里。
+/// 文本字段内外两份都保留（内层存 `{key}__inner`，提取时同进
+/// 候选池合并选完整者）：旧逻辑内层直接覆盖外层，content_block
+/// 数组/对象形态下外层完整版在候选池形成前就被销毁，首字陪葬；
+/// 同字段双字符串合并原始 JSON 串也会拼出解析不了的垃圾。
+/// 非文本字段（id/user_type/时间等）仍以内层为准补齐/覆盖。
 fn normalize_recent_message(msg: &Value) -> Value {
   let base = match msg {
     Value::String(t) => serde_json::from_str::<Value>(t.trim()).unwrap_or(Value::Null),
@@ -57,22 +79,19 @@ fn normalize_recent_message(msg: &Value) -> Value {
     let mut merged = match &base { Value::Object(m) => m.clone(), _ => Default::default() };
     if let Value::Object(inner_map) = inner {
       for (k, v) in inner_map {
-        let empty = v.is_null() || v.as_str().is_some_and(|t| t.trim().is_empty());
-        if empty { continue; }
-        // 内层缺首字版不许覆盖外层完整版（候选池形成前就销毁
-        // 完整表示是首字丢失的一环）：同字段双字符串选完整者。
-        if let (Some(outer), Some(inner_s)) = (
-          merged.get(k).and_then(|x| x.as_str()),
-          v.as_str(),
-        ) {
-          // 双表示合并而非选边：外层完整短版 + 内层缺字长版
-          // （带代码块）选任何一份都丢东西，合并才都保留。
-          let merged_text =
-            crate::reply_capture::merge_complete_reply(&[outer, inner_s]);
-          if merged_text == outer {
-            continue;
+        if value_is_empty_repr(v) { continue; }
+        if XIAODOU_TEXT_KEYS.contains(&k.as_str()) {
+          match merged.get(k) {
+            Some(outer) if !value_is_empty_repr(outer) && outer != v => {
+              merged
+                .entry(format!("{k}__inner"))
+                .or_insert_with(|| v.clone());
+            }
+            Some(outer) if !value_is_empty_repr(outer) => {}
+            _ => {
+              merged.insert(k.clone(), v.clone());
+            }
           }
-          merged.insert(k.clone(), Value::String(merged_text));
           continue;
         }
         merged.insert(k.clone(), v.clone());
@@ -632,62 +651,79 @@ async fn pull_recent_conv(
   })
 }
 
-fn extract_text_from_block_content(content: &Value) -> Option<String> {
-  // content 可能是对象 {text_block/code_block}、JSON 字符串
-  // （{"text":…} / {"text_block":{…}} / {"code":…}）、纯文本，
-  // 或 content_block 数组形态。
-  if let Some(blocks) = content.as_array() {
+fn push_text_candidate(candidates: &mut Vec<String>, txt: Option<String>) {
+  if let Some(txt) = txt.filter(|t| !t.trim().is_empty()) {
+    candidates.push(txt);
+  }
+}
+
+fn merge_text_candidates(candidates: &[String]) -> Option<String> {
+  if candidates.is_empty() {
+    return None;
+  }
+  let refs: Vec<&str> = candidates.iter().map(|c| c.as_str()).collect();
+  let merged = crate::reply_capture::merge_complete_reply(&refs);
+  (!merged.trim().is_empty()).then_some(merged)
+}
+
+/// content_block 字段值（数组 / JSON 字符串数组 / 单个 block 对象）
+/// 的文本。
+fn extract_text_from_content_block_value(v: &Value) -> Option<String> {
+  if let Some(blocks) = v.as_array() {
     let txt = extract_text_from_blocks(blocks);
-    if !txt.trim().is_empty() {
-      return Some(txt);
+    return (!txt.trim().is_empty()).then_some(txt);
+  }
+  if let Some(s) = v.as_str() {
+    if let Ok(parsed) = serde_json::from_str::<Value>(s.trim()) {
+      return extract_text_from_content_block_value(&parsed);
     }
+    return None;
   }
-  // text_block.text 与同对象 text 两种表示都收集选完整者，
-  // 不许先到先得拿到缺首字版。
-  let tb = content
-    .get("text_block")
-    .and_then(|t| t.get("text"))
-    .and_then(|v| v.as_str())
-    .filter(|t| !t.is_empty());
-  let plain = content
-    .get("text")
-    .and_then(|v| v.as_str())
-    .filter(|t| !t.is_empty());
-  if tb.is_some() || plain.is_some() {
-    let cands: Vec<&str> = [tb, plain].into_iter().flatten().collect();
-    return Some(crate::reply_capture::merge_complete_reply(&cands));
+  if v.is_object() {
+    let txt = extract_text_from_blocks(std::slice::from_ref(v));
+    return (!txt.trim().is_empty()).then_some(txt);
   }
-  if let Some(code) = content
-    .get("code_block")
-    .and_then(|c| c.get("code"))
-    .and_then(|v| v.as_str())
-    .filter(|c| !c.is_empty())
-  {
-    let lang = content
-      .get("code_block")
-      .and_then(|c| c.get("language"))
-      .and_then(|v| v.as_str())
-      .unwrap_or("");
-    return Some(format!("\n```{lang}\n{code}\n```\n"));
+  None
+}
+
+fn extract_text_from_block_content(content: &Value) -> Option<String> {
+  // content 可能是对象 {text_block/code_block/text/content…}、
+  // JSON 字符串（{"text":…} / {"text_block":{…}} / {"code":…}）、
+  // 纯文本，或 content_block 数组形态。同一对象里的多种表示
+  // 全部收集合并选完整者：旧逻辑 text 先到先得、同对象
+  // code_block 被整段丢弃、content_v2 只在 block 层认，
+  // 首字/代码块都可能只在没被读的那种表示里。
+  let mut candidates: Vec<String> = Vec::new();
+  if let Some(blocks) = content.as_array() {
+    push_text_candidate(
+      &mut candidates,
+      Some(extract_text_from_blocks(blocks)),
+    );
+    return merge_text_candidates(&candidates);
   }
   if let Some(s) = content.as_str() {
     let trimmed = s.trim();
-    if trimmed.starts_with('{') {
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
       if let Ok(inner) = serde_json::from_str::<Value>(trimmed) {
-        if let Some(code) = inner.get("code").and_then(|v| v.as_str()).filter(|c| !c.is_empty()) {
+        if let Some(code) = inner
+          .get("code")
+          .and_then(|v| v.as_str())
+          .filter(|c| !c.is_empty())
+        {
           let lang = inner
             .get("language")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-          return Some(format!("\n```{lang}\n{code}\n```\n"));
+          push_text_candidate(
+            &mut candidates,
+            Some(format!("\n```{lang}\n{code}\n```\n")),
+          );
         }
-        if let Some(t) = extract_text_from_block_content(&inner) {
-          return Some(t);
-        }
-        if let Some(t) = inner.get("text").and_then(|v| v.as_str()).filter(|t| !t.is_empty()) {
-          return Some(t.to_string());
-        }
-        return None;
+        push_text_candidate(
+          &mut candidates,
+          extract_text_from_block_content(&inner),
+        );
+        return merge_text_candidates(&candidates);
       }
     }
     if !s.is_empty() {
@@ -695,10 +731,56 @@ fn extract_text_from_block_content(content: &Value) -> Option<String> {
     }
     return None;
   }
-  if let Some(t) = content.get("text").and_then(|v| v.as_str()).filter(|t| !t.is_empty()) {
-    return Some(t.to_string());
+  if content.is_object() {
+    if let Some(code) = content
+      .get("code")
+      .and_then(|v| v.as_str())
+      .filter(|c| !c.is_empty())
+    {
+      let lang = content
+        .get("language")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+      push_text_candidate(
+        &mut candidates,
+        Some(format!("\n```{lang}\n{code}\n```\n")),
+      );
+    }
+    if let Some(tb) = content.get("text_block") {
+      push_text_candidate(&mut candidates, extract_text_from_block_content(tb));
+    }
+    if let Some(t) = content.get("text") {
+      push_text_candidate(&mut candidates, extract_text_from_block_content(t));
+    }
+    if let Some(code) = content
+      .get("code_block")
+      .and_then(|c| c.get("code"))
+      .and_then(|v| v.as_str())
+      .filter(|c| !c.is_empty())
+    {
+      let lang = content
+        .get("code_block")
+        .and_then(|c| c.get("language"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+      push_text_candidate(
+        &mut candidates,
+        Some(format!("\n```{lang}\n{code}\n```\n")),
+      );
+    }
+    for key in ["content", "content_v2"] {
+      if let Some(v) = content.get(key) {
+        push_text_candidate(&mut candidates, extract_text_from_block_content(v));
+      }
+    }
+    if let Some(v) = content.get("content_block") {
+      push_text_candidate(
+        &mut candidates,
+        extract_text_from_content_block_value(v),
+      );
+    }
   }
-  None
+  merge_text_candidates(&candidates)
 }
 
 fn extract_text_from_blocks(blocks: &[Value]) -> String {
@@ -707,43 +789,67 @@ fn extract_text_from_blocks(blocks: &[Value]) -> String {
     let btype = b.get("block_type").and_then(|v| v.as_i64()).unwrap_or(0);
     // content 与 content_v2（JSON 字符串或对象）都认：首字/首段可能
     // 只在其中一种形态里，只读 content 会把那一段整段丢掉。
-    // 两种表示都收集选完整者：content 缺首字、content_v2 完整
-    // 时旧先到先得直接丢首字。
+    // block 层 text/text_block 同样是表示之一（旧逻辑只在
+    // content 全空且 block_type==10000 时兜底，content 缺首字
+    // 时完整版 text 永远读不到）；附件类 block 的 text 可能是
+    // 文件名，只认文本类/未知类型。
     let mut cands: Vec<String> = Vec::new();
     for key in ["content", "content_v2"] {
       if let Some(v) = b.get(key) {
-        if let Some(txt) = extract_text_from_block_content(v) {
-          cands.push(txt);
+        push_text_candidate(&mut cands, extract_text_from_block_content(v));
+      }
+    }
+    if btype == 10000 || btype == 0 {
+      for key in ["text_block", "text"] {
+        if let Some(v) = b.get(key) {
+          push_text_candidate(&mut cands, extract_text_from_block_content(v));
         }
       }
     }
-    let got = if cands.is_empty() {
-      None
-    } else {
-      let refs: Vec<&str> = cands.iter().map(|c| c.as_str()).collect();
-      Some(crate::reply_capture::merge_complete_reply(&refs))
-    };
-    if let Some(txt) = got {
-      parts.push(txt);
-      continue;
+    if let Some(v) = b.get("content_block") {
+      push_text_candidate(&mut cands, extract_text_from_content_block_value(v));
     }
-    if btype == 10000 {
-      if let Some(txt) = b.get("text").and_then(|v| v.as_str()).filter(|t| !t.is_empty()) {
-        parts.push(txt.to_string());
-      }
+    if let Some(txt) = merge_text_candidates(&cands) {
+      parts.push(txt);
     }
   }
   parts.concat()
 }
 
+/// 从一个消息对象收集全部文本表示候选（含 normalize 保留的
+/// `{key}__inner` 内层表示）合并选完整者。content_v2 在消息层
+/// 此前不认，首字只在 content_v2 里时整段丢失。
+fn extract_text_candidates_from_obj(msg: &Value) -> Vec<String> {
+  let mut candidates: Vec<String> = Vec::new();
+  for key in [
+    "content_block",
+    "content_block__inner",
+    "content",
+    "content__inner",
+    "content_v2",
+    "content_v2__inner",
+    "text_block",
+    "text_block__inner",
+    "text",
+    "text__inner",
+  ] {
+    let Some(v) = msg.get(key) else { continue };
+    if key.starts_with("content_block") {
+      push_text_candidate(&mut candidates, extract_text_from_content_block_value(v));
+    } else {
+      push_text_candidate(&mut candidates, extract_text_from_block_content(v));
+    }
+  }
+  candidates
+}
+
 fn extract_text_from_message_obj(msg: &Value) -> String {
   // 双解析：content_block 数组 / JSON 字符串、content JSON 字符串 / 纯文本、
   // 以及字段嵌在 message 里的形态都认。同一条消息的多种表示
-  // （content_block / content / text）逐一收集，选最完整的那份：
-  // 真机出现过 content_block 版少首字（「的，我截取…」）而 content
-  // 版完整（「好的，我截取…」），旧逻辑优先 content_block 直接
-  // 返回缺字版，首字就此丢失。完整版包含缺字版时取完整版；
-  // 互不包含时取最长（带代码围栏的 blocks 版通常更长）。
+  // 逐一收集合并：真机出现过 content_block 版少首字
+  // （「的，我截取…」）而 content 版完整（「好的，我截取…」），
+  // 先到先得/按长度选边都会把首字丢掉；归一化对齐合并
+  // （reply_capture 通用核）补回首字且保留代码块。
   let normalized;
   let msg = if msg.get("message").is_some_and(|m| m.is_object())
     || msg.as_str().is_some_and(|t| t.trim().starts_with('{'))
@@ -751,43 +857,41 @@ fn extract_text_from_message_obj(msg: &Value) -> String {
     normalized = normalize_recent_message(msg);
     &normalized
   } else { msg };
-  let mut candidates: Vec<String> = Vec::new();
-  if let Some(blocks_str) = msg.get("content_block").and_then(|v| v.as_str()) {
-    if let Ok(Value::Array(blocks)) = serde_json::from_str::<Value>(blocks_str.trim()) {
-      let txt = extract_text_from_blocks(&blocks);
-      if !txt.trim().is_empty() { candidates.push(txt); }
-    }
-  }
-  if let Some(blocks) = msg.get("content_block").and_then(|v| v.as_array()) {
-    let txt = extract_text_from_blocks(blocks);
-    if !txt.trim().is_empty() {
-      candidates.push(txt);
-    }
-  }
-  if let Some(content_val) = msg.get("content") {
-    if let Some(txt) = extract_text_from_block_content(content_val) {
-      if !txt.trim().is_empty() {
-        candidates.push(txt);
-      }
-    }
-  }
-  if let Some(t) = msg.get("text").and_then(|v| v.as_str()).filter(|t| !t.trim().is_empty()) {
-    candidates.push(t.to_string());
-  }
+  let candidates = extract_text_candidates_from_obj(msg);
   if candidates.is_empty() {
     // brief/tts_content 是摘要形态，只作最后兜底。
-    for key in ["brief", "tts_content"] {
+    for key in ["brief", "brief__inner", "tts_content", "tts_content__inner"] {
       if let Some(t) = msg.get(key).and_then(|v| v.as_str()).filter(|t| !t.trim().is_empty()) {
         return t.to_string();
       }
     }
     return String::new();
   }
-  // 归一化对齐选完整者（reply_capture 通用核）：缺首字但带
-  // 代码围栏的版本原始更长，按长度选会丢首字；差首字时把
-  // 首字补回带围栏的版本，正文与代码块都不丢。
-  let refs: Vec<&str> = candidates.iter().map(|c| c.as_str()).collect();
-  crate::reply_capture::merge_complete_reply(&refs)
+  merge_text_candidates(&candidates).unwrap_or_default()
+}
+
+/// 帧顶层（message 之外）的文本表示。`allow_bare` 为假时只认
+/// 结构化表示（content_block/content_v2/text_block），不认裸
+/// text/content——状态帧的裸 text 多半是状态文案，不是回复；
+/// 流式/ACK/FULL 等已知携带回复的帧才放行裸表示。
+fn extract_root_text(val: &Value, allow_bare: bool) -> String {
+  let mut candidates: Vec<String> = Vec::new();
+  if let Some(v) = val.get("content_block") {
+    push_text_candidate(&mut candidates, extract_text_from_content_block_value(v));
+  }
+  for key in ["content_v2", "text_block"] {
+    if let Some(v) = val.get(key) {
+      push_text_candidate(&mut candidates, extract_text_from_block_content(v));
+    }
+  }
+  if allow_bare {
+    for key in ["content", "text"] {
+      if let Some(v) = val.get(key) {
+        push_text_candidate(&mut candidates, extract_text_from_block_content(v));
+      }
+    }
+  }
+  merge_text_candidates(&candidates).unwrap_or_default()
 }
 
 #[derive(Debug, Default, Clone)]
@@ -1087,8 +1191,19 @@ impl XiaodouSseAccumulator {
   }
 
   pub fn combined_text(&self) -> String {
-    let mut joined = String::new();
-    let mut prev_generation: Option<u32> = None;
+    // 同一气泡的多种表示（patch blocks / message / root）可能
+    // 同时进累积器：同代次、内容互含或差首字的 block 是同一
+    // 表示的重复，合并成一份而不是拼接重复。顺序分片（互不
+    // 包含）照常拼接；代码 block 不参与去重（分片续写）。
+    struct KeptBlock {
+      generation: u32,
+      source: &'static str,
+      is_code: bool,
+      language: String,
+      content: String,
+      compact: String,
+    }
+    let mut kept: Vec<KeptBlock> = Vec::new();
     for id in &self.block_order {
       let Some(block) = self.blocks.get(id) else {
         continue;
@@ -1096,6 +1211,52 @@ impl XiaodouSseAccumulator {
       if block.content.is_empty() {
         continue;
       }
+      let bid = id.split_once(':').map(|(_, b)| b).unwrap_or(id.as_str());
+      let source: &'static str = if bid == "message" || bid.starts_with("message:") {
+        "message"
+      } else if bid == "root_blocks" || bid.starts_with("root_blocks:") {
+        "root"
+      } else {
+        "patch"
+      };
+      let compact = if block.is_code {
+        String::new()
+      } else {
+        crate::reply_capture::compact_reply_text(&block.content)
+      };
+      if !block.is_code {
+        let dup_pos = kept.iter().position(|k| {
+          k.generation == block.generation
+            && !k.is_code
+            && blocks_are_same_repr(
+              k.source,
+              &k.content,
+              &k.compact,
+              source,
+              &block.content,
+              &compact,
+            )
+        });
+        if let Some(pos) = dup_pos {
+          let merged =
+            crate::reply_capture::merge_reply_texts(&kept[pos].content, &block.content);
+          kept[pos].compact = crate::reply_capture::compact_reply_text(&merged);
+          kept[pos].content = merged;
+          continue;
+        }
+      }
+      kept.push(KeptBlock {
+        generation: block.generation,
+        source,
+        is_code: block.is_code,
+        language: block.language.clone(),
+        content: block.content.clone(),
+        compact,
+      });
+    }
+    let mut joined = String::new();
+    let mut prev_generation: Option<u32> = None;
+    for block in &kept {
       // 代次变化 = 新气泡：分段，不与上一气泡粘连成一段。
       if prev_generation.is_some_and(|g| g != block.generation)
         && !joined.is_empty()
@@ -1114,27 +1275,22 @@ impl XiaodouSseAccumulator {
     merge_full_and_block_texts(&full, joined.trim())
   }
 
+  /// 统一帧门控：任何事件名/角色标记的帧，只要携带助手文本
+  /// 表示（patch / message / root 任一），文本就进累积器，
+  /// 不整帧丢弃。旧门控三处整帧丢弃让首字陪葬：ACK 只认
+  /// patch_op、用户回声只认 patch_op、FULL 只读内层 message
+  /// 且同帧 patch 不处理。角色判定按表示各自的 user_type：
+  /// message 是用户回声只拦 message 表示，root/patch 照常收；
+  /// 与回声文本相同的另一侧表示是用户文本镜像，拦下防串话。
+  /// 每帧打一行日志（只记长度/首字/门控结论，不记全文/凭证）。
   pub fn push_event(&mut self, event_name: &str, raw_data: &str) -> bool {
     let trimmed_ev = event_name.trim();
-    if trimmed_ev == "SSE_HEARTBEAT"
-      || trimmed_ev == "SSE_LOADING_STATE"
-      || trimmed_ev == "STREAM_TIMEOUT_CONTROL"
-    {
-      // 状态帧捎带 patch/message 首片时不整帧丢弃（首字陪葬），
-      // 落到下面通用处理；纯状态帧才忽略。
-      let data = raw_data.trim();
-      if !(data.contains("patch_op")
-        || data.contains("\"message\"")
-        || data.contains("content_block"))
-      {
-        return false;
-      }
-    }
     if trimmed_ev == "SSE_REPLY_END" {
       // 终帧可能捎带最后一片文本：先按普通帧处理再收尾，
       // 旧逻辑整帧丢弃，捎带的首/尾字无从救援。
       let data = raw_data.trim().trim_start_matches('\u{feff}');
       let changed = if data.is_empty() || data == "{}" {
+        log_xiaodou_frame(trimmed_ev, "reply-end-empty", "", "", "", "", "");
         false
       } else {
         self.push_event("STREAM_MSG_NOTIFY", data)
@@ -1148,17 +1304,44 @@ impl XiaodouSseAccumulator {
 
     let trimmed_data = raw_data.trim().trim_start_matches('\u{feff}');
     if trimmed_data.is_empty() {
+      log_xiaodou_frame(trimmed_ev, "empty-data", "", "", "", "", "");
       return false;
     }
     let Ok(val) = serde_json::from_str::<Value>(trimmed_data) else {
-      if trimmed_ev == "STREAM_ERROR" || trimmed_ev == "gateway-error" {
+      let is_error = trimmed_ev == "STREAM_ERROR" || trimmed_ev == "gateway-error";
+      if is_error {
         self.error_msg = Some(trimmed_data.to_string());
         self.finished = true;
       }
+      log_xiaodou_frame(
+        trimmed_ev,
+        if is_error { "error-text" } else { "parse-fail" },
+        "",
+        "",
+        "",
+        "",
+        "",
+      );
       return false;
     };
 
-    if trimmed_ev == "SSE_ACK" {
+    let before = self.combined_text();
+    let is_status = matches!(
+      trimmed_ev,
+      "SSE_HEARTBEAT" | "SSE_LOADING_STATE" | "STREAM_TIMEOUT_CONTROL"
+    );
+    let is_ack = trimmed_ev == "SSE_ACK";
+    let is_error = trimmed_ev == "STREAM_ERROR" || trimmed_ev == "gateway-error";
+    let is_full = trimmed_ev == "FULL_MSG_NOTIFY";
+    // 裸 text/content 表示只在已知携带回复的帧放行；状态/未知
+    // 帧的裸 text 多半是状态文案，结构化表示才算回复分片。
+    let allow_bare = matches!(
+      trimmed_ev,
+      "STREAM_MSG_NOTIFY" | "STREAM_CHUNK" | "CHUNK_DELTA" | "FULL_MSG_NOTIFY"
+        | "SSE_ACK" | ""
+    );
+
+    if is_ack {
       if let Some(qid) = val
         .get("query_list")
         .and_then(|v| v.as_array())
@@ -1186,13 +1369,86 @@ impl XiaodouSseAccumulator {
       {
         self.conversation_id = Some(cid.to_string());
       }
-      // ACK 帧捎带 patch 首片时不整帧丢弃，落到下面通用处理。
-      if val.get("patch_op").is_none() {
-        return false;
+    }
+
+    // 三种文本表示先全部提取，再按各自角色门控，不先整帧判死。
+    let message_obj = val.get("message").filter(|m| m.is_object());
+    let message_user_type = message_obj.and_then(msg_user_type);
+    let root_user_type = msg_user_type(&val);
+    let message_text_all = message_obj
+      .map(extract_text_from_message_obj)
+      .unwrap_or_default();
+    let root_text_all = extract_root_text(&val, allow_bare);
+    let patch_chunks = collect_patch_chunks(&val);
+    let patch_text: String = patch_chunks.iter().map(|c| c.text.as_str()).collect();
+
+    let message_echo = message_user_type == Some(1);
+    let root_echo = root_user_type == Some(1);
+    // 错误帧的 message 表示是错误文案不是回复，只救援 patch/root。
+    let mut message_text = if message_echo || is_error {
+      String::new()
+    } else {
+      message_text_all.clone()
+    };
+    let mut root_text = if root_echo {
+      String::new()
+    } else {
+      root_text_all.clone()
+    };
+    // 一侧是用户回声、另一侧文本与回声相同：用户文本镜像，拦下；
+    // 不同才是捎带的助手分片，放行（首字救援的关键区别）。
+    let root_mirror = message_echo
+      && !root_text.trim().is_empty()
+      && root_text.trim() == message_text_all.trim();
+    if root_mirror {
+      root_text.clear();
+    }
+    let message_mirror = root_echo
+      && !message_text.trim().is_empty()
+      && message_text.trim() == root_text_all.trim();
+    if message_mirror {
+      message_text.clear();
+    }
+    // ACK 捎带的用户提问镜像同样拦下，助手首片与提问不同照常收。
+    if is_ack {
+      if let Some(prompt) = ack_query_prompt(&val) {
+        if message_text.trim() == prompt.trim() {
+          message_text.clear();
+        }
+        if root_text.trim() == prompt.trim() {
+          root_text.clear();
+        }
       }
     }
 
-    if trimmed_ev == "STREAM_ERROR" || trimmed_ev == "gateway-error" {
+    // 媒体也是载荷：纯媒体 FULL/流式帧（生图等）文本为空，
+    // 旧通用路径照常收媒体，统一门控不许把它们判 no-payload
+    // 整帧丢弃。媒体只收助手侧表示，回声/镜像附件不串入。
+    let mut media_candidates: Vec<GroupMediaAttachment> = Vec::new();
+    if !message_echo && !root_echo && !message_mirror && !root_mirror {
+      collect_xiaodou_media_from_value(&val, &mut media_candidates, 0);
+    } else {
+      if let Some(patch) = val.get("patch_op") {
+        collect_xiaodou_media_from_value(patch, &mut media_candidates, 0);
+      }
+      if !root_echo && !root_mirror {
+        for key in ["content_block", "content", "content_v2"] {
+          if let Some(v) = val.get(key) {
+            collect_xiaodou_media_from_value(v, &mut media_candidates, 0);
+          }
+        }
+      }
+      if !message_echo && !message_mirror {
+        if let Some(m) = message_obj {
+          collect_xiaodou_media_from_value(m, &mut media_candidates, 0);
+        }
+      }
+    }
+    let has_payload = !patch_chunks.is_empty()
+      || !message_text.trim().is_empty()
+      || !root_text.trim().is_empty()
+      || !media_candidates.is_empty();
+    if is_error {
       self.error_code = val
         .get("error_code")
         .or_else(|| val.get("code"))
@@ -1208,207 +1464,513 @@ impl XiaodouSseAccumulator {
         .to_string();
       self.error_msg = Some(msg);
       self.finished = true;
+      if !has_payload {
+        log_xiaodou_frame(
+          trimmed_ev,
+          "error",
+          &patch_text,
+          &message_text_all,
+          &root_text_all,
+          &before,
+          &before,
+        );
+        return false;
+      }
+    } else if !has_payload {
+      let gate = if is_status {
+        "pure-status"
+      } else if is_ack {
+        "ack-no-payload"
+      } else if message_echo || root_echo {
+        "user-echo"
+      } else {
+        "no-payload"
+      };
+      log_xiaodou_frame(
+        trimmed_ev,
+        gate,
+        &patch_text,
+        &message_text_all,
+        &root_text_all,
+        &before,
+        &before,
+      );
       return false;
     }
+    let gate = if is_error {
+      "error-rescued"
+    } else if is_ack {
+      "ack-rescued"
+    } else if is_status {
+      "status-rescued"
+    } else if message_echo || root_echo {
+      "echo-rescued"
+    } else if is_full {
+      "full"
+    } else {
+      "stream"
+    };
 
-    let user_type = val
-      .get("message")
-      .and_then(msg_user_type)
-      .or_else(|| msg_user_type(&val));
-    // 用户回声帧捎带助手 patch 首片时，旧整帧丢弃让首字陪葬：
-    // 只拦 message/root 表示，patch 照常进累积器。
-    let user_echo = user_type == Some(1);
-    if user_echo && val.get("patch_op").is_none() {
-      return false;
-    }
-
-    let before = self.combined_text();
-
-    if trimmed_ev == "FULL_MSG_NOTIFY" {
-      let msg_obj = val.get("message").unwrap_or(&val);
-      if self.section_id.is_none() {
-        self.section_id = msg_str_field(msg_obj, &["section_id", "last_section_id"]);
+    // 气泡身份只认助手侧 id：回声 id 变化不许把助手气泡换代切碎。
+    let frame_mid = (if message_echo {
+      None
+    } else {
+      message_obj.and_then(|m| msg_str_field(m, &["message_id", "msg_id"]))
+    })
+    .or_else(|| {
+      if root_echo {
+        None
+      } else {
+        msg_str_field(&val, &["message_id", "msg_id"])
       }
-      if self.conversation_id.is_none() {
-        self.conversation_id = msg_str_field(msg_obj, &["conversation_id"]);
-      }
-      // user_type 在 message 或顶层任一处为助手(2)/缺失都收；只有
-      // 用户回声(1)不收（上面已拦）。旧门控要求 message 内为 2 或
-      // 两处都缺失，顶层为 2、message 缺失时整条完整气泡被忽略。
-      if user_type != Some(1) {
-        collect_xiaodou_media_from_value(msg_obj, &mut self.media, 0);
-        let txt = extract_text_from_message_obj(msg_obj);
-        let txt = txt.trim().to_string();
-        if !txt.is_empty() {
-          let mid = msg_str_field(msg_obj, &["message_id", "msg_id"])
-            .or_else(|| msg_str_field(&val, &["message_id", "msg_id"]));
-          if let Some(pos) = mid.as_ref().and_then(|id| {
-            self
-              .full_texts
-              .iter()
-              .position(|(existing, _)| existing.as_deref() == Some(id.as_str()))
-          }) {
-            // 同一气泡的重复/累计 FULL：合并选完整者，不按长度
-            // 替换——缺首字但多了代码块的版本更长，替换会丢首字。
-            let existing = self.full_texts[pos].1.clone();
-            self.full_texts[pos].1 =
-              crate::reply_capture::apply_snapshot(&existing, &txt);
-          } else if mid.is_some() {
-            // 不同 message_id 是不同气泡：哪怕文本互含也逐条保留，
-            // 不许 contains 去重把第一条替换/吞掉。
-            self.full_texts.push((mid, txt));
-          } else if self
-            .full_texts
-            .iter()
-            .any(|(_, t)| t == &txt || t.starts_with(txt.as_str()))
-          {
-            // 无 id 且已被已有完整气泡覆盖（重复/残影）：跳过。
-          } else if let Some(pos) = self
-            .full_texts
-            .iter()
-            .position(|(_, t)| txt.starts_with(t.as_str()))
-          {
-            // 无 id 的累计快照（以已有文本为前缀）：替换为更完整版本。
-            self.full_texts[pos].1 = txt;
-          } else {
-            self.full_texts.push((None, txt));
-          }
-          // 完整气泡已确认：后续流式帧属于下一气泡，换代隔离。
-          self.pending_seal = true;
-          self.current_message_id = None;
-        }
-      }
-      return self.combined_text() != before;
-    }
-
-    collect_xiaodou_media_from_value(&val, &mut self.media, 0);
-
-    // 帧携带 message_id 时先记气泡身份：id 变化即换代隔离，
-    // 同 block_id 复用也不会串气泡（patch/message/root 共用）。
-    let frame_mid = val
-      .get("message")
-      .and_then(|m| msg_str_field(m, &["message_id", "msg_id"]))
-      .or_else(|| msg_str_field(&val, &["message_id", "msg_id"]));
+    });
     self.note_message_id(frame_mid.clone());
 
-    if let Some(patches) = val.get("patch_op").and_then(|v| v.as_array()) {
-      for p in patches {
-        let _patch_type = p.get("patch_type").and_then(|v| v.as_i64()).unwrap_or(0);
-        let overwrite = false;
-        let pv = p.get("patch_value").unwrap_or(&Value::Null);
-        let top_block_id = p
-          .get("patch_object")
-          .and_then(|v| v.as_str())
-          .unwrap_or("");
+    for item in media_candidates {
+      if !self.media.iter().any(|m| m.url == item.url) {
+        self.media.push(item);
+      }
+    }
 
-        if let Some(blocks) = pv.get("content_block").and_then(|v| v.as_array()) {
-          for (idx, b) in blocks.iter().enumerate() {
-            let bid = b
-              .get("block_id")
-              .and_then(|v| v.as_str())
-              .filter(|s| !s.is_empty())
-              .map(ToString::to_string)
-              .unwrap_or_else(|| format!("block_{idx}"));
-            let b_content = b.get("content").unwrap_or(&Value::Null);
-            if let Some(cb) = b_content.get("code_block").or_else(|| b.get("code_block")) {
-              let lang = cb.get("language").and_then(|v| v.as_str()).unwrap_or("");
-              let code = cb.get("code").and_then(|v| v.as_str()).unwrap_or("");
-              self.upsert_code_block(&bid, lang, code, overwrite);
-            } else if let Some(s) = b_content.as_str().map(str::trim).filter(|s| s.starts_with('{')) {
-              if let Ok(j) = serde_json::from_str::<Value>(s) {
-                if let Some(code) = j.get("code").and_then(|v| v.as_str()) {
-                  let lang = j.get("language").and_then(|v| v.as_str()).unwrap_or("");
-                  self.upsert_code_block(&bid, lang, code, overwrite);
-                  continue;
-                }
-              }
-              let txt = extract_text_from_blocks(std::slice::from_ref(b));
-              if !txt.is_empty() {
-                self.upsert_block_text(&bid, &txt, overwrite);
-              }
-            } else {
-              let txt = extract_text_from_blocks(std::slice::from_ref(b));
-              if !txt.is_empty() {
-                self.upsert_block_text(&bid, &txt, overwrite);
-              }
-            }
-          }
-        }
-        if let Some(txt) = pv
-          .get("text_block")
-          .and_then(|t| t.get("text"))
-          .and_then(|v| v.as_str())
-        {
-          self.upsert_block_text(top_block_id, txt, overwrite);
-        }
-        if let Some(cb) = pv.get("code_block") {
-          let lang = cb.get("language").and_then(|v| v.as_str()).unwrap_or("");
-          let code = cb.get("code").and_then(|v| v.as_str()).unwrap_or("");
-          self.upsert_code_block(top_block_id, lang, code, overwrite);
-        }
-        if let Some(content_val) = pv.get("content") {
-          if let Some(s) = content_val.as_str() {
-            if s.trim_start().starts_with('{') {
-              if let Ok(j) = serde_json::from_str::<Value>(s) {
-                if let Some(code) = j.get("code").and_then(|v| v.as_str()) {
-                  let lang = j.get("language").and_then(|v| v.as_str()).unwrap_or("");
-                  self.upsert_code_block(top_block_id, lang, code, overwrite);
-                } else if let Some(t) = j.get("text").and_then(|v| v.as_str()).filter(|t| !t.is_empty()) {
-                  self.upsert_block_text(top_block_id, t, overwrite);
-                }
-              }
-            } else if !s.is_empty() {
-              self.upsert_block_text(top_block_id, s, overwrite);
-            }
-          } else if let Some(cb) = content_val.get("code_block") {
-            let lang = cb.get("language").and_then(|v| v.as_str()).unwrap_or("");
-            let code = cb.get("code").and_then(|v| v.as_str()).unwrap_or("");
-            self.upsert_code_block(top_block_id, lang, code, overwrite);
-          } else if let Some(t) = content_val
-            .get("text_block")
-            .and_then(|tb| tb.get("text"))
+    // patch 分片先进 blocks（FULL 同帧 patch 是同一气泡分片，
+    // 先入块再封 FULL，combined 合并去重；旧逻辑 FULL 直接
+    // return，同帧 patch 整片陪葬）。
+    for chunk in &patch_chunks {
+      if chunk.is_code {
+        self.upsert_code_block(&chunk.block_id, &chunk.language, &chunk.text, false);
+      } else {
+        self.upsert_block_text(&chunk.block_id, &chunk.text, false);
+      }
+    }
+
+    if is_full {
+      if self.section_id.is_none() {
+        self.section_id = message_obj
+          .and_then(|m| msg_str_field(m, &["section_id", "last_section_id"]))
+          .or_else(|| msg_str_field(&val, &["section_id", "last_section_id"]));
+      }
+      if self.conversation_id.is_none() {
+        self.conversation_id = message_obj
+          .and_then(|m| msg_str_field(m, &["conversation_id"]))
+          .or_else(|| msg_str_field(&val, &["conversation_id"]));
+      }
+      // FULL 文本 = message 表示 + root 表示合并选完整者：
+      // 旧逻辑只读内层 message，外层完整版（首字在外层）陪葬。
+      let mut cands: Vec<String> = Vec::new();
+      push_text_candidate(&mut cands, Some(message_text.clone()));
+      push_text_candidate(&mut cands, Some(root_text.clone()));
+      if cands.is_empty() {
+        for key in ["brief", "tts_content"] {
+          if let Some(t) = val
+            .get(key)
             .and_then(|v| v.as_str())
+            .filter(|t| !t.trim().is_empty())
           {
-            self.upsert_block_text(top_block_id, t, overwrite);
-          } else if let Some(t) = content_val.get("content").and_then(|v| v.as_str()) {
-            self.upsert_block_text(top_block_id, t, overwrite);
+            cands.push(t.to_string());
+            break;
           }
         }
       }
+      if let Some(txt) = merge_text_candidates(&cands) {
+        let txt = txt.trim().to_string();
+        if let Some(pos) = frame_mid.as_ref().and_then(|id| {
+          self
+            .full_texts
+            .iter()
+            .position(|(existing, _)| existing.as_deref() == Some(id.as_str()))
+        }) {
+          // 同一气泡的重复/累计 FULL：合并选完整者，不按长度
+          // 替换——缺首字但多了代码块的版本更长，替换会丢首字。
+          let existing = self.full_texts[pos].1.clone();
+          self.full_texts[pos].1 =
+            crate::reply_capture::apply_snapshot(&existing, &txt);
+        } else if frame_mid.is_some() {
+          // 不同 message_id 是不同气泡：哪怕文本互含也逐条保留，
+          // 不许 contains 去重把第一条替换/吞掉。
+          self.full_texts.push((frame_mid.clone(), txt));
+        } else if self
+          .full_texts
+          .iter()
+          .any(|(_, t)| t == &txt || t.starts_with(txt.as_str()))
+        {
+          // 无 id 且已被已有完整气泡覆盖（重复/残影）：跳过。
+        } else if let Some(pos) = self
+          .full_texts
+          .iter()
+          .position(|(_, t)| txt.starts_with(t.as_str()))
+        {
+          // 无 id 的累计快照（以已有文本为前缀）：替换为更完整版本。
+          self.full_texts[pos].1 = txt;
+        } else {
+          self.full_texts.push((None, txt));
+        }
+        // 完整气泡已确认：后续流式帧属于下一气泡，换代隔离。
+        self.pending_seal = true;
+        self.current_message_id = None;
+      }
+      let after = self.combined_text();
+      log_xiaodou_frame(
+        trimmed_ev,
+        gate,
+        &patch_text,
+        &message_text_all,
+        &root_text_all,
+        &before,
+        &after,
+      );
+      return after != before;
     }
 
-    if let Some(msg_obj) = val.get("message") {
-      if !user_echo && msg_user_type(msg_obj) != Some(1) {
-        let txt = extract_text_from_message_obj(msg_obj);
-        if !txt.trim().is_empty() {
-          // STREAM_MSG_NOTIFY 是 delta 分片（h / ttps…）：必须按
-          // delta 追加（cumulative 快照由 upsert 前缀启发式整段替换），
-          // 不能固定 key overwrite——旧逻辑第二片吃掉 h、第二气泡
-          // 吃掉第一气泡，最终只剩「ttps://…」。
-          let key = match &frame_mid {
-            Some(id) => format!("message:{id}"),
-            None => "message".to_string(),
-          };
-          self.upsert_block_text(&key, &txt, false);
+    // message/root 表示与本帧 patch 是同一分片的重复表示时
+    // 不重复入块；是累计超集时照常入块，combined 跨表示
+    // 合并补齐（首字在任一表示里都不丢）。
+    // STREAM_MSG_NOTIFY message 表示是 delta 分片（h / ttps…）：
+    // 按 delta 追加，cumulative 快照由 upsert 启发式整段合并。
+    let mut frame_text = patch_text.clone();
+    if !message_text.trim().is_empty() && !repr_covered_by(&frame_text, &message_text) {
+      let key = match &frame_mid {
+        Some(id) => format!("message:{id}"),
+        None => "message".to_string(),
+      };
+      self.upsert_block_text(&key, &message_text, false);
+      frame_text.push_str(&message_text);
+    }
+    if !root_text.trim().is_empty() && !repr_covered_by(&frame_text, &root_text) {
+      let key = match &frame_mid {
+        Some(id) => format!("root_blocks:{id}"),
+        None => "root_blocks".to_string(),
+      };
+      self.upsert_block_text(&key, &root_text, false);
+    }
+
+    let after = self.combined_text();
+    log_xiaodou_frame(
+      trimmed_ev,
+      gate,
+      &patch_text,
+      &message_text_all,
+      &root_text_all,
+      &before,
+      &after,
+    );
+    after != before
+  }
+}
+
+/// 两个同代次 block 是否同一文本的重复表示（互含/差首字）。
+/// 跨来源（patch/message/root）短文本也认；同为 patch 的顺序
+/// 分片只认较长互含或差首字，避免「好」+「好」分片被吞。
+fn blocks_are_same_repr(
+  a_source: &str,
+  a_text: &str,
+  a_compact: &str,
+  b_source: &str,
+  b_text: &str,
+  b_compact: &str,
+) -> bool {
+  if a_compact.is_empty() || b_compact.is_empty() {
+    return false;
+  }
+  let a_len = a_compact.chars().count();
+  let b_len = b_compact.chars().count();
+  let min_len = a_len.min(b_len);
+  if a_compact == b_compact {
+    return a_source != b_source || min_len >= 4;
+  }
+  if min_len >= 4 {
+    let (short, long) = if a_len <= b_len {
+      (a_compact, b_compact)
+    } else {
+      (b_compact, a_compact)
+    };
+    if long.contains(short) {
+      return true;
+    }
+  }
+  a_len.abs_diff(b_len) <= 140
+    && (crate::reply_capture::restore_head_prefix(a_text, b_text).is_some()
+      || crate::reply_capture::restore_head_prefix(b_text, a_text).is_some())
+}
+
+/// `needle` 表示是否已被本帧已收文本覆盖（重复表示不重复入块）。
+fn repr_covered_by(haystack: &str, needle: &str) -> bool {
+  if haystack.trim().is_empty() || needle.trim().is_empty() {
+    return false;
+  }
+  if crate::reply_capture::text_covered_by(&[haystack.to_string()], needle) {
+    return true;
+  }
+  let hay = crate::reply_capture::compact_reply_text(haystack);
+  let needle_compact = crate::reply_capture::compact_reply_text(needle);
+  !needle_compact.is_empty() && hay.contains(&needle_compact)
+}
+
+/// ACK 帧 query_list 里捎带的用户提问文本（镜像拦截用）。
+fn ack_query_prompt(val: &Value) -> Option<String> {
+  let q = val.get("query_list")?.as_array()?.first()?;
+  for key in ["content", "text", "query", "prompt"] {
+    if let Some(v) = q.get(key) {
+      if let Some(t) = extract_text_from_block_content(v) {
+        if !t.trim().is_empty() {
+          return Some(t);
         }
       }
     }
+  }
+  None
+}
 
-    if !user_echo {
-      if let Some(blocks) = val.get("content_block").and_then(|v| v.as_array()) {
-      let txt = extract_text_from_blocks(blocks);
-      if !txt.is_empty() {
-        let key = match &frame_mid {
-          Some(id) => format!("root_blocks:{id}"),
-          None => "root_blocks".to_string(),
-        };
-        self.upsert_block_text(&key, &txt, false);
+/// 帧级日志：只记事件名、门控结论、各表示长度/首字与合并
+/// 前后长度/首字，永不记全文或凭证。真机复现首字丢失时
+/// 靠这一行定案是哪一帧、哪种表示没进来。
+fn log_xiaodou_frame(
+  event_name: &str,
+  gate: &str,
+  patch_text: &str,
+  message_text: &str,
+  root_text: &str,
+  before: &str,
+  after: &str,
+) {
+  let ev: String = event_name
+    .chars()
+    .take(48)
+    .map(|c| {
+      if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+        c
+      } else {
+        '?'
       }
+    })
+    .collect();
+  let fmt = |t: &str| {
+    let (n, first) = crate::reply_capture::text_len_first_char(t);
+    format!(
+      "{n}/{}",
+      first.map(|c| c.to_string()).unwrap_or_else(|| "-".to_string())
+    )
+  };
+  let (before_len, _) = crate::reply_capture::text_len_first_char(before);
+  let (after_len, after_first) = crate::reply_capture::text_len_first_char(after);
+  eprintln!(
+    "[xiaodou] frame ev={ev} gate={gate} patch={} message={} root={} combined={before_len}->{after_len} first={}",
+    fmt(patch_text),
+    fmt(message_text),
+    fmt(root_text),
+    after_first
+      .map(|c| c.to_string())
+      .unwrap_or_else(|| "-".to_string())
+  );
+}
+
+struct PatchChunk {
+  block_id: String,
+  text: String,
+  is_code: bool,
+  language: String,
+}
+
+/// 从一个值里认代码块（code_block 对象 / {"code":…} 对象或
+/// JSON 字符串），返回 (language, code)。
+fn code_block_parts(v: &Value) -> Option<(String, String)> {
+  if let Some(cb) = v.get("code_block") {
+    if let Some(code) = cb.get("code").and_then(|c| c.as_str()) {
+      let lang = cb
+        .get("language")
+        .and_then(|l| l.as_str())
+        .unwrap_or("")
+        .to_string();
+      return Some((lang, code.to_string()));
+    }
+  }
+  if let Some(s) = v.as_str() {
+    if let Ok(inner) = serde_json::from_str::<Value>(s.trim()) {
+      return code_block_parts(&inner);
+    }
+    return None;
+  }
+  if let Some(code) = v.get("code").and_then(|c| c.as_str()) {
+    let lang = v
+      .get("language")
+      .and_then(|l| l.as_str())
+      .unwrap_or("")
+      .to_string();
+    return Some((lang, code.to_string()));
+  }
+  None
+}
+
+fn collect_block_chunks(blocks: &[Value], chunks: &mut Vec<PatchChunk>) {
+  for (idx, b) in blocks.iter().enumerate() {
+    let bid = b
+      .get("block_id")
+      .and_then(|v| v.as_str())
+      .filter(|s| !s.is_empty())
+      .map(ToString::to_string)
+      .unwrap_or_else(|| format!("block_{idx}"));
+    // 代码块可能在 content / content_v2 / block 本体任一处，
+    // 旧逻辑只看 content.code_block，content_v2 里的代码
+    // 分片被当普通文本围栏追加、续写拼垃圾。
+    let code = [b.get("content"), b.get("content_v2"), Some(b)]
+      .into_iter()
+      .flatten()
+      .find_map(code_block_parts);
+    let txt = extract_text_from_blocks(std::slice::from_ref(b));
+    match code {
+      Some((language, code_text)) => {
+        // 同 block 还带代码之外的正文时用合并文本（正文+围栏），
+        // 只推代码 chunk 会把正文丢掉；纯代码分片走代码通道续写。
+        let txt_compact = crate::reply_capture::compact_reply_text(&txt);
+        let code_compact = crate::reply_capture::compact_reply_text(&code_text);
+        if txt_compact.chars().count() > code_compact.chars().count() + language.chars().count() + 4
+        {
+          chunks.push(PatchChunk {
+            block_id: bid,
+            text: txt,
+            is_code: false,
+            language: String::new(),
+          });
+        } else {
+          chunks.push(PatchChunk {
+            block_id: bid,
+            text: code_text,
+            is_code: true,
+            language,
+          });
+        }
+      }
+      None => {
+        if !txt.is_empty() {
+          chunks.push(PatchChunk {
+            block_id: bid,
+            text: txt,
+            is_code: false,
+            language: String::new(),
+          });
+        }
       }
     }
-
-    self.combined_text() != before
   }
+}
+
+/// 收集 patch_op 全部文本分片：patch_op 数组/单对象、
+/// patch_value 对象/字符串、content_block 数组/JSON 字符串、
+/// patch 层 text_block/code_block/content/content_v2/text/message
+/// 表示都认。patch 层表示与 content_block 是同一分片的重复
+/// 表示时只收一份，累计超集照常收（combined 合并）。
+fn collect_patch_chunks(val: &Value) -> Vec<PatchChunk> {
+  let mut chunks: Vec<PatchChunk> = Vec::new();
+  let patches: Vec<&Value> = match val.get("patch_op") {
+    Some(Value::Array(a)) => a.iter().collect(),
+    Some(obj @ Value::Object(_)) => vec![obj],
+    _ => return chunks,
+  };
+  for p in patches {
+    let pv = p.get("patch_value").unwrap_or(p);
+    let top_block_id = p
+      .get("patch_object")
+      .and_then(|v| v.as_str())
+      .filter(|s| !s.is_empty())
+      .or_else(|| p.get("block_id").and_then(|v| v.as_str()))
+      .unwrap_or("")
+      .to_string();
+    let patch_start = chunks.len();
+    if let Some(s) = pv.as_str() {
+      if let Some(txt) = extract_text_from_block_content(&Value::String(s.to_string())) {
+        if !txt.is_empty() {
+          chunks.push(PatchChunk {
+            block_id: top_block_id.clone(),
+            text: txt,
+            is_code: false,
+            language: String::new(),
+          });
+        }
+      }
+      continue;
+    }
+    if let Some(cb) = pv.get("content_block") {
+      match cb {
+        Value::Array(blocks) => collect_block_chunks(blocks, &mut chunks),
+        Value::String(s) => {
+          if let Ok(Value::Array(blocks)) = serde_json::from_str::<Value>(s.trim()) {
+            collect_block_chunks(&blocks, &mut chunks);
+          }
+        }
+        Value::Object(_) => collect_block_chunks(std::slice::from_ref(cb), &mut chunks),
+        _ => {}
+      }
+    }
+    // patch 层重复表示：已被 content_block 分片覆盖的不重复收。
+    let mut reps: Vec<PatchChunk> = Vec::new();
+    if let Some(v) = pv.get("text_block") {
+      if let Some(txt) = extract_text_from_block_content(v) {
+        reps.push(PatchChunk {
+          block_id: top_block_id.clone(),
+          text: txt,
+          is_code: false,
+          language: String::new(),
+        });
+      }
+    }
+    if let Some(cb) = pv.get("code_block") {
+      if let Some((language, code)) = code_block_parts(cb) {
+        reps.push(PatchChunk {
+          block_id: top_block_id.clone(),
+          text: code,
+          is_code: true,
+          language,
+        });
+      }
+    }
+    for key in ["content", "content_v2", "text"] {
+      if let Some(v) = pv.get(key) {
+        if let Some((language, code)) = code_block_parts(v) {
+          reps.push(PatchChunk {
+            block_id: top_block_id.clone(),
+            text: code,
+            is_code: true,
+            language,
+          });
+        } else if let Some(txt) = extract_text_from_block_content(v) {
+          reps.push(PatchChunk {
+            block_id: top_block_id.clone(),
+            text: txt,
+            is_code: false,
+            language: String::new(),
+          });
+        }
+      }
+    }
+    if let Some(m) = pv.get("message").filter(|m| m.is_object()) {
+      if msg_user_type(m) != Some(1) {
+        let txt = extract_text_from_message_obj(m);
+        if !txt.trim().is_empty() {
+          reps.push(PatchChunk {
+            block_id: top_block_id.clone(),
+            text: txt,
+            is_code: false,
+            language: String::new(),
+          });
+        }
+      }
+    }
+    for rep in reps {
+      let joined: String = chunks[patch_start..]
+        .iter()
+        .map(|c| {
+          if c.is_code {
+            format!("\n```{}\n{}\n```\n", c.language, c.text)
+          } else {
+            c.text.clone()
+          }
+        })
+        .collect();
+      if !rep.text.is_empty() && !repr_covered_by(&joined, &rep.text) {
+        chunks.push(rep);
+      }
+    }
+  }
+  chunks
 }
 
 fn xiaodou_is_pure_link(text: &str) -> bool {
@@ -2204,7 +2766,7 @@ pub async fn fetch_group_history_bubbles(
 /// 单聊历史回拉：主动推送/豆包官方端产生的回复落在最近会话链里，
 /// 本地单聊记录没有。拉最近 100 条，排除群聊专属 conversation
 /// （防群消息串进单聊），其余 assistant 气泡按时间窗返回，
-/// 去重/判新由通用核 `reply_capture::direct_sync_new_bubbles` 做。
+/// 去重/判新由通用核 `reply_capture::direct_sync_plan` 做。
 pub async fn fetch_direct_history_bubbles(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
@@ -3829,5 +4391,177 @@ mod tests {
     );
     assert!(merged.starts_with("正在截取"), "{merged}");
     assert!(merged.contains("fleet-phone"), "{merged}");
+  }
+  #[test]
+  fn frame_gating_never_discards_text_carrying_frames() {
+    // 统一帧门控（0.3.7 真机首字丢失定案）：ACK/回声/FULL 三门
+    // 此前只认 patch_op 或只读内层，携带文本的帧整帧丢弃。
+    // 形态一：ACK 捎带 message 首片（无 patch_op）。
+    let mut acc = XiaodouSseAccumulator::new();
+    let ack = json!({
+      "query_list": [{"question_id": "q1", "content": "{\"text\":\"截个图\"}"}],
+      "message": {"user_type": 2, "content": "{\"text\":\"截\"}"}
+    });
+    assert!(acc.push_event("SSE_ACK", &ack.to_string()));
+    assert_eq!(acc.question_id.as_deref(), Some("q1"));
+    assert_eq!(acc.combined_text(), "截");
+
+    // 形态二：ACK 捎带 root content 首片；提问镜像不收。
+    let mut acc = XiaodouSseAccumulator::new();
+    let ack = json!({
+      "query_list": [{"question_id": "q1", "content": "{\"text\":\"截个图\"}"}],
+      "content": "{\"text\":\"截\"}"
+    });
+    assert!(acc.push_event("SSE_ACK", &ack.to_string()));
+    assert_eq!(acc.combined_text(), "截");
+    let mut acc = XiaodouSseAccumulator::new();
+    let ack_mirror = json!({
+      "query_list": [{"question_id": "q1", "content": "{\"text\":\"截个图\"}"}],
+      "content": "{\"text\":\"截个图\"}"
+    });
+    assert!(!acc.push_event("SSE_ACK", &ack_mirror.to_string()));
+    assert_eq!(acc.combined_text(), "");
+
+    // 形态三：用户回声帧捎带 root content_block 助手首片
+    // （无 patch_op）；与回声相同的 root 镜像不收。
+    let mut acc = XiaodouSseAccumulator::new();
+    let echo = json!({
+      "message": {"user_type": 1, "content": "{\"text\":\"截个图\"}"},
+      "content_block": [{"block_id": "b1", "block_type": 10000,
+        "content": {"text_block": {"text": "截"}}}]
+    });
+    assert!(acc.push_event("STREAM_MSG_NOTIFY", &echo.to_string()));
+    assert_eq!(acc.combined_text(), "截");
+    let mut acc = XiaodouSseAccumulator::new();
+    let echo_mirror = json!({
+      "message": {"user_type": 1, "content": "{\"text\":\"截个图\"}"},
+      "content": "{\"text\":\"截个图\"}"
+    });
+    assert!(!acc.push_event("STREAM_MSG_NOTIFY", &echo_mirror.to_string()));
+    assert_eq!(acc.combined_text(), "");
+
+    // 形态四：FULL 外层完整、内层缺首字（旧只读内层）。
+    let mut acc = XiaodouSseAccumulator::new();
+    let full = json!({
+      "user_type": 2,
+      "content": "{\"text\":\"正在截取当前手机屏幕。\"}",
+      "message": {"user_type": 2, "message_id": "m1",
+        "content": "{\"text\":\"在截取当前手机屏幕。\"}"}
+    });
+    assert!(acc.push_event("FULL_MSG_NOTIFY", &full.to_string()));
+    assert_eq!(acc.combined_text(), "正在截取当前手机屏幕。");
+
+    // 形态五：FULL 同帧捎带 patch 分片（旧直接 return 陪葬）；
+    // FULL 用户回声捎带 patch 助手首片同样救援。
+    let mut acc = XiaodouSseAccumulator::new();
+    let full_patch = json!({
+      "message": {"user_type": 2, "message_id": "m1",
+        "content": "{\"text\":\"在截取当前手机屏幕。\"}"},
+      "patch_op": [{"patch_type": 1, "patch_object": "b1",
+        "patch_value": {"content_block": [{"block_id": "b1", "block_type": 10000,
+          "content": {"text_block": {"text": "正在截"}}}]}}]
+    });
+    assert!(acc.push_event("FULL_MSG_NOTIFY", &full_patch.to_string()));
+    assert_eq!(acc.combined_text(), "正在截取当前手机屏幕。");
+    let mut acc = XiaodouSseAccumulator::new();
+    let full_echo_patch = json!({
+      "message": {"user_type": 1, "content": "{\"text\":\"截个图\"}"},
+      "patch_op": [{"patch_type": 1, "patch_object": "b1",
+        "patch_value": {"content_block": [{"block_id": "b1", "block_type": 10000,
+          "content": {"text_block": {"text": "截"}}}]}}]
+    });
+    assert!(acc.push_event("FULL_MSG_NOTIFY", &full_echo_patch.to_string()));
+    assert_eq!(acc.combined_text(), "截");
+
+    // 形态六：状态帧捎带 content_v2 首片；纯状态裸 text 不收。
+    let mut acc = XiaodouSseAccumulator::new();
+    let loading = json!({"content_v2": "{\"text_block\":{\"text\":\"截\"}}"});
+    assert!(acc.push_event("SSE_LOADING_STATE", &loading.to_string()));
+    assert_eq!(acc.combined_text(), "截");
+    let mut acc = XiaodouSseAccumulator::new();
+    let loading_text = json!({"text": "加载中"});
+    assert!(!acc.push_event("SSE_LOADING_STATE", &loading_text.to_string()));
+    assert_eq!(acc.combined_text(), "");
+
+    // 形态七：patch_op 单对象 + patch_value 字符串分片；
+    // 同帧 patch 与 message 重复表示不拼接重复。
+    let mut acc = XiaodouSseAccumulator::new();
+    let patch_obj = json!({
+      "patch_op": {"patch_type": 1, "patch_object": "b1",
+        "patch_value": "截"}
+    });
+    assert!(acc.push_event("STREAM_MSG_NOTIFY", &patch_obj.to_string()));
+    assert_eq!(acc.combined_text(), "截");
+    let mut acc = XiaodouSseAccumulator::new();
+    let both = json!({
+      "message": {"user_type": 2, "content": "{\"text\":\"截\"}"},
+      "patch_op": [{"patch_type": 1, "patch_object": "b1",
+        "patch_value": {"content_block": [{"block_id": "b1", "block_type": 10000,
+          "content": {"text_block": {"text": "截"}}}]}}]
+    });
+    assert!(acc.push_event("STREAM_MSG_NOTIFY", &both.to_string()));
+    assert_eq!(acc.combined_text(), "截");
+
+    // 形态八：错误帧捎带 patch 首片先救援再报错。
+    let mut acc = XiaodouSseAccumulator::new();
+    let err = json!({
+      "error_code": 123, "error_msg": "boom",
+      "patch_op": [{"patch_type": 1, "patch_object": "b1",
+        "patch_value": {"content_block": [{"block_id": "b1", "block_type": 10000,
+          "content": {"text_block": {"text": "截"}}}]}}]
+    });
+    assert!(acc.push_event("STREAM_ERROR", &err.to_string()));
+    assert_eq!(acc.combined_text(), "截");
+    assert!(acc.finished);
+  }
+
+  #[test]
+  fn normalize_keeps_outer_and_inner_text_reprs() {
+    // 回拉归一化：外层 content_block 数组完整、内层缺首字，
+    // 旧内层覆盖外层把完整版销毁；消息层 content_v2 此前不认。
+    let msg = json!({
+      "user_type": 2,
+      "content_block": [{"block_type": 10000,
+        "content": {"text_block": {"text": "正在截取当前手机屏幕。"}}}],
+      "message": {"user_type": 2,
+        "content_block": [{"block_type": 10000,
+          "content": {"text_block": {"text": "在截取当前手机屏幕。"}}}]}
+    });
+    assert_eq!(
+      extract_text_from_message_obj(&msg),
+      "正在截取当前手机屏幕。"
+    );
+    // 内外层 content 都是 JSON 字符串：分别解析后合并，
+    // 不合并原始 JSON 串拼垃圾。
+    let msg = json!({
+      "user_type": 2,
+      "content": "{\"text\":\"正在截取当前手机屏幕。\"}",
+      "message": {"user_type": 2,
+        "content": "{\"text\":\"在截取当前手机屏幕。\"}"}
+    });
+    assert_eq!(
+      extract_text_from_message_obj(&msg),
+      "正在截取当前手机屏幕。"
+    );
+    // 首字只在消息层 content_v2 里。
+    let msg = json!({
+      "user_type": 2,
+      "content": "{\"text\":\"在截取当前手机屏幕。\"}",
+      "content_v2": "{\"text_block\":{\"text\":\"正在截取当前手机屏幕。\"}}"
+    });
+    assert_eq!(
+      extract_text_from_message_obj(&msg),
+      "正在截取当前手机屏幕。"
+    );
+    // 回拉气泡同形态：完整版进气泡列表。
+    let msgs = vec![json!({
+      "user_type": 2, "conversation_id": "c1", "create_time": 100,
+      "content": "{\"text\":\"正在截取当前手机屏幕。\"}",
+      "message": {"user_type": 2, "conversation_id": "c1",
+        "content": "{\"text\":\"在截取当前手机屏幕。\"}"}
+    })];
+    let bubbles = extract_recent_bubbles(&msgs, None, 100, Some("c1"));
+    assert_eq!(bubbles.len(), 1);
+    assert_eq!(bubbles[0].1, "正在截取当前手机屏幕。");
   }
 }

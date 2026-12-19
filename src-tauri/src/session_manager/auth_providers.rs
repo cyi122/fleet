@@ -2293,6 +2293,8 @@ impl SessionManager {
         switch_seq: expected_seq,
         view_instance_id,
         is_cold_start: false,
+        supports_direct_toggle: Self::supports_direct_web_toggle(&account.provider_id),
+        direct_toggle_ready: account.auth_state == AuthState::Authenticated,
       };
       if let Err(err) = crate::platform::mobile::open_account_session(app, payload).await {
         let mut locked = self.inner.lock().await;

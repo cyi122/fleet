@@ -41,6 +41,35 @@ export function resolveUsesNativeDirectStage(
 }
 
 /**
+ * 该成员是否支持协议/网页双模式切换（原生页 seg、移动端网页层
+ * 「⚡ 协议」按钮共用口径）：双模式成员才有切换控件，纯原生
+ * （cue/xiaodou）与普通网页成员没有；Dot 移动端无网页模式。
+ */
+export function canToggleDirectWebMode(
+  acc: DirectModeAccountLike | undefined,
+  isMobile: boolean
+): boolean {
+  if (!acc) return false;
+  if (acc.providerId === "dot") return !isMobile;
+  return acc.providerId === "muse" || acc.providerId === "hark";
+}
+
+/**
+ * 原生页协议/网页 seg 当前应高亮哪一侧：按用户真实选择渲染。
+ * 切到网页后原生页还留在网页层底下，返回时 seg 必须显示「网页」
+ * 为当前态、「⚡ 协议」可点回，不能写死协议高亮（否则无路可回）。
+ */
+export function resolveDirectModeSegActive(
+  acc: DirectModeAccountLike | undefined,
+  phoneReady: boolean,
+  isMobile: boolean
+): DirectModePref {
+  return resolveUsesNativeDirectStage(acc, phoneReady, isMobile)
+    ? "proto"
+    : "web";
+}
+
+/**
  * 群控制面板进入某群时的初始展开状态：
  * 只在首次建群（justCreatedGroupId 命中）时弹出，
  * 之后每次进入默认收起，直到用户手动打开。

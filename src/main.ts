@@ -19,10 +19,12 @@ function localizeAccountAlias(alias: string | null | undefined): string {
 }
 import "./styles.css";
 import {
+  canToggleDirectWebMode,
   directViewingTarget,
   groupControlsOpenOnEnter,
   groupViewingTarget,
   isViewingNotificationTarget,
+  resolveDirectModeSegActive,
   resolveUsesNativeDirectStage,
   type ViewingTarget,
 } from "./direct-mode";
@@ -11265,11 +11267,18 @@ function renderDesktopControlFloatingBar(): string {
   `;
 }
 
+function phoneReadyForDirectStage(): boolean {
+  return Boolean(snapshot?.phonePaired) && !snapshot?.settings.computerUse?.phoneControlOptOut;
+}
+
 function usesNativeDirectStage(acc: AccountRecord | undefined): boolean {
-  const phoneReady = Boolean(snapshot?.phonePaired) && !snapshot?.settings.computerUse?.phoneControlOptOut;
   // 用户显式选过的模式（acc.directModePref，后端持久化）优先于
   // phoneReady 强制原生；判定逻辑与后端同口径，见 direct-mode.ts。
-  return resolveUsesNativeDirectStage(acc, phoneReady, isMobilePlatform(snapshot?.platform));
+  return resolveUsesNativeDirectStage(
+    acc,
+    phoneReadyForDirectStage(),
+    isMobilePlatform(snapshot?.platform)
+  );
 }
 
 type DirectShellConfig = {
@@ -12008,7 +12017,10 @@ function renderNativeDirectStageCard(
   const isXiaodou = acc.providerId === "xiaodou";
   const isDot = acc.providerId === "dot";
   const isPureNative = isCue || isXiaodou || isDot;
-  const canSwitchWebView = !isPureNative || (isDot && !isMobilePlatform(state.platform));
+  const canSwitchWebView = canToggleDirectWebMode(
+    acc,
+    isMobilePlatform(state.platform)
+  );
   const supportsNativeSheet =
     state.platform === "macos" ||
     state.platform === "windows" ||
@@ -12112,12 +12124,26 @@ function renderNativeDirectStageCard(
     `;
     const presence = resolveAccountPresence(state, acc);
     const presenceDotHtml = `<span class="wx-hdr-presence ${presence.state}" title="${escapeHtml(presence.label)}"></span>`;
+    // seg 按真实选择渲染：切网页后原生页留在网页层底下，返回时
+    // 必须显示「网页」为当前态且「⚡ 协议」可点回，不能写死协议高亮。
+    const segActive = resolveDirectModeSegActive(
+      acc,
+      phoneReadyForDirectStage(),
+      isMobilePlatform(state.platform)
+    );
     const modeSegHtml = !canSwitchWebView
       ? `<span class="wx-stage-mode-pill proto" title="${tHtml("{0} 原生协议通道", isCue ? "Cue" : isDot ? "Dot" : t("小豆"))}">${tHtml("⚡ 原生协议")}</span>`
-      : `
+      : segActive === "proto"
+        ? `
         <div class="wx-mode-seg" role="group" aria-label="${tHtml("对话模式切换（当前：协议）")}">
           <span class="wx-mode-opt active" data-mode="proto" aria-current="true">${tHtml("⚡ 协议")}</span>
           <button id="direct-switch-webview-btn" class="wx-mode-opt" data-mode="web" type="button" title="${tHtml("切换为网页隔离模式")}" ${cueStageBusy ? "disabled" : ""}>${tHtml("网页")}</button>
+        </div>
+      `
+        : `
+        <div class="wx-mode-seg" role="group" aria-label="${tHtml("对话模式切换（当前：网页）")}">
+          <button class="wx-mode-opt" data-mode="proto" data-provider-id="${escapeHtml(acc.providerId)}" data-toggle-lightweight-uuid="${escapeHtml(acc.uuid)}" data-lightweight-enabled="0" type="button" title="${tHtml("切换到轻量原生协议对话")}" ${cueStageBusy ? "disabled" : ""}>${tHtml("⚡ 协议")}</button>
+          <span class="wx-mode-opt active" data-mode="web" aria-current="true">${tHtml("网页")}</span>
         </div>
       `;
     const quotaPillHtml =
@@ -13040,7 +13066,46 @@ function renderMarkdownBlocks(segment: string, memberAliases: string[]): string 
   return out.join("");
 }
 
-function renderMessageTextWithMentions(content: string, memberAliases: string[]): string {
+// markdown 渲染记忆化：全量 render() 每次快照变化都重建整页 HTML，
+// 历史消息内容不变却逐条重解析 markdown（实测 60 条 ~840 字消息
+// 纯解析 ~60ms/次，手机更慢，是卡顿主热点）。按 语言+别名+内容
+// 缓存，LRU 上限防内存涨；流式中间态传 cache=false 不污染缓存。
+const MD_RENDER_CACHE_MAX_ENTRIES = 400;
+const MD_RENDER_CACHE_MAX_CHARS = 4_000_000;
+const mdRenderCache = new Map<string, string>();
+let mdRenderCacheChars = 0;
+
+function renderMessageTextWithMentions(
+  content: string,
+  memberAliases: string[],
+  cache = true
+): string {
+  if (!cache || content.length < 40) {
+    return renderMessageTextWithMentionsUncached(content, memberAliases);
+  }
+  const key = `${getLanguage()}\u0001${memberAliases.join("\u0001")}\u0002${content}`;
+  const hit = mdRenderCache.get(key);
+  if (hit !== undefined) {
+    mdRenderCache.delete(key);
+    mdRenderCache.set(key, hit);
+    return hit;
+  }
+  const html = renderMessageTextWithMentionsUncached(content, memberAliases);
+  mdRenderCache.set(key, html);
+  mdRenderCacheChars += key.length + html.length;
+  while (
+    mdRenderCache.size > MD_RENDER_CACHE_MAX_ENTRIES ||
+    mdRenderCacheChars > MD_RENDER_CACHE_MAX_CHARS
+  ) {
+    const oldest = mdRenderCache.keys().next().value;
+    if (oldest === undefined) break;
+    mdRenderCacheChars -= oldest.length + (mdRenderCache.get(oldest)?.length ?? 0);
+    mdRenderCache.delete(oldest);
+  }
+  return html;
+}
+
+function renderMessageTextWithMentionsUncached(content: string, memberAliases: string[]): string {
   const normalized = content.replace(/\r\n/g, "\n");
   const fenceRegex = /```([a-zA-Z0-9_.+-]*)[ \t]*\n([\s\S]*?)```/g;
   let out = "";
@@ -13423,7 +13488,9 @@ function renderGroupMessagesHtml(
               activeGroup.id,
               msg
             );
-            const bodyContent =
+            // 懒计算：非指挥官消息默认一行收纳，全文 markdown 算了
+            // 也被 displayBody 丢掉——每条收纳消息白付一次全量解析。
+            const computeBodyContent = (): string =>
               displayGroupContent.trim() || mediaHtml
                 ? `${displayGroupContent.trim() ? `<div class="group-msg-text md-rendered">${renderMessageTextWithMentions(displayGroupContent, memberAliases)}</div>` : ""}${mediaHtml}`
                 : hasNoteActions
@@ -13470,7 +13537,7 @@ function renderGroupMessagesHtml(
             const displayBody =
               collapsible && !msgExpanded
                 ? `<div class="group-msg-collapsed"><span class="group-msg-preview-line" data-stream-preview="${escapeHtml(msg.id)}">${escapeHtml(previewText)}</span>${toggleExpandBtn}</div>`
-                : `${bodyContent}${toggleExpandBtn}`;
+                : `${computeBodyContent()}${toggleExpandBtn}`;
 
             const canSyncReply = Boolean(
               senderKey &&
@@ -23523,6 +23590,91 @@ function groupModalVisualSignature(s: ManagerSnapshot): string {
   });
 }
 
+// 流式绘制节流：manager-stream-text 每事件都全量重解析整条消息
+// markdown + innerHTML 重建（内容越长单次越贵，O(n²)），群聊协议
+// 成员逐 token 时尤其卡。数据即时更新，DOM 绘制合并到 ~12fps，
+// 尾随 flush 保证停顿时最后一帧落地；done 后快照全量渲染兜底。
+const STREAM_PAINT_MIN_INTERVAL_MS = 80;
+const streamPaintSlots = new Map<
+  string,
+  {
+    lastPaintMs: number;
+    timer: number | null;
+    pending: { key: string; id: string; content: string } | null;
+  }
+>();
+
+function paintStreamText(key: string, id: string, content: string): void {
+  if (!snapshot) return;
+  const group = snapshot.groupChats.find((entry) => `group:${entry.id}` === key);
+  const chat = group
+    ? undefined
+    : snapshot.cueDirectChats?.find(
+        (entry) => `direct:${entry.providerId ?? "cue"}:${entry.accountUuid}` === key
+      );
+  const message =
+    (group ?? chat)?.messages.find((entry) => entry.id === id) ??
+    chat?.archivedTopics?.flatMap((topic) => topic.messages).find((entry) => entry.id === id);
+  // 已结束的消息由快照全量渲染出最终版，迟到的流式帧不许覆盖。
+  if (!message || message.status !== "streaming") return;
+  const container = document.querySelector<HTMLElement>(
+    `.group-messages[data-chat-scroll-key="${CSS.escape(key)}"]`
+  );
+  if (!container) return;
+  const msgEl = container.querySelector<HTMLElement>(
+    `.group-msg[data-msg-id="${CSS.escape(id)}"]`
+  );
+  const searching = Boolean(group ? groupSearchQuery : directSearchQuery);
+  const atBottom = chatScrollStates[key]?.atBottom ?? true;
+  // 一行收纳的流式消息只局部更新预览尾部，不走全量渲染（否则每个
+  // token 都重建 DOM、抢焦点、拽滚动）。
+  const preview = msgEl?.querySelector<HTMLElement>(".group-msg-preview-line");
+  if (preview && !searching) {
+    const plain = content.replace(/\s+/g, " ").trim().replace(/^[#>\-*+\s]+/, "");
+    if (plain) {
+      preview.textContent = plain.length > 180 ? `…${plain.slice(-180)}` : plain;
+    }
+    if (atBottom) setChatScrollTopProgrammatically(container, container.scrollHeight, true);
+    return;
+  }
+  const body = msgEl?.querySelector<HTMLElement>(".group-msg-text");
+  if (!body || searching) {
+    if (imeComposing) pendingRenderAfterComposition = true;
+    else rerenderPreservingScroll();
+    return;
+  }
+  body.innerHTML = renderMessageTextWithMentions(
+    content,
+    group ? computeGroupMemberAliasesForRender(snapshot, group) : [],
+    false
+  );
+  if (atBottom) setChatScrollTopProgrammatically(container, container.scrollHeight, true);
+}
+
+function scheduleStreamPaint(key: string, id: string, content: string): void {
+  const slotKey = `${key}\u0001${id}`;
+  let slot = streamPaintSlots.get(slotKey);
+  if (!slot) {
+    slot = { lastPaintMs: 0, timer: null, pending: null };
+    streamPaintSlots.set(slotKey, slot);
+  }
+  slot.pending = { key, id, content };
+  const flush = (): void => {
+    slot.timer = null;
+    slot.lastPaintMs = performance.now();
+    const pending = slot.pending;
+    slot.pending = null;
+    if (pending) paintStreamText(pending.key, pending.id, pending.content);
+  };
+  const wait = STREAM_PAINT_MIN_INTERVAL_MS - (performance.now() - slot.lastPaintMs);
+  if (wait <= 0) {
+    if (slot.timer !== null) window.clearTimeout(slot.timer);
+    flush();
+  } else if (slot.timer === null) {
+    slot.timer = window.setTimeout(flush, wait);
+  }
+}
+
 async function bootstrap(): Promise<void> {
   if (!updateCheckDone) {
     updateCheckDone = true;
@@ -23557,30 +23709,7 @@ async function bootstrap(): Promise<void> {
       ?? chat?.archivedTopics?.flatMap((topic) => topic.messages).find((entry) => entry.id === id);
     if (!message || message.status !== "streaming") return;
     message.content = content;
-    const container = document.querySelector<HTMLElement>(`.group-messages[data-chat-scroll-key="${CSS.escape(key)}"]`);
-    if (!container) return;
-    const msgEl = container.querySelector<HTMLElement>(`.group-msg[data-msg-id="${CSS.escape(id)}"]`);
-    const searching = Boolean(group ? groupSearchQuery : directSearchQuery);
-    const atBottom = chatScrollStates[key]?.atBottom ?? true;
-    // 一行收纳的流式消息只局部更新预览尾部，不走全量渲染（否则每个
-    // token 都重建 DOM、抢焦点、拽滚动）。
-    const preview = msgEl?.querySelector<HTMLElement>(".group-msg-preview-line");
-    if (preview && !searching) {
-      const plain = content.replace(/\s+/g, " ").trim().replace(/^[#>\-*+\s]+/, "");
-      if (plain) {
-        preview.textContent = plain.length > 180 ? `…${plain.slice(-180)}` : plain;
-      }
-      if (atBottom) setChatScrollTopProgrammatically(container, container.scrollHeight, true);
-      return;
-    }
-    const body = msgEl?.querySelector<HTMLElement>(".group-msg-text");
-    if (!body || searching) {
-      if (imeComposing) pendingRenderAfterComposition = true;
-      else rerenderPreservingScroll();
-      return;
-    }
-    body.innerHTML = renderMessageTextWithMentions(content, group ? computeGroupMemberAliasesForRender(snapshot, group) : []);
-    if (atBottom) setChatScrollTopProgrammatically(container, container.scrollHeight, true);
+    scheduleStreamPaint(key, id, content);
   }, { target: "manager" });
 
   await listen<ManagerSnapshot>("manager-state-changed", (event) => {
@@ -23722,6 +23851,27 @@ async function bootstrap(): Promise<void> {
   await listen<NotificationClickTarget>("notification-open-target", (event) => {
     void navigateNotificationTarget(event.payload);
   });
+
+  // 移动端网页层顶栏点「⚡ 协议」：后端已持久化 directModePref=proto
+  // 并关掉网页层，这里把原生单聊 modal 打开（底下已有同账号 modal
+  // 时 setModal 同 kind 直接刷新 seg 高亮）。
+  await listen<{ providerId: string; uuid: string }>(
+    "open-direct-chat",
+    (event) => {
+      const { providerId, uuid } = event.payload ?? ({} as never);
+      if (!providerId || !uuid || !snapshot) return;
+      if (!isMobilePlatform(snapshot.platform)) return;
+      if (modal.kind !== "none" && modal.kind !== "cue-auth") return;
+      viewMode = "provider";
+      directTopicsOpen = false;
+      clearUnreadForTarget(unreadKeyForAccount(providerId, uuid));
+      void setModal({
+        kind: "cue-auth",
+        providerId: providerId as ProviderId,
+        uuid,
+      });
+    }
+  );
 
   await listen<AiReplyNotificationPayload>("ai-reply-notify", (event) => {
     const p = event.payload;

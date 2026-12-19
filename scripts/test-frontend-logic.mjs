@@ -2,6 +2,8 @@
 // Node >= 22.6 可直接 import .ts（type stripping）；逻辑在 src/direct-mode.ts。
 import assert from "node:assert/strict";
 import {
+  canToggleDirectWebMode,
+  resolveDirectModeSegActive,
   resolveUsesNativeDirectStage,
   groupControlsOpenOnEnter,
   directViewingTarget,
@@ -96,6 +98,32 @@ check("普通网页成员 -> 网页；空账号 -> 网页", () => {
     false
   );
   assert.equal(resolveUsesNativeDirectStage(undefined, true, true), false);
+});
+
+check("双模式成员才有切换控件；dot 移动端无、桌面有", () => {
+  assert.equal(canToggleDirectWebMode(muse(), true), true);
+  assert.equal(
+    canToggleDirectWebMode({ providerId: "hark" }, true),
+    true
+  );
+  assert.equal(canToggleDirectWebMode({ providerId: "dot" }, true), false);
+  assert.equal(canToggleDirectWebMode({ providerId: "dot" }, false), true);
+  assert.equal(canToggleDirectWebMode({ providerId: "cue" }, true), false);
+  assert.equal(canToggleDirectWebMode({ providerId: "xiaodou" }, true), false);
+  assert.equal(canToggleDirectWebMode({ providerId: "gpt" }, true), false);
+  assert.equal(canToggleDirectWebMode(undefined, true), false);
+});
+check("原生页 seg 按真实选择高亮：选网页显示网页、选协议显示协议", () => {
+  assert.equal(
+    resolveDirectModeSegActive(muse({ directModePref: "web" }), true, true),
+    "web"
+  );
+  assert.equal(
+    resolveDirectModeSegActive(muse({ directModePref: "proto" }), false, true),
+    "proto"
+  );
+  assert.equal(resolveDirectModeSegActive(muse(), true, true), "proto");
+  assert.equal(resolveDirectModeSegActive(muse(), false, true), "web");
 });
 
 // 2) 群面板：只在首次建群弹出，之后默认收起

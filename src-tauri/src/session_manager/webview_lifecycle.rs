@@ -2955,6 +2955,8 @@ impl SessionManager {
       switch_seq: expected_seq,
       view_instance_id,
       is_cold_start,
+      supports_direct_toggle: Self::supports_direct_web_toggle(&account.provider_id),
+      direct_toggle_ready: account.auth_state == AuthState::Authenticated,
     };
 
     if let Err(err) = crate::platform::mobile::open_account_session(app, payload).await {
@@ -3293,6 +3295,88 @@ impl SessionManager {
           tauri::async_runtime::spawn(async move {
             let _ = mgr_xd.refresh_lightweight_account_status(&app_xd, xd_key, true).await;
           });
+        }
+      }
+      MobileSessionEvent::SwitchToDirect {
+        provider_id,
+        uuid,
+        switch_seq,
+        view_instance_id,
+      } => {
+        // 网页层顶栏「⚡ 协议」：持久化 directModePref=proto、关网页层、
+        // 落回原生单聊。先校验事件确实来自当前前台网页会话，
+        // 且成员支持双模式并已登录，防过期/伪造事件误切。
+        let Some(pid) = ProviderId::parse(&provider_id) else {
+          return;
+        };
+        let Some(norm_uuid) = normalize_uuid(&uuid) else {
+          return;
+        };
+        let key = AccountKey {
+          provider_id: pid,
+          uuid: norm_uuid,
+        };
+        let eligible = {
+          let locked = self.inner.lock().await;
+          let slot_matches = locked.active_slot.as_ref().is_some_and(|s| {
+            s.switch_seq == switch_seq
+              && s.view_instance_id == view_instance_id
+              && s.account_key == key
+          });
+          slot_matches
+            && Self::supports_direct_web_toggle(&key.provider_id)
+            && locked.store.accounts.iter().any(|a| {
+              a.provider_id == key.provider_id
+                && a.uuid == key.uuid
+                && a.auth_state == AuthState::Authenticated
+            })
+        };
+        if !eligible {
+          return;
+        }
+        // set_account_lightweight_chat(true) 内部写 lightweight_chat +
+        // direct_mode_pref="proto" 并持久化、广播快照。
+        if let Err(err) = self
+          .set_account_lightweight_chat(
+            app,
+            key.provider_id.as_str(),
+            &key.uuid,
+            true,
+          )
+          .await
+        {
+          let snap = {
+            let mut locked = self.inner.lock().await;
+            locked.notice = Some(err);
+            Self::snapshot_from_locked(&locked)
+          };
+          self.emit_snapshot(app, &snap);
+          return;
+        }
+        // 已是协议偏好：switch_account_internal 走原生分支，
+        // hide_foreground_slot 关掉网页层并把 active_slot 置为原生会话。
+        match self
+          .switch_account_internal(app, key.clone(), false, false)
+          .await
+        {
+          Ok(snap) => {
+            self.emit_snapshot(app, &snap);
+            let _ = app.emit(
+              "open-direct-chat",
+              serde_json::json!({
+                "providerId": key.provider_id.as_str(),
+                "uuid": key.uuid,
+              }),
+            );
+          }
+          Err(err) => {
+            let snap = {
+              let mut locked = self.inner.lock().await;
+              locked.notice = Some(err);
+              Self::snapshot_from_locked(&locked)
+            };
+            self.emit_snapshot(app, &snap);
+          }
         }
       }
       MobileSessionEvent::WebReplyReceived {

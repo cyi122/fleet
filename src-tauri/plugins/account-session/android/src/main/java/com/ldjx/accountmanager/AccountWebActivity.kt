@@ -76,7 +76,9 @@ class AccountWebActivity : AppCompatActivity() {
 
     private lateinit var headerTitleView: TextView
     private lateinit var backBtn: Button
+    private lateinit var directBtn: Button
     private lateinit var refreshBtn: Button
+    private var directToggleAuthConfirmed: Boolean = false
     private lateinit var closePopupBtn: Button
     private lateinit var mainWebContainer: FrameLayout
     private lateinit var loadingView: ProgressBar
@@ -1309,6 +1311,24 @@ class AccountWebActivity : AppCompatActivity() {
             )
         }
 
+        directBtn = Button(this).apply {
+            textSize = 13f
+            isAllCaps = false
+            visibility = View.GONE
+            setOnClickListener {
+                // 认证弹窗打开时不切协议，避免打断登录流程。
+                val spec = currentSpec
+                if (spec == null || popupWebView != null || !isEnabled) {
+                    return@setOnClickListener
+                }
+                isEnabled = false
+                AccountSessionCoordinator.emitSwitchToDirect(spec)
+                // Rust 收到后会关掉本层；若事件被拒（过期等）2 秒后
+                // 恢复可点，不把用户困在禁用按钮上。
+                uiHandler.postDelayed({ directBtn.isEnabled = true }, 2000L)
+            }
+        }
+
         refreshBtn = Button(this).apply {
             textSize = 13f
             isAllCaps = false
@@ -1326,6 +1346,7 @@ class AccountWebActivity : AppCompatActivity() {
 
         topBar.addView(backBtn)
         topBar.addView(headerTitleView)
+        topBar.addView(directBtn)
         topBar.addView(refreshBtn)
 
         val contentFrame = FrameLayout(this).apply {
@@ -1534,6 +1555,10 @@ class AccountWebActivity : AppCompatActivity() {
         activeSessionGeneration.incrementAndGet()
         mainInputEnabled = false
         backBtn.text = AccountSessionLanguage.text("← 账号", "← Accounts")
+        directBtn.text = AccountSessionLanguage.text("⚡ 协议", "⚡ Direct")
+        directBtn.isEnabled = true
+        directToggleAuthConfirmed = spec.directToggleReady
+        refreshDirectBtnVisibility()
         refreshBtn.text = AccountSessionLanguage.text("刷新", "Refresh")
         closePopupBtn.text = AccountSessionLanguage.text("关闭认证", "Close")
         downloadOpenBtn.text = AccountSessionLanguage.text("打开", "Open")
@@ -2010,6 +2035,12 @@ class AccountWebActivity : AppCompatActivity() {
         return true
     }
 
+    private fun refreshDirectBtnVisibility() {
+        val spec = currentSpec
+        val show = spec != null && spec.supportsDirectToggle && directToggleAuthConfirmed
+        directBtn.visibility = if (show) View.VISIBLE else View.GONE
+    }
+
     fun revealCommittedSession(switchSeq: Long, viewInstanceId: Long, title: String) {
         val spec = currentSpec ?: return
         if (spec.switchSeq != switchSeq || spec.viewInstanceId != viewInstanceId) {
@@ -2079,6 +2110,10 @@ class AccountWebActivity : AppCompatActivity() {
                             capturedIdentityHint = parsed.typed
                         }
                         if (parsed.auth) {
+                            if (!directToggleAuthConfirmed) {
+                                directToggleAuthConfirmed = true
+                                refreshDirectBtnVisibility()
+                            }
                             consecutiveLoggedOut = 0
                             probeAwaitingConfirm = false
                             loggedOutReported = false
@@ -2100,6 +2135,8 @@ class AccountWebActivity : AppCompatActivity() {
                             } else if (consecutiveLoggedOut >= 2 && !loggedOutReported) {
                                 probeAwaitingConfirm = false
                                 loggedOutReported = true
+                                directToggleAuthConfirmed = false
+                                refreshDirectBtnVisibility()
                                 AccountSessionCoordinator.emitSessionLoggedOut(spec)
                             } else {
                                 probeAwaitingConfirm = false

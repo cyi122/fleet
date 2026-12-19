@@ -21,6 +21,10 @@ data class AndroidAccountSessionSpec(
     val viewInstanceId: Long,
     val isColdStart: Boolean,
     val desktopBridgeScript: String? = null,
+    // 双模式成员（协议/网页可切）：顶栏显示「⚡ 协议」切回原生单聊。
+    val supportsDirectToggle: Boolean = false,
+    // 打开时已登录则按钮立即可见；未登录等探针确认后再显示。
+    val directToggleReady: Boolean = false,
 )
 
 object AccountSessionCoordinator {
@@ -314,6 +318,22 @@ object AccountSessionCoordinator {
             if (total != null) put("total", total)
             if (percent != null) put("percent", percent)
             put("message", message)
+        }
+        ch.send(obj)
+    }
+
+    fun emitSwitchToDirect(spec: AndroidAccountSessionSpec) {
+        val ch = synchronized(lock) {
+            if (!isCurrent(spec.switchSeq, spec.viewInstanceId)) return
+            eventChannel
+        } ?: return
+
+        val obj = JSObject().apply {
+            put("kind", "switchToDirect")
+            put("providerId", spec.providerId)
+            put("uuid", spec.uuid)
+            put("switchSeq", spec.switchSeq)
+            put("viewInstanceId", spec.viewInstanceId)
         }
         ch.send(obj)
     }

@@ -577,46 +577,120 @@ fn append_missing_paras(base: &str, other: &str) -> String {
 }
 
 
-/// 单聊历史同步挑新气泡：主动推送/官方端回复不在本地记录里，
-/// 打开单聊回拉远程历史时靠它补入。判定（所有可回拉成员通用）：
-/// - remote_id 已在本地 -> 已同步过，跳过；
+/// 帧级日志指纹：只记字符数与首字，永不记全文/凭证。
+/// 各协议帧门控共用，日志里靠它定案首字在哪一帧丢的。
+pub fn text_len_first_char(text: &str) -> (usize, Option<char>) {
+  let trimmed = text.trim();
+  (trimmed.chars().count(), trimmed.chars().next())
+}
+
+/// 单聊历史同步计划：`updates` 是回拉完整版对本地已有气泡的
+/// 补头/补全（下标对应 `existing_texts`，附远程 id 与气泡原文，
+/// 调用方清洗后与当前内容再合并）；`fresh` 是真新气泡。
+#[derive(Debug, Default, PartialEq)]
+pub struct DirectSyncPlan {
+  pub updates: Vec<(usize, Option<String>, String)>,
+  pub fresh: Vec<(Option<String>, String, u64)>,
+}
+
+/// 未知 id 的完整版与本地缺字气泡时间接近到什么程度才认同一条：
+/// 流式落库时间与远程 create_time 差秒级到分钟级；太远的是
+/// 后来真发的一条相似回复，不能吞进旧气泡。
+pub const DIRECT_SYNC_HEAD_RESTORE_WINDOW_MS: u64 = 10 * 60 * 1000;
+
+/// 单聊历史同步：主动推送/官方端回复不在本地记录里，打开单聊
+/// 回拉远程历史时靠它补入；本地已有气泡缺首字时靠它补头
+/// （群聊 watcher/同步早有 head_restore，单聊此前没有——完整版
+/// 要么因 id 已知被跳过、要么作为新气泡追加在缺字版下面）。
+/// 判定（所有可回拉成员通用）：
+/// - remote_id 命中本地气泡 -> 同一条的完整版，合并更新它；
+/// - id 未知但完整版能给时间接近的本地气泡补首字 -> 更新它；
 /// - 时间戳晚于本地最后一条且 id 未知 -> 真新消息，哪怕文本与
 ///   旧回复相同（「在」这类短回复不能被文本去重吞掉）；
 /// - 时间戳不晚于本地最后一条（迟到第二气泡、推送后又聊过）或
 ///   无时间戳（Muse 历史）-> 文本未被本地覆盖才补，防旧历史重灌。
-pub fn direct_sync_new_bubbles(
+/// `existing_remote_ids`/`existing_ms` 与 `existing_texts` 同序同长
+/// （缺项按未知处理）。
+pub fn direct_sync_plan(
   existing_texts: &[String],
-  existing_remote_ids: &HashSet<String>,
+  existing_remote_ids: &[Option<String>],
+  existing_ms: &[u64],
   last_local_ms: u64,
   bubbles: &[(Option<String>, String, u64)],
-) -> Vec<(Option<String>, String, u64)> {
+) -> DirectSyncPlan {
+  let mut state: Vec<String> = existing_texts.to_vec();
   let mut seen: HashSet<String> = HashSet::new();
-  let mut out = Vec::new();
+  let mut plan = DirectSyncPlan::default();
   for (id, raw, ms) in bubbles {
     let text = raw.trim().to_string();
     if text.is_empty() {
       continue;
     }
     if let Some(mid) = id {
-      if existing_remote_ids.contains(mid) {
+      if !seen.insert(format!("{mid}\u{1}{text}")) {
         continue;
       }
-      if !seen.insert(format!("{mid}\u{1}{text}")) {
+      // 同 id 完整版补头/补尾：旧逻辑 id 已知直接跳过，
+      // 首字同步时缺了就永远缺下去。
+      if let Some(idx) = existing_remote_ids
+        .iter()
+        .position(|rid| rid.as_deref() == Some(mid.as_str()))
+      {
+        if idx < state.len() {
+          let merged = merge_reply_texts(&state[idx], &text);
+          if merged != state[idx].trim() {
+            state[idx] = merged;
+            plan.updates.push((idx, id.clone(), text));
+          }
+        }
+        continue;
+      }
+    }
+    // 未知 id 的完整版给本地缺字气泡补头（与群聊同一通用核），
+    // 但只认时间接近的目标：无时间戳（Muse 历史）或目标时间
+    // 未知时放行，时间差太远的是新回复，走 fresh。
+    if let Some((idx, merged)) = head_restore_target(&state, &text) {
+      let target_ms = existing_ms.get(idx).copied().unwrap_or(0);
+      let close_in_time = *ms == 0
+        || target_ms == 0
+        || ms.abs_diff(target_ms) <= DIRECT_SYNC_HEAD_RESTORE_WINDOW_MS;
+      if close_in_time {
+        if merged != state[idx].trim() {
+          state[idx] = merged;
+          plan.updates.push((idx, id.clone(), text));
+        }
+        continue;
+      }
+    }
+    // 本轮已补入的缺字气泡随后到完整版（不同 id 的重复表示）：
+    // 合并进已补入那条，不再追加第二条。
+    let fresh_texts: Vec<String> =
+      plan.fresh.iter().map(|(_, t, _)| t.clone()).collect();
+    if let Some((fidx, merged)) = head_restore_target(&fresh_texts, &text) {
+      let fresh_ms = plan.fresh[fidx].2;
+      if *ms == 0
+        || fresh_ms == 0
+        || ms.abs_diff(fresh_ms) <= DIRECT_SYNC_HEAD_RESTORE_WINDOW_MS
+      {
+        plan.fresh[fidx].1 = merged;
         continue;
       }
     }
     let is_newer = *ms > 0 && *ms > last_local_ms;
-    if !is_newer && text_covered_by(existing_texts, &text) {
+    if !is_newer && text_covered_by(&state, &text) {
       continue;
     }
     if id.is_none()
-      && out.iter().any(|(_, t, _): &(Option<String>, String, u64)| t == &text)
+      && plan
+        .fresh
+        .iter()
+        .any(|(_, t, _): &(Option<String>, String, u64)| t == &text)
     {
       continue;
     }
-    out.push((id.clone(), text, *ms));
+    plan.fresh.push((id.clone(), text, *ms));
   }
-  out
+  plan
 }
 
 /// 空回复统一判定：清洗后文本与媒体都为空 = 没有可显示回复。
@@ -666,7 +740,8 @@ mod tests {
   #[test]
   fn direct_sync_keeps_proactive_and_dedupes_old() {
     let existing = vec!["在".to_string(), "旧回复".to_string()];
-    let ids: HashSet<String> = ["r1".to_string()].into_iter().collect();
+    let ids = vec![None, Some("r1".to_string())];
+    let existing_ms = vec![1000, 5000];
     let bubbles = vec![
       (Some("r1".to_string()), "旧回复".to_string(), 5000),
       // 主动推送：晚于本地最后一条，文本与旧回复相同也保留。
@@ -678,9 +753,53 @@ mod tests {
       // 无时间戳新气泡（Muse 主动消息形态）。
       (None, "主动提醒：该喝水了".to_string(), 0),
     ];
-    let fresh = direct_sync_new_bubbles(&existing, &ids, 6000, &bubbles);
-    let texts: Vec<&str> = fresh.iter().map(|(_, t, _)| t.as_str()).collect();
+    let plan = direct_sync_plan(&existing, &ids, &existing_ms, 6000, &bubbles);
+    assert!(plan.updates.is_empty(), "{plan:?}");
+    let texts: Vec<&str> = plan.fresh.iter().map(|(_, t, _)| t.as_str()).collect();
     assert_eq!(texts, vec!["在", "https://www.baidu.com", "主动提醒：该喝水了"]);
+  }
+
+  #[test]
+  fn direct_sync_restores_missing_head_instead_of_appending() {
+    // 单聊补头（群聊早有、单聊此前没有）：本地气泡缺首字，
+    // 回拉完整版必须更新已有气泡，不能追加成第二条、
+    // 也不能因 id 已知被跳过。
+    let existing = vec!["在截取当前手机屏幕。".to_string()];
+    // 形态一：同 remote_id 的完整版。
+    let plan = direct_sync_plan(
+      &existing,
+      &[Some("r1".to_string())],
+      &[100_000],
+      100_000,
+      &[(Some("r1".to_string()), "正在截取当前手机屏幕。".to_string(), 100_000)],
+    );
+    assert_eq!(plan.updates.len(), 1, "{plan:?}");
+    assert_eq!(plan.updates[0].0, 0);
+    assert!(plan.fresh.is_empty(), "{plan:?}");
+    // 形态二：流式落库无 remote_id，完整版 id 未知、时间接近。
+    let plan = direct_sync_plan(
+      &existing,
+      &[None],
+      &[100_000],
+      100_000,
+      &[(Some("r9".to_string()), "正在截取当前手机屏幕。".to_string(), 105_000)],
+    );
+    assert_eq!(plan.updates.len(), 1, "{plan:?}");
+    assert!(plan.fresh.is_empty(), "{plan:?}");
+    // 形态三：很久以后真发的一条相似完整回复不能吞进旧气泡。
+    let later = 100_000 + DIRECT_SYNC_HEAD_RESTORE_WINDOW_MS + 60_000;
+    let plan = direct_sync_plan(
+      &existing,
+      &[None],
+      &[100_000],
+      100_000,
+      &[(Some("r10".to_string()), "正在截取当前手机屏幕。".to_string(), later)],
+    );
+    assert!(plan.updates.is_empty(), "{plan:?}");
+    assert_eq!(plan.fresh.len(), 1, "{plan:?}");
+    // 帧日志指纹只给长度/首字。
+    assert_eq!(text_len_first_char(" 正在截取 "), (4, Some('正')));
+    assert_eq!(text_len_first_char(""), (0, None));
   }
 
   #[test]
