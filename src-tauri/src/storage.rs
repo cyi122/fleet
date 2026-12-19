@@ -561,8 +561,16 @@ pub struct AppSettings {
   pub ui_zoom_percent: u16,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub download_directory: Option<PathBuf>,
-  #[serde(default)]
+  /// 自动审批默认开（yi 2026-12-19 定）：高危/敏感动作仍走
+  /// is_dangerous_protocol_approval / 手机 Sensitive 拦截确认，
+  /// 自动放行的只是普通工具授权。
+  #[serde(default = "default_true")]
   pub auto_approve: bool,
+  /// 「默认开」一次性迁移标记：旧存量 autoApprove=false 是旧默认
+  /// 写死的，无法与用户主动关区分；未打标记的存量首次加载翻为
+  /// 开并打标记，之后用户在设置里关掉会被尊重、不再翻。
+  #[serde(default)]
+  pub auto_approve_default_on_applied: bool,
   #[serde(default)]
   pub isolate_same_proxy_keep_alive: bool,
   #[serde(default = "default_max_warm_desktop_views")]
@@ -614,7 +622,8 @@ impl Default for AppSettings {
       global_shortcut: default_global_shortcut(),
       ui_zoom_percent: default_ui_zoom_percent(),
       download_directory: None,
-      auto_approve: false,
+      auto_approve: true,
+      auto_approve_default_on_applied: true,
       isolate_same_proxy_keep_alive: false,
       max_warm_desktop_views: default_max_warm_desktop_views(),
       idle_reclaim_mins: default_idle_reclaim_mins(),
@@ -637,6 +646,19 @@ impl Default for AppSettings {
       local_mcp: LocalMcpServerConfig::default(),
       provider_order: Vec::new(),
     }
+  }
+}
+
+impl AppSettings {
+  /// 存量设置一次性翻「自动审批默认开」。返回是否改动。
+  /// 已打标记（含用户之后主动关）不再动。
+  pub fn apply_auto_approve_default_on(&mut self) -> bool {
+    if self.auto_approve_default_on_applied {
+      return false;
+    }
+    self.auto_approve_default_on_applied = true;
+    self.auto_approve = true;
+    true
   }
 }
 
@@ -780,6 +802,11 @@ pub struct AccountRecord {
   pub cookie_session_only: bool,
   #[serde(default)]
   pub lightweight_chat: bool,
+  /// 用户对该成员显式选过的单聊模式："web" / "proto"。
+  /// None = 从未显式选过。显式选择优先于 phone_ready 强制原生，
+  /// 选网页默认网页、选协议默认协议，重启不丢。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub direct_mode_pref: Option<String>,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub cue_agents: Vec<CueAgentProfile>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1646,6 +1673,13 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         .or_else(|| item_obj.get("lightweight_chat"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+      let direct_mode_pref = item_obj
+        .get("directModePref")
+        .or_else(|| item_obj.get("direct_mode_pref"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| *s == "web" || *s == "proto")
+        .map(ToString::to_string);
       if cookie_expires_at_ms.is_some() {
         cookie_session_only = false;
       }
@@ -1730,6 +1764,7 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         cookie_expires_at_ms,
         cookie_session_only,
         lightweight_chat,
+        direct_mode_pref,
         cue_agents,
         active_cue_agent_uid,
       });
@@ -1795,6 +1830,20 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
       .and_then(|v| v.as_bool())
     {
       settings.auto_approve = auto_approve;
+    }
+    if let Some(applied) = settings_obj
+      .get("autoApproveDefaultOnApplied")
+      .or_else(|| settings_obj.get("auto_approve_default_on_applied"))
+      .and_then(|v| v.as_bool())
+    {
+      settings.auto_approve_default_on_applied = applied;
+    } else {
+      // 旧存量无标记：settings 来自 AppSettings::default() 时标记
+      // 为 true，必须先清掉再走一次性翻转，否则翻不动。
+      settings.auto_approve_default_on_applied = false;
+    }
+    if settings.apply_auto_approve_default_on() {
+      dirty = true;
     }
     if let Some(isolate) = settings_obj
       .get("isolateSameProxyKeepAlive")
@@ -3004,6 +3053,10 @@ fn validate_legacy_counts(raw: &Value, store: &AccountsStoreFile) -> Result<(), 
 
 pub fn load_or_migrate_store(path: &Path) -> LoadedAccountsStore {
   let (storage, mut store, mut startup_notice) = AccountStorage::open(path);
+  // DB 直读路径不走 migrate_from_value，这里统一做一次性翻转；
+  // 下次 persist_metadata 落盘标记，退出前没落盘则下次启动再翻
+  // （幂等）。加载失败的空 store 是 Default（标记已 true），不误翻。
+  store.settings.apply_auto_approve_default_on();
   let conflicts = detect_conflicts(&store.accounts);
   if !conflicts.is_empty() {
     store.last_committed = None;
@@ -3423,7 +3476,8 @@ mod tests {
     assert_eq!(roundtrip.external_agents, store.external_agents);
     assert_eq!(roundtrip.group_chats[0].workflow_mode, GroupWorkflowMode::Review);
     assert_eq!(roundtrip.group_chats[0].thread_bindings, g.thread_bindings);
-    assert!(!roundtrip.settings.auto_approve);
+    // 自动审批默认开：无 settings 的存量也翻开
+    assert!(roundtrip.settings.auto_approve);
 
     let with_auto = serde_json::json!({
       "version": 1,
@@ -3433,6 +3487,42 @@ mod tests {
     let (migrated_auto, _) = migrate_from_value(with_auto).expect("migrate settings with autoApprove");
     assert!(!migrated_auto.settings.minimize_to_tray);
     assert!(migrated_auto.settings.auto_approve);
+  }
+
+  #[test]
+  fn auto_approve_default_on_flips_legacy_once_and_respects_user_off() {
+    // 旧存量：autoApprove=false 是旧默认写死的、无迁移标记 → 翻开
+    let legacy = json!({
+      "version": 2,
+      "accounts": [],
+      "settings": { "autoApprove": false }
+    });
+    let (store, dirty) = migrate_from_value(legacy).expect("migrate legacy settings");
+    assert!(dirty, "翻转必须标 dirty 落盘");
+    assert!(store.settings.auto_approve);
+    assert!(store.settings.auto_approve_default_on_applied);
+
+    // 已打标记且用户关掉 → 尊重，不再翻
+    let user_off = json!({
+      "version": 2,
+      "accounts": [],
+      "settings": { "autoApprove": false, "autoApproveDefaultOnApplied": true }
+    });
+    let (store, _) = migrate_from_value(user_off).expect("migrate user-off settings");
+    assert!(!store.settings.auto_approve);
+    assert!(store.settings.auto_approve_default_on_applied);
+
+    // DB 直读路径（serde 反序列化 + helper）同规则
+    let mut settings: super::AppSettings =
+      serde_json::from_value(json!({ "autoApprove": false })).unwrap();
+    assert!(settings.apply_auto_approve_default_on());
+    assert!(settings.auto_approve);
+    settings.auto_approve = false;
+    assert!(!settings.apply_auto_approve_default_on());
+    assert!(!settings.auto_approve, "用户关掉后 helper 不许再翻");
+
+    // 全新默认就是开
+    assert!(super::AppSettings::default().auto_approve);
   }
 
   #[test]

@@ -488,15 +488,30 @@ pub fn phone_tool_rpc(action: &PhoneAction) -> Result<(String, Value), String> {
     let get_str = |k: &str| a.get(k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
     Ok(match action.tool.as_str() {
         "phone_screenshot" => ("screenshot".into(), json!({"format":"jpeg","quality":0.6})),
-        "phone_read_screen" => ("page_source".into(), json!({"visible_only":true,"max_children":50})),
-        "phone_screen_text" => ("screen_text".into(), json!({})),
+        "phone_read_screen" => {
+            let mut p = json!({"visible_only":true,"max_children":50});
+            if let Some(f) = a.get("filter") { p["filter"] = f.clone(); }
+            if let Some(v) = a.get("visible_only") { p["visible_only"] = v.clone(); }
+            ("page_source".into(), p)
+        }
+        "phone_screen_text" => {
+            let mut p = json!({});
+            if let Some(id) = get_str("element_id") { p["element_id"] = json!(id); }
+            ("screen_text".into(), p)
+        }
         "phone_find_element" => {
             let id = get_str("element_id").ok_or("phone_find_element 缺 element_id")?;
-            ("find_element".into(), json!({"element_id": id}))
+            let mut p = json!({"element_id": id});
+            if let Some(m) = get_str("match") { p["match"] = json!(m); }
+            if let Some(t) = get_str("element_type") { p["element_type"] = json!(t); }
+            ("find_element".into(), p)
         }
         "phone_tap" => {
             if let Some(id) = get_str("element_id") {
-                ("find_and_tap".into(), json!({"element_id": id}))
+                // 单调用兜底映射；execute 实际走 find_element
+                // exact→contains→tap{ref}（见 tap_element_id）。
+                // find_and_tap 默认 exact，占位符/带图标文案常对不上。
+                ("find_and_tap".into(), json!({"element_id": id, "match": "contains"}))
             } else if let Some(r) = get_str("ref") {
                 ("tap".into(), json!({"ref": r}))
             } else {
@@ -511,10 +526,7 @@ pub fn phone_tool_rpc(action: &PhoneAction) -> Result<(String, Value), String> {
             if let Some(d) = a.get("distance") { p["distance"] = d.clone(); }
             ("swipe".into(), p)
         }
-        "phone_type" => {
-            let text = a.get("text").and_then(|v| v.as_str()).ok_or("phone_type 缺 text")?;
-            ("type".into(), json!({"text": text}))
-        }
+        "phone_type" => ("type".into(), type_rpc_params(action)?),
         "phone_open_app" => {
             let id = get_str("bundle_id").ok_or("phone_open_app 缺 bundle_id（先用 intent 说明 App 名并给出 bundle_id）")?;
             ("launch_app".into(), json!({"bundle_id": id}))
@@ -557,33 +569,287 @@ pub struct PhoneToolOutput {
     pub screenshot_jpeg_b64: Option<String>,
 }
 
-pub async fn execute_phone_tool(
-    app: &tauri::AppHandle,
+fn arg_str<'a>(a: &'a Value, k: &str) -> Option<&'a str> {
+    a.get(k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// iCTRL `type` 参数（协议见 iCTRL RPCMethod.swift）：text 必填，
+/// x/y = 输入前先点该坐标聚焦，clear = 先清空，submit = 附带
+/// 回车，via:"keyboard" = 点软键盘逐字输入（自绘聊天栏丢焦点时
+/// 的正道）。旧映射只发 {text}，成员给了 x/y/clear/submit 全被
+/// 丢掉——给了坐标也不聚焦，是「没落地」的一条根因。
+pub fn type_rpc_params(action: &PhoneAction) -> Result<Value, String> {
+    let a = &action.args;
+    let text = a.get("text").and_then(|v| v.as_str()).ok_or("phone_type 缺 text")?;
+    let clear = a.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
+    if text.is_empty() && !clear {
+        return Err("phone_type 缺 text".into());
+    }
+    let mut p = json!({ "text": text });
+    if clear {
+        p["clear"] = json!(true);
+    }
+    if a.get("submit").and_then(|v| v.as_bool()).unwrap_or(false) {
+        p["submit"] = json!(true);
+    }
+    if let Some(via) = arg_str(a, "via") {
+        p["via"] = json!(via);
+    }
+    // element_id/ref 聚焦由 execute 先 tap 完成，不进 type 参数；
+    // 只有纯坐标时把 x/y 交给 iCTRL 原生「先点后打」。
+    if arg_str(a, "element_id").is_none() && arg_str(a, "ref").is_none() {
+        if let (Some(x), Some(y)) = (
+            a.get("x").and_then(|v| v.as_f64()),
+            a.get("y").and_then(|v| v.as_f64()),
+        ) {
+            p["x"] = json!(x);
+            p["y"] = json!(y);
+        }
+    }
+    Ok(p)
+}
+
+/// iCTRL type 无焦点时不报错：synthesize 成功就回 message:"Typed: …"
+/// 只在 warning 里 advisory 提示「Could not confirm a focused text
+/// field」。旧逻辑把这当成功回喂，成员以为输入了——假成功根因。
+fn type_warning_unconfirmed(result: &Value) -> bool {
+    result
+        .get("warning")
+        .and_then(|v| v.as_str())
+        .is_some_and(|w| w.contains("Could not confirm a focused text field"))
+}
+
+fn normalize_for_match(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_lowercase()
+}
+
+/// screen_text(OCR) 结果里是否读到 needle（去空白后子串匹配，
+/// 容忍 OCR 把一句话拆成多个 text box）。
+fn screen_text_contains(result: &Value, needle: &str) -> bool {
+    let want = normalize_for_match(needle);
+    if want.is_empty() {
+        return false;
+    }
+    let Some(items) = result.get("items").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    let joined: String = items
+        .iter()
+        .filter_map(|it| it.get("label").and_then(|v| v.as_str()))
+        .map(normalize_for_match)
+        .collect();
+    joined.contains(&want)
+}
+
+type RpcFuture = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send>>;
+type RpcFn<'a> = &'a mut (dyn FnMut(String, Value) -> RpcFuture + Send);
+
+/// 按 element_id 点击：find_element exact → contains → tap{ref}
+/// （iCTRL 官方推荐路径，ref 重解析活元素）。旧逻辑 find_and_tap
+/// 默认 exact：占位符文案与无障碍 label 差一点就找不到/点错，
+/// 且合成点击在 SwiftUI 自绘界面上可能报成功却没落点。
+/// 找不到直接 Err，绝不盲点盲打。
+async fn tap_element_id(rpc: RpcFn<'_>, element_id: &str) -> Result<Value, String> {
+    let found = match rpc("find_element".into(), json!({"element_id": element_id})).await {
+        Ok(v) => v,
+        Err(exact_err) => rpc(
+            "find_element".into(),
+            json!({"element_id": element_id, "match": "contains"}),
+        )
+        .await
+        .map_err(|contains_err| {
+            format!("找不到元素「{element_id}」（精确与包含匹配都失败）：{contains_err}；精确匹配错误：{exact_err}")
+        })?,
+    };
+    tap_found_element(&mut *rpc, &found).await?;
+    Ok(found)
+}
+
+async fn tap_found_element(rpc: RpcFn<'_>, found: &Value) -> Result<(), String> {
+    if let Some(r) = found.get("ref").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+        rpc("tap".into(), json!({"ref": r})).await.map(|_| ())
+    } else if let (Some(x), Some(y)) = (
+        found.get("center_x").and_then(|v| v.as_f64()),
+        found.get("center_y").and_then(|v| v.as_f64()),
+    ) {
+        rpc("tap".into(), json!({"x": x, "y": y})).await.map(|_| ())
+    } else {
+        Err("找到元素但没有 ref/坐标，无法点击".into())
+    }
+}
+
+/// 回读验证：OCR 屏幕上是否已有这段文字。None = 验证不了
+/// （RPC 失败/文字太短 OCR 不可靠），与「确认没有」严格区分。
+async fn verify_text_on_screen(rpc: RpcFn<'_>, text: &str) -> Option<bool> {
+    if text.trim().chars().count() < 2 {
+        return None;
+    }
+    match rpc("screen_text".into(), json!({"element_id": text})).await {
+        Ok(result) => Some(screen_text_contains(&result, text)),
+        Err(_) => None,
+    }
+}
+
+async fn execute_phone_type(
+    rpc: RpcFn<'_>,
     action: &PhoneAction,
+    focus_wait: Duration,
 ) -> Result<PhoneToolOutput, String> {
-    // phone_type 带 element_id/ref/x/y 时先 tap 聚焦再输入：
-    // iCTRL type 是往当前焦点打字，无焦点（键盘未起）会成功
-    // 返回却没落地。聚焦失败直接报错回喂，不假装输入成功。
-    if action.tool == "phone_type" {
-        let a = &action.args;
-        let has_focus_target = a.get("element_id").and_then(|v| v.as_str()).is_some_and(|v| !v.trim().is_empty())
-            || a.get("ref").and_then(|v| v.as_str()).is_some_and(|v| !v.trim().is_empty())
-            || (a.get("x").is_some() && a.get("y").is_some());
-        if has_focus_target {
-            let tap = PhoneAction {
-                tool: "phone_tap".into(),
-                args: action.args.clone(),
-                intent: action.intent.clone(),
-            };
-            let (tap_method, tap_params) = phone_tool_rpc(&tap)?;
-            rpc_call(app, &tap_method, tap_params)
+    let a = &action.args;
+    let text = a.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let params = type_rpc_params(action)?;
+    let submit = params.get("submit").and_then(|v| v.as_bool()).unwrap_or(false);
+    let via_keyboard_already =
+        params.get("via").and_then(|v| v.as_str()) == Some("keyboard");
+
+    // 聚焦：element_id/ref 先 tap；纯坐标已进 type 参数由 iCTRL
+    // 原生先点后打；什么都没带则假设上一动作已聚焦（靠下面的
+    // warning+回读兜底，不再假成功）。
+    let mut found: Option<Value> = None;
+    if let Some(id) = arg_str(a, "element_id") {
+        found = Some(
+            tap_element_id(&mut *rpc, id)
                 .await
-                .map_err(|e| format!("输入前点击聚焦失败：{e}"))?;
-            tokio::time::sleep(Duration::from_millis(450)).await;
+                .map_err(|e| format!("输入前点击聚焦失败，未输入任何文字：{e}"))?,
+        );
+        tokio::time::sleep(focus_wait).await;
+    } else if let Some(r) = arg_str(a, "ref") {
+        rpc("tap".into(), json!({"ref": r}))
+            .await
+            .map_err(|e| format!("输入前点击聚焦失败，未输入任何文字：{e}"))?;
+        tokio::time::sleep(focus_wait).await;
+    }
+
+    // 输入前先看屏幕上是否已有相同文字（聊天记录/用户原话里常有），
+    // 有则回读验证只能算「无法独立确认」，不许拿它当落地证据。
+    let pre_present = if submit {
+        None
+    } else {
+        verify_text_on_screen(&mut *rpc, &text).await
+    };
+
+    let result = rpc("type".into(), params.clone()).await?;
+    let unconfirmed = type_warning_unconfirmed(&result);
+    let raw = serde_json::to_string(&result).unwrap_or_else(|_| "null".into());
+
+    if submit {
+        // 已回车发送，文字离开输入框，回读无意义；warning 仍如实标注。
+        let note = if unconfirmed {
+            "\n[输入验证] iCTRL 未能确认输入框焦点，文字可能没落地就回车了；请读屏确认，不要盲目重发。"
+        } else {
+            "\n[输入验证] 已输入并回车（submit），请读屏确认发送结果。"
+        };
+        return Ok(PhoneToolOutput {
+            text: truncate_tool_text(&format!("{raw}{note}"), 6000),
+            screenshot_jpeg_b64: None,
+        });
+    }
+
+    let post_present = verify_text_on_screen(&mut *rpc, &text).await;
+    let note = match (pre_present, post_present, unconfirmed) {
+        (Some(true), Some(true), false) => {
+            "\n[输入验证] 屏幕上输入前已有相同文字，无法独立确认本次落地；请读屏核对输入框内容，不要盲目重输。"
+        }
+        (Some(true), Some(true), true) => {
+            "\n[输入验证] iCTRL 未能确认焦点且屏幕上原有相同文字，本次是否落地无法确认；请截图核对输入框，不要盲目重输。"
+        }
+        (_, Some(true), _) => {
+            return Ok(PhoneToolOutput {
+                text: truncate_tool_text(
+                    &format!("{raw}\n[输入验证] 已回读到输入文字，确认落地。"),
+                    6000,
+                ),
+                screenshot_jpeg_b64: None,
+            });
+        }
+        (_, Some(false), false) => {
+            // iCTRL 报成功、键盘在场，但 OCR 没读到：可能被遮罩/
+            // 密码点/滚动出屏。自动重输会打两遍，只如实标注。
+            "\n[输入验证] iCTRL 报成功但回读没看到文字，未自动重输（防重复输入）；请截图或读屏确认输入框内容后再决定。"
+        }
+        (_, None, true) => {
+            "\n[输入验证] iCTRL 未能确认输入框焦点且回读验证不可用，文字可能没落地；请截图确认，不要盲目重输。"
+        }
+        (_, None, false) => "",
+        (_, Some(false), true) => {
+            // 无焦点假成功的典型形态：键盘没起、文字不在屏上。
+            // 重新聚焦后改走软键盘逐字输入重试一次（自绘聊天栏
+            // 丢焦点时 iCTRL 官方正道）；已是 keyboard 方式则不再重试。
+            if via_keyboard_already {
+                return Err(format!(
+                    "输入未落地：iCTRL 未能确认输入框焦点，回读也没看到「{text}」（软键盘方式已试过）。请先读屏找到输入框，带 element_id 或坐标重试。iCTRL 原始结果：{raw}"
+                ));
+            }
+            if let Some(f) = &found {
+                // ref 可能已失效，失败就退坐标点。
+                if tap_found_element(&mut *rpc, f).await.is_err() {
+                    if let (Some(x), Some(y)) = (
+                        f.get("center_x").and_then(|v| v.as_f64()),
+                        f.get("center_y").and_then(|v| v.as_f64()),
+                    ) {
+                        let _ = rpc("tap".into(), json!({"x": x, "y": y})).await;
+                    }
+                }
+                tokio::time::sleep(focus_wait).await;
+            }
+            let mut retry_params = params.clone();
+            retry_params["via"] = json!("keyboard");
+            // clear 与 via:keyboard 互斥（iCTRL 会报错），重试去掉。
+            if let Some(obj) = retry_params.as_object_mut() {
+                obj.remove("clear");
+            }
+            let retry_result = rpc("type".into(), retry_params).await.map_err(|e| {
+                format!("输入未落地且软键盘重试失败：{e}。请读屏确认输入框状态后再试，不要盲目重发。")
+            })?;
+            let retry_raw =
+                serde_json::to_string(&retry_result).unwrap_or_else(|_| "null".into());
+            match verify_text_on_screen(&mut *rpc, &text).await {
+                Some(true) if pre_present != Some(true) => {
+                    return Ok(PhoneToolOutput {
+                        text: truncate_tool_text(
+                            &format!("{retry_raw}\n[输入验证] 首次输入未落地，已重新聚焦并用软键盘重试，回读确认文字已落地。"),
+                            6000,
+                        ),
+                        screenshot_jpeg_b64: None,
+                    });
+                }
+                _ => {
+                    return Err(format!(
+                        "输入未落地：首次 iCTRL 未能确认焦点、回读无文字，软键盘重试后仍未回读到「{text}」。请先读屏找到输入框（带 element_id 或坐标）再重试，不要盲目重发。重试结果：{retry_raw}"
+                    ));
+                }
+            }
+        }
+    };
+    Ok(PhoneToolOutput {
+        text: truncate_tool_text(&format!("{raw}{note}"), 6000),
+        screenshot_jpeg_b64: None,
+    })
+}
+
+async fn execute_phone_tool_with(
+    action: &PhoneAction,
+    focus_wait: Duration,
+    rpc: RpcFn<'_>,
+) -> Result<PhoneToolOutput, String> {
+    if action.tool == "phone_type" {
+        return execute_phone_type(&mut *rpc, action, focus_wait).await;
+    }
+    if action.tool == "phone_tap" {
+        if let Some(id) = arg_str(&action.args, "element_id") {
+            let found = tap_element_id(&mut *rpc, id).await?;
+            let label = found.get("label").and_then(|v| v.as_str()).unwrap_or(id);
+            return Ok(PhoneToolOutput {
+                text: truncate_tool_text(
+                    &format!("已点击「{label}」：{}", serde_json::to_string(&found).unwrap_or_default()),
+                    6000,
+                ),
+                screenshot_jpeg_b64: None,
+            });
         }
     }
     let (method, params) = phone_tool_rpc(action)?;
-    let mut result = rpc_call(app, &method, params).await?;
+    let mut result = rpc(method.clone(), params).await?;
     let mut shot = None;
     if method == "screenshot" {
         if let Some(obj) = result.as_object_mut() {
@@ -599,6 +865,18 @@ pub async fn execute_phone_tool(
     })
 }
 
+pub async fn execute_phone_tool(
+    app: &tauri::AppHandle,
+    action: &PhoneAction,
+) -> Result<PhoneToolOutput, String> {
+    let app_owned = app.clone();
+    let mut rpc = move |method: String, params: Value| -> RpcFuture {
+        let app = app_owned.clone();
+        Box::pin(async move { rpc_call(&app, &method, params).await })
+    };
+    execute_phone_tool_with(action, Duration::from_millis(450), &mut rpc).await
+}
+
 pub fn build_phone_control_prompt() -> String {
     "[手机控制协议·最高优先级]\n\
 你已连接用户授权的「舰队手机控制器」（本机 iCTRL），你真的能截图、读屏幕、点击、滑动、输入、打开 App。\
@@ -606,7 +884,7 @@ pub fn build_phone_control_prompt() -> String {
 禁止回复「没法截图」「无法直接截取」「请按电源键」之类拒绝话术——那是错的，工具就在你手里。\
 例：用户说「截个图」，你只输出 ```fleet-phone\n{\"tool\":\"phone_screenshot\",\"intent\":\"截图给用户看\",\"args\":{}}\n```\
 系统自动执行并把结果/截图回传给你继续；普通问答勿输出。坐标为屏幕 point（读屏幕返回的坐标）。\
-先读后动：操作前先 phone_read_screen 看清界面，再点击。输入文字固定套路：先 phone_read_screen 找到输入框，再输出 phone_type 并在 args 里带 element_id（输入框文字/占位符，系统会先点它聚焦再输入），输入后必须再 phone_read_screen 验证文字真的进去了，没进去就重试或如实报告，不许假装成功。\n\
+先读后动：操作前先 phone_read_screen 看清界面，再点击。输入文字固定套路：先 phone_read_screen 找到输入框，再输出 phone_type 并在 args 里带 element_id（输入框文字/占位符，系统会先点它聚焦再输入并自动回读验证；验证不过系统会自己重试一次并如实报错）。看到「输入验证」标注未确认时，先截图/读屏核对，不要盲目重输同一段文字（会打两遍）。\n\
 格式：```fleet-phone\n{\"tool\":\"工具名\",\"intent\":\"这一步做什么（人话）\",\"args\":{参数}}\n```\n\
 可用工具：\n\
 - phone_read_screen: {} — 读当前界面元素树（优先）\n\
@@ -615,7 +893,7 @@ pub fn build_phone_control_prompt() -> String {
 - phone_find_element: {\"element_id\":\"元素文字\"}\n\
 - phone_tap: {\"element_id\":\"按钮文字\"} 或 {\"x\":100,\"y\":200}\n\
 - phone_swipe: {\"direction\":\"up|down|left|right\",\"distance\":300}\n\
-- phone_type: {\"text\":\"要输入的文字\",\"element_id\":\"输入框文字\"}（element_id 必带，先聚焦后输入）\n\
+- phone_type: {\"text\":\"要输入的文字\",\"element_id\":\"输入框文字\"}（element_id 必带，先聚焦后输入；也可用 x/y 坐标聚焦；可选 clear:true 先清空、submit:true 输入后回车、via:\"keyboard\" 点软键盘逐字输入）\n\
 - phone_open_app: {\"bundle_id\":\"com.example.app\"}\n\
 - phone_open_url: {\"url\":\"https://...\"}\n\
 - phone_home: {}\n\
@@ -704,13 +982,197 @@ mod phone_action_tests {
     #[test]
     fn rpc_mapping_and_validation() {
         let tap = PhoneAction { tool: "phone_tap".into(), intent: "".into(), args: json!({"element_id":"确定"}) };
-        assert_eq!(phone_tool_rpc(&tap).unwrap().0, "find_and_tap");
+        assert_eq!(
+            phone_tool_rpc(&tap).unwrap(),
+            ("find_and_tap".into(), json!({"element_id":"确定","match":"contains"}))
+        );
         let bad = PhoneAction { tool: "phone_tap".into(), intent: "".into(), args: json!({}) };
         assert!(phone_tool_rpc(&bad).is_err());
         let unknown = PhoneAction { tool: "phone_shell".into(), intent: "".into(), args: json!({}) };
         assert!(phone_tool_rpc(&unknown).is_err());
         let open = PhoneAction { tool: "phone_open_app".into(), intent: "".into(), args: json!({"bundle_id":"com.apple.Preferences"}) };
         assert_eq!(phone_tool_rpc(&open).unwrap(), ("launch_app".into(), json!({"bundle_id":"com.apple.Preferences"})));
+    }
+
+    #[test]
+    fn type_params_pass_through_focus_and_flags() {
+        // 坐标聚焦/clear/submit/via 必须进 iCTRL type 参数，
+        // 旧映射只发 text，成员给了坐标也不聚焦。
+        let act = PhoneAction {
+            tool: "phone_type".into(), intent: "".into(),
+            args: json!({"text":"你好","x":100,"y":700,"clear":true,"submit":true}),
+        };
+        assert_eq!(
+            type_rpc_params(&act).unwrap(),
+            json!({"text":"你好","clear":true,"submit":true,"x":100.0,"y":700.0})
+        );
+        // element_id 聚焦由 execute 先 tap，坐标不进 type 参数
+        let act = PhoneAction {
+            tool: "phone_type".into(), intent: "".into(),
+            args: json!({"text":"你好","element_id":"输入消息","x":100,"y":700}),
+        };
+        assert_eq!(type_rpc_params(&act).unwrap(), json!({"text":"你好"}));
+        let empty = PhoneAction {
+            tool: "phone_type".into(), intent: "".into(), args: json!({"text":""}),
+        };
+        assert!(type_rpc_params(&empty).is_err());
+    }
+
+    /// 脚本化假 iCTRL：按序返回预置结果并记录调用序列。
+    struct FakeRpc {
+        script: std::collections::VecDeque<Result<Value, String>>,
+        calls: Vec<(String, Value)>,
+    }
+
+    impl FakeRpc {
+        fn new(script: Vec<Result<Value, String>>) -> Self {
+            Self { script: script.into(), calls: Vec::new() }
+        }
+        fn methods(&self) -> Vec<&str> {
+            self.calls.iter().map(|(m, _)| m.as_str()).collect()
+        }
+    }
+
+    async fn run_fake(
+        action: &PhoneAction,
+        fake: &mut FakeRpc,
+    ) -> Result<PhoneToolOutput, String> {
+        let script = std::sync::Arc::new(std::sync::Mutex::new(std::mem::take(&mut fake.script)));
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (s2, c2) = (script.clone(), calls.clone());
+        let mut rpc = move |method: String, params: Value| -> RpcFuture {
+            c2.lock().unwrap().push((method, params));
+            let next = s2.lock().unwrap().pop_front()
+                .unwrap_or_else(|| Err("fake rpc script exhausted".into()));
+            Box::pin(async move { next })
+        };
+        let out = execute_phone_tool_with(action, Duration::ZERO, &mut rpc).await;
+        fake.calls = calls.lock().unwrap().clone();
+        out
+    }
+
+    fn type_action(args: Value) -> PhoneAction {
+        PhoneAction { tool: "phone_type".into(), intent: "输入".into(), args }
+    }
+
+    fn ocr(items: &[&str]) -> Result<Value, String> {
+        Ok(json!({"count": items.len(), "items": items.iter().map(|l| json!({"label": l})).collect::<Vec<_>>()}))
+    }
+
+    const UNCONFIRMED_WARNING: &str = "Could not confirm a focused text field / visible keyboard (detection can't see all keyboards). VERIFY BEFORE RETRYING";
+
+    #[tokio::test]
+    async fn type_with_element_id_focuses_contains_fallback_and_verifies() {
+        // exact 找不到（占位符与 label 不完全一致）→ contains 找到
+        // → tap ref 聚焦 → type → 回读确认落地。
+        let mut fake = FakeRpc::new(vec![
+            Err("no element matching '输入消息'".into()),
+            Ok(json!({"exists":true,"ref":"r1","label":"输入消息…","is_text_input":true,"center_x":200.0,"center_y":700.0})),
+            Ok(json!({"message":"Tapped"})),
+            ocr(&["发送"]),
+            Ok(json!({"message":"Typed: 你好"})),
+            ocr(&["你好", "发送"]),
+        ]);
+        let out = run_fake(&type_action(json!({"text":"你好","element_id":"输入消息"})), &mut fake)
+            .await.expect("type should land");
+        assert!(out.text.contains("确认落地"), "got: {}", out.text);
+        assert_eq!(
+            fake.methods(),
+            ["find_element", "find_element", "tap", "screen_text", "type", "screen_text"]
+        );
+        assert_eq!(fake.calls[1].1["match"], "contains");
+        assert_eq!(fake.calls[2].1["ref"], "r1");
+    }
+
+    #[tokio::test]
+    async fn type_missing_input_box_never_types_blind() {
+        let mut fake = FakeRpc::new(vec![
+            Err("no element".into()),
+            Err("no element contains".into()),
+        ]);
+        let err = run_fake(&type_action(json!({"text":"你好","element_id":"不存在的框"})), &mut fake)
+            .await.err().expect("must fail honestly");
+        assert!(err.contains("未输入任何文字"), "got: {err}");
+        assert!(!fake.methods().contains(&"type"), "聚焦失败绝不盲打: {:?}", fake.methods());
+    }
+
+    #[tokio::test]
+    async fn type_unconfirmed_warning_retries_via_keyboard_once() {
+        // 无 element_id、无焦点：iCTRL 报 Typed 但 warning 未确认
+        // 焦点且回读无文字 = 假成功。重新走软键盘重试并验证。
+        let mut fake = FakeRpc::new(vec![
+            ocr(&["发送"]),
+            Ok(json!({"message":"Typed: 你好","warning":UNCONFIRMED_WARNING})),
+            ocr(&["发送"]),
+            Ok(json!({"message":"Typed: 你好","via":"keyboard"})),
+            ocr(&["你好"]),
+        ]);
+        let out = run_fake(&type_action(json!({"text":"你好"})), &mut fake)
+            .await.expect("retry should land");
+        assert!(out.text.contains("软键盘重试"), "got: {}", out.text);
+        let type_calls: Vec<&Value> = fake.calls.iter()
+            .filter(|(m, _)| m == "type").map(|(_, p)| p).collect();
+        assert_eq!(type_calls.len(), 2);
+        assert_eq!(type_calls[1]["via"], "keyboard");
+    }
+
+    #[tokio::test]
+    async fn type_still_missing_after_retry_reports_failure() {
+        let mut fake = FakeRpc::new(vec![
+            ocr(&[]),
+            Ok(json!({"message":"Typed: 你好","warning":UNCONFIRMED_WARNING})),
+            ocr(&[]),
+            Ok(json!({"message":"Typed: 你好","via":"keyboard"})),
+            ocr(&[]),
+        ]);
+        let err = run_fake(&type_action(json!({"text":"你好"})), &mut fake)
+            .await.err().expect("must not fake success");
+        assert!(err.contains("输入未落地"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn type_success_without_warning_but_ocr_miss_does_not_retype() {
+        // 键盘在场、iCTRL 报成功但 OCR 没读到（遮罩/密码点）：
+        // 不自动重输防打两遍，如实标注未确认。
+        let mut fake = FakeRpc::new(vec![
+            ocr(&[]),
+            Ok(json!({"message":"Typed: 你好"})),
+            ocr(&[]),
+        ]);
+        let out = run_fake(&type_action(json!({"text":"你好"})), &mut fake)
+            .await.expect("should return with unverified note");
+        assert!(out.text.contains("未自动重输"), "got: {}", out.text);
+        assert_eq!(fake.calls.iter().filter(|(m, _)| m == "type").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn type_preexisting_text_is_not_claimed_as_verified() {
+        // 屏幕上原有「你好」（如用户原话气泡）：回读到也不能算
+        // 本次落地证据。
+        let mut fake = FakeRpc::new(vec![
+            ocr(&["你好"]),
+            Ok(json!({"message":"Typed: 你好"})),
+            ocr(&["你好"]),
+        ]);
+        let out = run_fake(&type_action(json!({"text":"你好"})), &mut fake)
+            .await.expect("ok with inconclusive note");
+        assert!(out.text.contains("无法独立确认"), "got: {}", out.text);
+        assert!(!out.text.contains("确认落地"), "got: {}", out.text);
+    }
+
+    #[tokio::test]
+    async fn tap_element_id_exact_miss_contains_hit() {
+        let mut fake = FakeRpc::new(vec![
+            Err("no element".into()),
+            Ok(json!({"exists":true,"ref":"r9","label":"设置 > 通用","center_x":10.0,"center_y":20.0})),
+            Ok(json!({"message":"Tapped"})),
+        ]);
+        let act = PhoneAction {
+            tool: "phone_tap".into(), intent: "".into(), args: json!({"element_id":"设置"}),
+        };
+        let out = run_fake(&act, &mut fake).await.expect("tap ok");
+        assert!(out.text.contains("已点击"), "got: {}", out.text);
+        assert_eq!(fake.methods(), ["find_element", "find_element", "tap"]);
     }
 
     #[test]

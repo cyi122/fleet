@@ -65,10 +65,15 @@ fn normalize_recent_message(msg: &Value) -> Value {
           merged.get(k).and_then(|x| x.as_str()),
           v.as_str(),
         ) {
-          let picked = crate::reply_capture::pick_complete_reply(&[outer, inner_s]);
-          if picked == outer {
+          // 双表示合并而非选边：外层完整短版 + 内层缺字长版
+          // （带代码块）选任何一份都丢东西，合并才都保留。
+          let merged_text =
+            crate::reply_capture::merge_complete_reply(&[outer, inner_s]);
+          if merged_text == outer {
             continue;
           }
+          merged.insert(k.clone(), Value::String(merged_text));
+          continue;
         }
         merged.insert(k.clone(), v.clone());
       }
@@ -650,7 +655,7 @@ fn extract_text_from_block_content(content: &Value) -> Option<String> {
     .filter(|t| !t.is_empty());
   if tb.is_some() || plain.is_some() {
     let cands: Vec<&str> = [tb, plain].into_iter().flatten().collect();
-    return Some(crate::reply_capture::pick_complete_reply(&cands).to_string());
+    return Some(crate::reply_capture::merge_complete_reply(&cands));
   }
   if let Some(code) = content
     .get("code_block")
@@ -716,7 +721,7 @@ fn extract_text_from_blocks(blocks: &[Value]) -> String {
       None
     } else {
       let refs: Vec<&str> = cands.iter().map(|c| c.as_str()).collect();
-      Some(crate::reply_capture::pick_complete_reply(&refs).to_string())
+      Some(crate::reply_capture::merge_complete_reply(&refs))
     };
     if let Some(txt) = got {
       parts.push(txt);
@@ -782,15 +787,7 @@ fn extract_text_from_message_obj(msg: &Value) -> String {
   // 代码围栏的版本原始更长，按长度选会丢首字；差首字时把
   // 首字补回带围栏的版本，正文与代码块都不丢。
   let refs: Vec<&str> = candidates.iter().map(|c| c.as_str()).collect();
-  let picked = crate::reply_capture::pick_complete_reply(&refs).to_string();
-  for cand in &candidates {
-    if cand != &picked {
-      if let Some(restored) = crate::reply_capture::restore_head_prefix(&picked, cand) {
-        return restored;
-      }
-    }
-  }
-  picked
+  crate::reply_capture::merge_complete_reply(&refs)
 }
 
 #[derive(Debug, Default, Clone)]
@@ -1049,14 +1046,14 @@ impl XiaodouSseAccumulator {
       generation,
       ..Default::default()
     });
-    if overwrite || entry.content.is_empty() {
-      entry.content = text.to_string();
-    } else if text.starts_with(entry.content.as_str()) && text.len() >= entry.content.len() {
-      // cumulative 快照：整段替换，不追加。
-      entry.content = text.to_string();
+    if overwrite {
+      entry.content =
+        crate::reply_capture::apply_snapshot(&entry.content, text);
     } else {
-      // delta 分片：追加。
-      entry.content.push_str(text);
+      // delta/累计快照/缺首字快照不分型：通用核统一处理，
+      // 缺首字快照不再被当 delta 追加或覆盖掉首字。
+      entry.content =
+        crate::reply_capture::apply_ambiguous_chunk(&entry.content, text);
     }
   }
 
@@ -1080,12 +1077,12 @@ impl XiaodouSseAccumulator {
     if code.is_empty() {
       return;
     }
-    if overwrite || entry.content.is_empty() {
-      entry.content = code.to_string();
-    } else if code.starts_with(entry.content.as_str()) && code.len() >= entry.content.len() {
-      entry.content = code.to_string();
+    if overwrite {
+      entry.content =
+        crate::reply_capture::apply_snapshot(&entry.content, code);
     } else {
-      entry.content.push_str(code);
+      entry.content =
+        crate::reply_capture::apply_ambiguous_chunk(&entry.content, code);
     }
   }
 
@@ -1123,7 +1120,15 @@ impl XiaodouSseAccumulator {
       || trimmed_ev == "SSE_LOADING_STATE"
       || trimmed_ev == "STREAM_TIMEOUT_CONTROL"
     {
-      return false;
+      // 状态帧捎带 patch/message 首片时不整帧丢弃（首字陪葬），
+      // 落到下面通用处理；纯状态帧才忽略。
+      let data = raw_data.trim();
+      if !(data.contains("patch_op")
+        || data.contains("\"message\"")
+        || data.contains("content_block"))
+      {
+        return false;
+      }
     }
     if trimmed_ev == "SSE_REPLY_END" {
       // 终帧可能捎带最后一片文本：先按普通帧处理再收尾，
@@ -1247,11 +1252,7 @@ impl XiaodouSseAccumulator {
             // 替换——缺首字但多了代码块的版本更长，替换会丢首字。
             let existing = self.full_texts[pos].1.clone();
             self.full_texts[pos].1 =
-              match crate::reply_capture::restore_head_prefix(&existing, &txt) {
-                Some(restored) => restored,
-                None => crate::reply_capture::pick_complete_reply(&[&existing, &txt])
-                  .to_string(),
-              };
+              crate::reply_capture::apply_snapshot(&existing, &txt);
           } else if mid.is_some() {
             // 不同 message_id 是不同气泡：哪怕文本互含也逐条保留，
             // 不许 contains 去重把第一条替换/吞掉。
@@ -1454,6 +1455,11 @@ fn merge_full_and_block_texts(full_texts: &[String], blocks_text: &str) -> Strin
     }
     return restored;
   }
+  // 反方向：FULL 版完整、blocks 版缺首字（带代码块等）时
+  // 同样补头合并，旧逻辑只有 blocks->FULL 一个方向。
+  if crate::reply_capture::restore_head_prefix(&parts.join("\n\n"), blocks).is_some() {
+    return crate::reply_capture::merge_reply_texts(blocks, &parts.join("\n\n"));
+  }
   if let Some(pos) = blocks.find(parts[0]) {
     if pos > 0 {
       let head = &blocks[..pos];
@@ -1568,12 +1574,7 @@ fn extract_recent_bubbles_timed(
       // 不许 contains 去重吞掉第一条。
       if let Some(slot) = found.iter_mut().find(|(_, _, id, _)| id == &bubble_id) {
         // 同 id 合并选完整者/补首字，不按长度替换（同 FULL）。
-        slot.3 = match crate::reply_capture::restore_head_prefix(&slot.3.clone(), &txt) {
-          Some(restored) => restored,
-          None => {
-            crate::reply_capture::pick_complete_reply(&[&slot.3.clone(), &txt]).to_string()
-          }
-        };
+        slot.3 = crate::reply_capture::apply_snapshot(&slot.3.clone(), &txt);
         continue;
       }
       found.push((create_time, idx, bubble_id, txt));
@@ -1984,6 +1985,9 @@ pub async fn send_and_stream_reply(
             }
             let line = String::from_utf8_lossy(&line_buf).to_string();
             line_buf.clear();
+            // 首行 BOM / 行首空格不许让第一帧（常是首字 delta）
+            // 因 strip_prefix 失败整帧丢失。
+            let line = line.trim_start_matches('\u{feff}').trim_start_matches(' ');
             if line.is_empty() {
               flush_frame(&mut cur_event, &mut cur_data_lines, &mut acc, &progress_tx);
             } else if let Some(rest) = line.strip_prefix("event:") {
@@ -2022,6 +2026,7 @@ pub async fn send_and_stream_reply(
   }
   if !line_buf.is_empty() {
     let line = String::from_utf8_lossy(&line_buf).to_string();
+    let line = line.trim_start_matches('\u{feff}').trim_start_matches(' ');
     if let Some(rest) = line.strip_prefix("data:") {
       cur_data_lines.push(rest.trim_start().to_string());
     }
@@ -3791,5 +3796,38 @@ mod tests {
     assert_eq!(missing[1].domain, ".doubao.com");
     assert_eq!(missing[1].path, "/");
     assert_eq!(normalize_xiaodou_web_cookies(input).len(), 8);
+  }
+
+  #[test]
+  fn first_char_survives_missing_head_snapshot_and_heartbeat_payload() {
+    // delta 先到完整前缀，之后 patch 快照缺首字带长尾：
+    // 旧启发式把快照当 delta 追加拼垃圾/覆盖丢首字。
+    let mut acc = XiaodouSseAccumulator::new();
+    let delta = json!({
+      "patch_op": [{"patch_type": 1, "patch_object": "b1",
+        "patch_value": {"content_block": [{"block_id": "b1", "block_type": 10000,
+          "content": {"text_block": {"text": "正在截"}}}]}}]
+    });
+    acc.push_event("STREAM_MSG_NOTIFY", &delta.to_string());
+    let snapshot = json!({
+      "patch_op": [{"patch_type": 1, "patch_object": "b1",
+        "patch_value": {"content_block": [{"block_id": "b1", "block_type": 10000,
+          "content": {"text_block": {"text": "在截取当前手机屏幕。"}}}]}}]
+    });
+    acc.push_event("STREAM_MSG_NOTIFY", &snapshot.to_string());
+    assert_eq!(acc.combined_text(), "正在截取当前手机屏幕。");
+
+    // 状态帧捎带 patch 首片不整帧丢弃。
+    let mut acc2 = XiaodouSseAccumulator::new();
+    acc2.push_event("SSE_LOADING_STATE", &delta.to_string());
+    assert_eq!(acc2.combined_text(), "正在截");
+
+    // FULL 完整、blocks 缺首字带代码块：反方向同样补头。
+    let merged = merge_full_and_block_texts(
+      &["正在截取当前屏幕。".to_string()],
+      "在截取当前屏幕。\n```fleet-phone\n{\"tool\":\"phone_screenshot\"}\n```",
+    );
+    assert!(merged.starts_with("正在截取"), "{merged}");
+    assert!(merged.contains("fleet-phone"), "{merged}");
   }
 }

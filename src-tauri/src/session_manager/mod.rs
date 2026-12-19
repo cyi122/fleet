@@ -569,15 +569,10 @@ struct DotOAuthPending {
 const MAX_PROTOCOL_AUTO_APPROVALS: usize = 6;
 
 fn merge_protocol_reply_text(base: &str, incoming: &str) -> String {
-  if base.trim().is_empty() {
-    incoming.to_string()
-  } else if incoming.trim().is_empty() {
-    base.to_string()
-  } else if incoming.starts_with(base) {
-    incoming.to_string()
-  } else {
-    format!("{}\n\n{}", base.trim_end(), incoming)
-  }
+  // 审批前后两段/流式与最终版合并走通用核：incoming 是累计
+  // 快照缺首字、或 base 缺首字 incoming 完整时都补头，
+  // 旧逻辑只认 starts_with，其余一律追加成重复段。
+  crate::reply_capture::merge_reply_texts(base, incoming)
 }
 
 fn contains_ascii_word_phrase(haystack_lower: &str, phrase: &str) -> bool {
@@ -605,7 +600,18 @@ fn is_dangerous_protocol_approval(approval: &DirectApprovalRequest) -> bool {
     return true;
   }
   let hint = approval.display_hint.as_deref().unwrap_or("");
-  let combined = format!("{} {}", approval.summary, hint);
+  // 选项 label 也查：summary 含糊（"Proceed?"）而按钮写着
+  // "Delete"/"发送" 时不能靠 summary 蒙混过关。误拦只是让用户
+  // 手动确认，漏拦才是事故。
+  let labels = approval
+    .options
+    .iter()
+    .map(|o| o.label.as_str())
+    .collect::<Vec<_>>()
+    .join(" ");
+  let combined = format!("{} {} {}", approval.summary, hint, labels);
+  // 与 webview_scripts.rs 的 DANGER_RE 保持同步。自动审批默认开
+  // 后这张表是敏感动作（付款/删除/发消息/验证码…）的唯一闸门。
   let cjk_terms = [
     "删除",
     "移除",
@@ -617,10 +623,18 @@ fn is_dangerous_protocol_approval(approval: &DirectApprovalRequest) -> bool {
     "支付",
     "付款",
     "购买",
+    "下单",
     "订阅",
     "充值",
     "转账",
+    "汇款",
+    "提现",
+    "发送",
+    "发消息",
     "密码",
+    "验证码",
+    "校验码",
+    "口令",
     "更改邮箱",
     "停用",
     "封禁",
@@ -655,6 +669,18 @@ fn is_dangerous_protocol_approval(approval: &DirectApprovalRequest) -> bool {
     "account_delete",
     "rm -rf",
     "format_disk",
+    "send message",
+    "send_message",
+    "send email",
+    "send_email",
+    "place order",
+    "submit order",
+    "withdraw",
+    "verification code",
+    "passcode",
+    "overwrite",
+    "execute command",
+    "run command",
   ];
   ascii_terms
     .iter()
@@ -898,6 +924,10 @@ pub struct SessionManager {
   ui_zoom_percent: AtomicU16,
   protocol_capture: AtomicBool,
   main_window_focused: AtomicBool,
+  /// 前端上报的「正在查看」目标（"direct:{pid}:{uuid}" / "group:{id}"）
+  /// 及上报时刻。移动端 Focused 事件不可靠，横幅抑制以此为准，
+  /// 90s 未续报自动过期（前端前台 30s 心跳、切后台上报 None）。
+  frontend_viewing: std::sync::Mutex<Option<(String, std::time::Instant)>>,
   ui_english: AtomicBool,
   notification_seq: std::sync::atomic::AtomicI32,
   notification_targets: std::sync::Mutex<HashMap<i32, NotificationClickTarget>>,
@@ -1002,6 +1032,7 @@ impl SessionManager {
       ui_zoom_percent: AtomicU16::new(initial_ui_zoom),
       protocol_capture: AtomicBool::new(false),
       main_window_focused: AtomicBool::new(true),
+      frontend_viewing: std::sync::Mutex::new(None),
       ui_english: AtomicBool::new(false),
       notification_seq: std::sync::atomic::AtomicI32::new(100),
       notification_targets: std::sync::Mutex::new(HashMap::new()),
@@ -1433,6 +1464,61 @@ impl SessionManager {
     self.main_window_focused.store(focused, Ordering::SeqCst);
   }
 
+  pub fn report_viewing_target(&self, target: Option<String>) {
+    if let Ok(mut slot) = self.frontend_viewing.lock() {
+      *slot = target
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .map(|t| (t, std::time::Instant::now()));
+    }
+  }
+
+  /// 前端上报的查看目标是否正好是这条通知的对话（90s 内有效）。
+  pub(super) fn frontend_viewing_matches(
+    viewing: Option<&str>,
+    kind: &str,
+    provider_id: Option<&str>,
+    account_uuid: Option<&str>,
+    group_id: Option<&str>,
+  ) -> bool {
+    let Some(viewing) = viewing else { return false };
+    match kind {
+      "direct" => match (provider_id, account_uuid) {
+        (Some(pid), Some(uuid)) => viewing == format!("direct:{pid}:{uuid}"),
+        _ => false,
+      },
+      "group" => match group_id {
+        Some(gid) => viewing == format!("group:{gid}"),
+        None => false,
+      },
+      _ => false,
+    }
+  }
+
+  fn frontend_is_viewing(
+    &self,
+    kind: &str,
+    provider_id: Option<&str>,
+    account_uuid: Option<&str>,
+    group_id: Option<&str>,
+  ) -> bool {
+    let Ok(slot) = self.frontend_viewing.lock() else {
+      return false;
+    };
+    match slot.as_ref() {
+      Some((target, at)) if at.elapsed() < std::time::Duration::from_secs(90) => {
+        Self::frontend_viewing_matches(
+          Some(target.as_str()),
+          kind,
+          provider_id,
+          account_uuid,
+          group_id,
+        )
+      }
+      _ => false,
+    }
+  }
+
   pub fn set_ui_language(&self, english: bool) {
     self.ui_english.store(english, Ordering::Relaxed);
   }
@@ -1543,8 +1629,16 @@ impl SessionManager {
       return;
     }
     // 正在看同一会话时不弹系统通知（未读/提示音仍按前端逻辑处理）；
-    // 后台或非当前会话才弹。
-    let show_system_popup = show_popup && !(window_focused && is_same_chat);
+    // 后台或非当前会话才弹。前端上报的查看目标优先：移动端
+    // window_focused 不可靠，真机在 Muse 单聊内仍弹 Muse 横幅。
+    let frontend_viewing_same = self.frontend_is_viewing(
+      kind,
+      provider_id.as_deref(),
+      account_uuid.as_deref(),
+      group_id.as_deref(),
+    );
+    let show_system_popup =
+      show_popup && !frontend_viewing_same && !(window_focused && is_same_chat);
 
     let payload = AiReplyNotificationPayload {
       kind: kind.to_string(),

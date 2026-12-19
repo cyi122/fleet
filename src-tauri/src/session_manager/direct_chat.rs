@@ -14,12 +14,32 @@ impl SessionManager {
   }
 
   pub(super) fn uses_native_direct_stage(acc: &AccountRecord, phone_ready: bool) -> bool {
-    acc.provider_id.is_cue()
-      || acc.provider_id.is_xiaodou()
-      || (acc.provider_id.is_dot() && (!cfg!(desktop) || acc.lightweight_chat))
-      || (acc.auth_state == AuthState::Authenticated
-        && (acc.provider_id.is_hark() || acc.provider_id.is_muse())
-        && (acc.lightweight_chat || phone_ready))
+    if acc.provider_id.is_cue() || acc.provider_id.is_xiaodou() {
+      return true;
+    }
+    // 用户显式选过的模式优先于 phone_ready 强制原生：
+    // 选网页默认网页、选协议默认协议（与前端 direct-mode.ts 同口径）。
+    let pref = acc.direct_mode_pref.as_deref();
+    if acc.provider_id.is_dot() {
+      if !cfg!(desktop) {
+        return true;
+      }
+      return match pref {
+        Some("web") => false,
+        Some("proto") => true,
+        _ => acc.lightweight_chat,
+      };
+    }
+    if acc.auth_state != AuthState::Authenticated
+      || !(acc.provider_id.is_hark() || acc.provider_id.is_muse())
+    {
+      return false;
+    }
+    match pref {
+      Some("web") => false,
+      Some("proto") => true,
+      _ => acc.lightweight_chat || phone_ready,
+    }
   }
 
   /// 单聊历史同步入口（通用）：打开单聊/静默同步时触发，把主动
@@ -718,10 +738,13 @@ impl SessionManager {
         .iter()
         .position(|a| a.provider_id == provider_id && a.uuid == uuid)
         .ok_or_else(|| "未找到对应的账号记录".to_string())?;
-      let changed = locked.store.accounts[idx].lightweight_chat != enabled;
+      let pref = if enabled { "proto" } else { "web" };
+      let changed = locked.store.accounts[idx].lightweight_chat != enabled
+        || locked.store.accounts[idx].direct_mode_pref.as_deref() != Some(pref);
       let mut store_dirty = false;
       if changed {
         locked.store.accounts[idx].lightweight_chat = enabled;
+        locked.store.accounts[idx].direct_mode_pref = Some(pref.to_string());
         store_dirty = true;
       }
       let is_active = locked
@@ -828,8 +851,12 @@ impl SessionManager {
           continue;
         }
         target_keys.push((acc.provider_id.clone(), acc.uuid.clone()));
-        if acc.lightweight_chat != enabled {
+        let pref = if enabled { "proto" } else { "web" };
+        if acc.lightweight_chat != enabled
+          || acc.direct_mode_pref.as_deref() != Some(pref)
+        {
           acc.lightweight_chat = enabled;
+          acc.direct_mode_pref = Some(pref.to_string());
           changed_count += 1;
         }
       }
@@ -1028,7 +1055,27 @@ impl SessionManager {
         msg.pending_approval = ap_opt;
       }
       let has_content = !msg.content.trim().is_empty() || !msg.media.is_empty();
-      let notify_info = if prev_status != GroupReplyStatus::Done
+      // 审批出现必须提醒：群聊路径早有通知，单聊只有 Done 通知，
+      // 用户不在这个会话里就只看到「思考中」挂着（真机反馈）。
+      // notify_ai_reply 内部会抑制「正在看同一会话」的系统弹窗。
+      let notify_info = if prev_status != GroupReplyStatus::WaitingApproval
+        && status == GroupReplyStatus::WaitingApproval
+        && msg.role == "assistant"
+      {
+        let body = msg
+          .pending_approval
+          .as_ref()
+          .map(|a| a.summary.chars().take(120).collect::<String>())
+          .filter(|s| !s.trim().is_empty())
+          .unwrap_or_else(|| {
+            self.notification_text(
+              "需要授权或输入确认信息以继续",
+              "Approval or additional information is required.",
+            ).to_string()
+          });
+        let suffix = self.notification_text("（待确认）", " (approval required)");
+        Some((format!("{provider_label} · {display_alias}{suffix}"), body))
+      } else if prev_status != GroupReplyStatus::Done
         && status == GroupReplyStatus::Done
         && msg.role == "assistant"
         && has_content

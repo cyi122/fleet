@@ -14711,3 +14711,106 @@ body.wx-col-resizing * {
 .wx-contact-avatar > .wx-avatar-img {
   border-radius: 50%;
 }
+
+/* ===== 0.3.7 前端四项修复 =====
+   1) 话题列表弹层：DOM 已移出顶栏横向滚动操作行，改为相对单聊
+      舞台定位的下拉/sheet，不再被 overflow-x:auto 裁掉。
+   2) 协议/网页切换：右上角分段控件加大，当前方式实心填充一眼可见。
+   移动端文字顶栏按钮不再被 36px 圆钮规则挤压。 */
+.cue-direct-modal,
+.cue-direct-stage {
+  position: relative;
+}
+
+.direct-topics-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 55;
+  border: none;
+  padding: 0;
+  background: rgba(15, 23, 42, 0.18);
+  cursor: pointer;
+}
+
+.direct-topics-popover {
+  top: 66px;
+  right: 16px;
+  width: min(340px, calc(100% - 24px));
+  max-height: min(440px, 62vh);
+  border-radius: 16px;
+  padding: 10px;
+  z-index: 60;
+  box-shadow: 0 18px 44px rgba(15, 23, 42, 0.22);
+}
+
+.direct-topics-head {
+  font-size: 13px;
+  padding: 4px 6px 8px;
+}
+
+.direct-topic-item {
+  padding: 8px;
+  border-radius: 10px;
+  min-height: 44px;
+  box-sizing: border-box;
+}
+
+.direct-topic-title {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.direct-topic-meta {
+  font-size: 12px;
+  margin-top: 2px;
+}
+
+.mobile-shell .direct-topics-popover {
+  top: calc(max(env(safe-area-inset-top, 0px), 32px) + 108px);
+  left: 12px;
+  right: 12px;
+  width: auto;
+  max-height: min(480px, 58vh);
+}
+
+.wx-mobile .wx-hdr-btn:not(.icon-only) {
+  width: auto;
+  min-width: 36px;
+  padding: 0 12px;
+  border-radius: 999px;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.wx-mode-seg {
+  padding: 3px;
+  border-radius: 999px;
+  gap: 3px;
+}
+
+.wx-mode-opt {
+  height: 28px;
+  padding: 0 13px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.wx-mode-opt.active[data-mode="proto"] {
+  background: #07c160;
+  color: #fff;
+  box-shadow: 0 4px 12px rgba(7, 193, 96, 0.35);
+}
+
+.wx-mode-opt.active[data-mode="web"] {
+  background: #0071e3;
+  color: #fff;
+  box-shadow: 0 4px 12px rgba(0, 113, 227, 0.35);
+}
+
+.wx-mobile .wx-mode-opt {
+  height: 32px;
+  padding: 0 14px;
+}

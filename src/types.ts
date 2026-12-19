@@ -270,6 +270,7 @@ export interface AppSettings {
   minimizeToTray: boolean;
   globalShortcut: string;
   autoApprove: boolean;
+  autoApproveDefaultOnApplied?: boolean;
   isolateSameProxyKeepAlive: boolean;
   maxWarmDesktopViews?: number;
   idleReclaimMins?: number;
@@ -395,6 +396,9 @@ export interface AccountRecord {
   cookieExpiresAtMs: number | null;
   cookieSessionOnly: boolean;
   lightweightChat?: boolean;
+  // 用户对该成员显式选过的单聊模式（后端持久化）：选网页默认网页、
+  // 选协议默认协议，优先于 phoneReady 强制原生。null = 从未显式选过。
+  directModePref?: "web" | "proto" | null;
   cueAgents?: CueAgentProfile[];
   activeCueAgentUid?: string | null;
 }

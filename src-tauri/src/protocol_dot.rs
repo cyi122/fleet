@@ -2750,8 +2750,19 @@ pub fn assemble_asb_turn_text(completed: &[String], current_delta: &str) -> Stri
     }
   }
   let delta_trim = current_delta.trim();
-  if !delta_trim.is_empty() && parts.last().map(String::as_str) != Some(delta_trim) {
-    parts.push(delta_trim.to_string());
+  if !delta_trim.is_empty() {
+    match parts.last_mut() {
+      // delta 与最后一条 completed 是同一气泡的双表示（差首字/
+      // 互含）时合并补头，不追加重复段。
+      Some(last)
+        if last.as_str() == delta_trim
+          || crate::reply_capture::restore_head_prefix(last, delta_trim).is_some()
+          || crate::reply_capture::restore_head_prefix(delta_trim, last).is_some() =>
+      {
+        *last = crate::reply_capture::merge_reply_texts(last, delta_trim);
+      }
+      _ => parts.push(delta_trim.to_string()),
+    }
   }
   parts.join("\n\n")
 }
@@ -2825,7 +2836,7 @@ async fn send_and_stream_via_asb(
     return ProtocolOutcome::FallbackWebView("未能确认 Dot 原请求的会话轮次".to_string());
   }
 
-  let mut buf = String::new();
+  let mut buf: Vec<u8> = Vec::new();
   let mut completed_items: Vec<String> = Vec::new();
   let mut current_delta = String::new();
   let started = Instant::now();
@@ -2859,10 +2870,11 @@ async fn send_and_stream_via_asb(
     let Some(bytes) = next_chunk else {
       break;
     };
-    buf.push_str(&String::from_utf8_lossy(&bytes));
-    while let Some(nl) = buf.find('\n') {
-      let line = buf[..nl].to_string();
-      buf.drain(..=nl);
+    // 按字节缓冲整行解码，多字节首字被 chunk 切开不打成替换符。
+    buf.extend_from_slice(&bytes);
+    while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+      let line_bytes: Vec<u8> = buf.drain(..=nl).collect();
+      let line = String::from_utf8_lossy(&line_bytes).to_string();
       if let Some(evt) = parse_attach_ndjson_line(&line) {
         match evt {
           DotAttachEvent::Delta { turn_id, delta } => {
@@ -2880,8 +2892,15 @@ async fn send_and_stream_via_asb(
             if belongs_to_turn(turn_id.as_deref()) {
               let clean = text.trim();
               if !clean.is_empty() {
-                if completed_items.last().map(|s| s.trim()) != Some(clean) {
-                  completed_items.push(clean.to_string());
+                // itemCompleted 快照缺首字不许把 delta 累积的
+                // 完整版整段清掉：先与 current_delta 合并补头。
+                let merged_item = if current_delta.trim().is_empty() {
+                  clean.to_string()
+                } else {
+                  crate::reply_capture::apply_snapshot(&current_delta, clean)
+                };
+                if completed_items.last().map(|s| s.trim()) != Some(merged_item.as_str()) {
+                  completed_items.push(merged_item);
                 }
                 current_delta.clear();
                 let joined = assemble_asb_turn_text(&completed_items, &current_delta);
@@ -2915,6 +2934,35 @@ async fn send_and_stream_via_asb(
           }
         }
       }
+    }
+  }
+
+  // 最后一行无换行时不整行丢弃（尾帧常是最后一片文本）。
+  if !buf.is_empty() {
+    let line = String::from_utf8_lossy(&buf).to_string();
+    match parse_attach_ndjson_line(&line) {
+      Some(DotAttachEvent::Delta { turn_id, delta })
+        if belongs_to_turn(turn_id.as_deref()) =>
+      {
+        current_delta.push_str(&delta);
+      }
+      Some(DotAttachEvent::ItemText { turn_id, text })
+        if belongs_to_turn(turn_id.as_deref()) =>
+      {
+        let clean = text.trim();
+        if !clean.is_empty() {
+          let merged_item = if current_delta.trim().is_empty() {
+            clean.to_string()
+          } else {
+            crate::reply_capture::apply_snapshot(&current_delta, clean)
+          };
+          if completed_items.last().map(|s| s.trim()) != Some(merged_item.as_str()) {
+            completed_items.push(merged_item);
+          }
+          current_delta.clear();
+        }
+      }
+      _ => {}
     }
   }
 
@@ -3713,5 +3761,24 @@ mod tests {
     assert_eq!(aeon_detail.plan_used_percent, Some(42));
     assert_eq!(aeon_detail.extra_label.as_deref(), Some("Credits"));
     assert_eq!(aeon_detail.extra_value.as_deref(), Some("18.50"));
+  }
+
+  #[test]
+  fn first_char_survives_completed_item_merge() {
+    // completed 缺首字、delta 累积完整：拼装补头不追加重复段。
+    assert_eq!(
+      assemble_asb_turn_text(
+        &["在截取当前手机屏幕。".to_string()],
+        "正在截取当前手机屏幕。"
+      ),
+      "正在截取当前手机屏幕。"
+    );
+    assert_eq!(
+      assemble_asb_turn_text(
+        &["正在截取当前手机屏幕。".to_string()],
+        "在截取当前手机屏幕。"
+      ),
+      "正在截取当前手机屏幕。"
+    );
   }
 }

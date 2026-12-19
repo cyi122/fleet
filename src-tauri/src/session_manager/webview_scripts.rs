@@ -300,7 +300,7 @@ pub(super) const BACKGROUND_RAF_INIT_JS: &str = r#"(() => {
 
 pub(super) const WEBVIEW_AUTO_APPROVE_WATCHER_JS: &str = r#"      if (!window.__maamAutoApproveWatcher) {
         window.__maamAutoApproveWatcher = true;
-        const DANGER_RE = /删除|移除|注销|清空|退出登录|退出账户|确认退出|支付|付款|购买|订阅|充值|转账|密码|更改邮箱|停用|封禁|delete|remove|logout|log out|sign out|payment|purchase|billing|checkout|subscribe|charge|transfer|password|deactivate|reset account/i;
+        const DANGER_RE = /删除|移除|注销|清空|退出登录|退出账户|确认退出|支付|付款|购买|下单|订阅|充值|转账|汇款|提现|发送|发消息|密码|验证码|校验码|口令|更改邮箱|停用|封禁|银行卡|信用卡|delete|remove|logout|log out|sign out|payment|purchase|billing|checkout|subscribe|charge|transfer|password|deactivate|reset account|send message|send_message|send email|send_email|place order|submit order|withdraw|verification code|passcode|overwrite|execute command|run command/i;
         window.__maamIsDangerText = (s) => DANGER_RE.test(String(s || ''));
         const PROMPT_RE = /授权|审批|权限|批准|请求允许|请求执行|需要你的允许|需要您的允许|需要确认|是否(?:允许|批准|授权|同意)|要允许|你的助手想要|助手想要|想(?:要|使用|访问|运行|执行|打开|上传|下载|读取|写入|查看|获取|调用|连接|发送)|允许.{0,24}(?:此操作|此次|使用|运行|执行|访问|操作|工具|命令|浏览|上传|下载|读取|写入|修改|打开|连接|发送|调用|查看|获取)|approve|approval|authorize|permission|wants to|would like to|asks? to|needs approval|allow\s+.{0,32}\bto\b|allow\s+.{0,24}(?:this|use|run|execute|access|tool|command|browser|upload|download|read|write|open|connect|send)/i;
         const SINGLE_APPROVE_BTN_RE = /^(?:允许(?!.*(?:始终|总是))[^，。！？]{0,10}|本次允许|仅允许一次|批准(?!.*(?:始终|总是))[^，。！？]{0,10}|同意(?:并继续)?|确认授权|确认允许|继续执行|allow(?!\s+always)(?:\s+(?:once|this\s+time|this\s+\w+|access|upload|download|run|execute|use))?|approve(?:\s+(?:once|this\s+\w+))?|authorize|grant)$/i;
@@ -330,13 +330,17 @@ pub(super) const WEBVIEW_AUTO_APPROVE_WATCHER_JS: &str = r#"      if (!window.__
           if (b.closest && b.closest('nav, aside')) return false;
           return true;
         };
-        const findApprovalTarget = () => {
+        // forAutoClick=true 才用 DANGER_RE 排除（自动点击闸门）；
+        // 纯检测（__maamFindAuthPrompt）绝不能排除高危审批——旧逻辑
+        // 两者共用，高危审批（删除/付款/密码，正是最需要用户确认的）
+        // 永不冒泡成 waiting_approval，界面只剩「思考中」无提醒。
+        const findApprovalTarget = (forAutoClick) => {
           try {
             const allBtns = document.querySelectorAll('button, [role="button"]');
             for (const b of allBtns) {
               if (!isActionableBtn(b)) continue;
               const lbl = getBtnLabel(b);
-              if (!APPROVE_BTN_RE.test(lbl) || REJECT_BTN_RE.test(lbl) || DANGER_RE.test(lbl)) continue;
+              if (!APPROVE_BTN_RE.test(lbl) || REJECT_BTN_RE.test(lbl) || (forAutoClick && DANGER_RE.test(lbl))) continue;
               let cur = b.parentElement;
               for (let step = 0; step < 7 && cur && cur !== document.body && cur !== document.documentElement; step++) {
                 if (cur.tagName === 'NAV' || cur.tagName === 'ASIDE') break;
@@ -346,14 +350,14 @@ pub(super) const WEBVIEW_AUTO_APPROVE_WATCHER_JS: &str = r#"      if (!window.__
                 const txt = (cur.innerText || cur.textContent || '').trim();
                 if (txt.length > 2200) break;
                 if (txt.length >= 6) {
-                  if (DANGER_RE.test(txt)) break;
+                  if (forAutoClick && DANGER_RE.test(txt)) break;
                   if (PROMPT_RE.test(txt)) {
                     const boxBtns = Array.from(cur.querySelectorAll('button, [role="button"]')).filter(isActionableBtn);
                     const hasReject = boxBtns.some((x) => REJECT_BTN_RE.test(getBtnLabel(x)));
                     if (hasReject || isModal) {
                       const approveBtns = boxBtns.filter((x) => {
                         const xLbl = getBtnLabel(x);
-                        return APPROVE_BTN_RE.test(xLbl) && !REJECT_BTN_RE.test(xLbl) && !DANGER_RE.test(xLbl);
+                        return APPROVE_BTN_RE.test(xLbl) && !REJECT_BTN_RE.test(xLbl) && !(forAutoClick && DANGER_RE.test(xLbl));
                       });
                       if (approveBtns.length > 0) {
                         const picked = approveBtns.find((x) => SINGLE_APPROVE_BTN_RE.test(getBtnLabel(x))) || approveBtns[0];
@@ -369,12 +373,12 @@ pub(super) const WEBVIEW_AUTO_APPROVE_WATCHER_JS: &str = r#"      if (!window.__
           return null;
         };
         window.__maamFindAuthPrompt = () => {
-          const target = findApprovalTarget();
+          const target = findApprovalTarget(false);
           return target ? target.text.slice(0, 140) : '';
         };
         window.__maamScanAutoApprove = () => {
           if (window.__maamAutoApprove !== true) return false;
-          const target = findApprovalTarget();
+          const target = findApprovalTarget(true);
           if (!target) return false;
           const now = Date.now();
           const last = clickedAt.get(target.button) || 0;
@@ -4535,6 +4539,40 @@ pub(super) fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> 
       const hintsContinuation = /(下一条|单独发|马上发|随后发|接着发|第一条|第二条|分两条|两条消息|一条到了)/.test(prevTail) || /(分两条|两条消息|第二条|单独发)/.test(job.promptText || '');
       if (prev && hintsContinuation && !candidateText.includes(prev) && !prev.includes(candidateText)) {
         job.lastText = prev + '\n\n' + candidateText;
+      } else if (prev) {
+        // DOM 快照缺首字/缩水不许覆盖上一轮完整抓取；上一轮
+        // 缺字、本轮完整时补头。无对齐关系才整段替换（新气泡）。
+        const compactJs = (t) => String(t || '').replace(/\s+/g, '');
+        const headSliceJs = (text, n) => {
+          let seen = 0;
+          for (let i = 0; i < text.length; i++) {
+            if (!/\s/.test(text[i])) { seen++; if (seen === n) return text.slice(0, i + 1); }
+          }
+          return text;
+        };
+        const restoreHeadJs = (complete, missing) => {
+          const cc = compactJs(complete), cm = compactJs(missing);
+          if (!cc || !cm || cm.startsWith(cc)) return '';
+          for (let h = 1; h <= Math.min(16, cc.length - 1); h++) {
+            const core = cc.slice(h);
+            let overlap = 0;
+            while (overlap < core.length && overlap < cm.length && core[overlap] === cm[overlap]) overlap++;
+            if (overlap >= 6 || overlap === core.length || overlap === cm.length) {
+              return headSliceJs(complete, h) + missing;
+            }
+          }
+          return '';
+        };
+        const cp = compactJs(prev), ccand = compactJs(candidateText);
+        if (ccand.includes(cp)) {
+          job.lastText = candidateText;
+        } else if (cp.includes(ccand)) {
+          job.lastText = prev;
+        } else {
+          job.lastText = restoreHeadJs(prev, candidateText)
+            || restoreHeadJs(candidateText, prev)
+            || candidateText;
+        }
       } else {
         job.lastText = candidateText;
       }

@@ -2743,6 +2743,28 @@ impl SessionManager {
         if let Some(g) = locked.store.group_chats.iter_mut().find(|g| g.id == group_id) {
           let mut mutated = false;
           for (rid, clean) in rest {
+            // 同 watcher：完整版回拉更新已有缺字气泡，不追加重复。
+            let existing_texts: Vec<String> = g.messages.iter()
+              .filter(|m| m.id == msg_id
+                || m.reply_to_id.as_deref() == Some(msg_id))
+              .map(|m| m.content.clone()).collect();
+            if let Some((idx, merged)) =
+              crate::reply_capture::head_restore_target(&existing_texts, &clean)
+            {
+              let target_id = g.messages.iter()
+                .filter(|m| m.id == msg_id
+                  || m.reply_to_id.as_deref() == Some(msg_id))
+                .nth(idx).map(|m| m.id.clone());
+              if let Some(target_id) = target_id {
+                if let Some(m) = g.messages.iter_mut().find(|m| m.id == target_id) {
+                  if m.content != merged {
+                    m.content = merged;
+                    mutated = true;
+                  }
+                }
+              }
+              continue;
+            }
             let suffix = rid.clone().unwrap_or_else(|| {
               use std::hash::{Hash, Hasher};
               let mut h = std::collections::hash_map::DefaultHasher::new();

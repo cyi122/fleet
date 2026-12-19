@@ -19,6 +19,14 @@ function localizeAccountAlias(alias: string | null | undefined): string {
 }
 import "./styles.css";
 import {
+  directViewingTarget,
+  groupControlsOpenOnEnter,
+  groupViewingTarget,
+  isViewingNotificationTarget,
+  resolveUsesNativeDirectStage,
+  type ViewingTarget,
+} from "./direct-mode";
+import {
   attachLiquidLens,
   animateModalMorphClose,
   animateModalMorphOpen,
@@ -1136,6 +1144,37 @@ function renderMessageMediaHtml(
 }
 
 let directTopicsOpen = false;
+
+// ---- 正在查看的对话（通知横幅抑制）----
+// 系统横幅由后端发出，后端靠 active_slot + window_focused 猜用户在看
+// 哪，移动端 Focused 事件不可靠（真机在 Muse 单聊内仍弹 Muse 横幅）。
+// 前端最清楚自己在看哪：把目标上报后端，后端据此抑制横幅；
+// 页面隐藏时上报 null，后端另有 90s 过期兜底。
+function computeViewingTarget(): ViewingTarget | null {
+  if (!snapshot || document.visibilityState !== "visible") return null;
+  if (modal.kind === "cue-auth") {
+    return directViewingTarget(modal.providerId ?? "cue", modal.uuid);
+  }
+  if (modal.kind !== "none") return null;
+  const isMobile = isMobilePlatform(snapshot.platform);
+  if (viewMode === "groups" && snapshot.activeGroupId) {
+    if (isMobile && mobileGroupListOpen) return null;
+    return groupViewingTarget(snapshot.activeGroupId);
+  }
+  if (!isMobile && viewMode === "provider" && snapshot.activeAccount) {
+    return directViewingTarget(snapshot.activeAccount.providerId, snapshot.activeAccount.uuid);
+  }
+  return null;
+}
+
+let lastReportedViewingTarget: ViewingTarget | null | undefined = undefined;
+function reportViewingTarget(force = false): void {
+  const target = computeViewingTarget();
+  if (!force && target === lastReportedViewingTarget) return;
+  lastReportedViewingTarget = target;
+  void invoke("report_viewing_target", { target }).catch(() => {});
+}
+
 let pendingScrollMessageId: string | null = null;
 let dashboardProviderFilter = "all";
 let dashboardStatusFilter: "all" | "alerts" | "available" = "all";
@@ -3036,8 +3075,11 @@ let desktopQuickMenuOpen = false;
 let desktopDrawerOpen = false;
 let groupTargetPopoverOpen = false;
 let workflowMoreOpen = false;
-let groupControlsOpen = true;
+let groupControlsOpen = false;
 let groupControlsGroupId = "";
+// 刚建好的群 id：只在首次建群进入时把控制面板弹出来，
+// 之后默认收起、手动打开（见 groupControlsOpenOnEnter）。
+let justCreatedGroupId: string | null = null;
 // 消息列表始终手动顺序：长按拖动排定，不随新消息跳动（固定/最近切换已移除）。
 type DesktopChatSortMode = "manual" | "recent";
 function loadDesktopChatOrder(): string[] {
@@ -5324,9 +5366,9 @@ function renderDesktopStageArea(
         (activeAcc.authState === "authenticated" || Boolean(activeAcc.lightweightChat)));
     const modeHtml = supportsLightweight
       ? `
-        <div class="wx-mode-seg" role="group" aria-label="${tHtml("对话模式切换")}">
-          <button class="wx-mode-opt" data-provider-id="${escapeHtml(activeAcc.providerId)}" data-toggle-lightweight-uuid="${escapeHtml(activeAcc.uuid)}" data-lightweight-enabled="0" title="${tHtml("切换到轻量原生协议对话")}" type="button">${tHtml("⚡ 协议")}</button>
-          <span class="wx-mode-opt active">${tHtml("网页")}</span>
+        <div class="wx-mode-seg" role="group" aria-label="${tHtml("对话模式切换（当前：网页）")}">
+          <button class="wx-mode-opt" data-mode="proto" data-provider-id="${escapeHtml(activeAcc.providerId)}" data-toggle-lightweight-uuid="${escapeHtml(activeAcc.uuid)}" data-lightweight-enabled="0" title="${tHtml("切换到轻量原生协议对话")}" type="button">${tHtml("⚡ 协议")}</button>
+          <span class="wx-mode-opt active" data-mode="web" aria-current="true">${tHtml("网页")}</span>
         </div>
       `
       : `<span class="wx-stage-mode-pill webview">${tHtml("网页隔离")}</span>`;
@@ -5338,7 +5380,6 @@ function renderDesktopStageArea(
             <span class="wx-hdr-presence ${presence.state}" title="${escapeHtml(presence.label)}"></span>
             <span class="wx-stage-title">${escapeHtml(localizeAccountAlias(activeAcc.alias))}</span>
             <span class="wx-brand-tag">${escapeHtml(localizeProviderShortName(prov))}</span>
-            ${modeHtml}
             ${
               presence.state === "limited"
                 ? `<button class="wx-limit-switch-btn" data-smart-switch-provider="${escapeHtml(activeAcc.providerId)}" type="button" title="${tHtml("当前账号已达限额，点击智能切到有余量的账号")}">${tHtml("已限额{0} · 智能切号", presence.resetText ? ` · ${escapeHtml(presence.resetText)}` : "")}</button>`
@@ -5349,6 +5390,7 @@ function renderDesktopStageArea(
             ${routeLabel ? `<span class="wx-stage-route-pill">${escapeHtml(routeLabel)}</span>` : ""}
           </div>
           <div class="wx-stage-actions">
+            ${modeHtml}
             ${
               presence.state === "offline"
                 ? `<button class="wx-hdr-btn icon-only danger" data-provider-id="${escapeHtml(activeAcc.providerId)}" data-remove-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="${tHtml("移除该账号")}">${ICON_TRASH}</button>`
@@ -7738,7 +7780,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         <span class="setting-label">${isMobile ? t("自动审批权限请求（协议模式）") : t("自动审批权限请求（前台与后台保活账号）")}</span>
         <input id="modal-auto-approve-checkbox" class="setting-checkbox" type="checkbox" ${modal.autoApprove ? "checked" : ""} ${saving ? "disabled" : ""} />
       </label>
-      <div class="modal-hint">${isMobile ? t("开启后，单聊/群聊协议模式的工具授权请求将自动允许，并跳过删除/退出/支付等高危操作。") : t("开启后，单聊/群聊协议模式与保活网页的工具授权请求将自动允许，并跳过删除/退出/支付等高危操作。")}</div>
+      <div class="modal-hint">${isMobile ? t("默认开启。单聊/群聊协议模式的普通工具授权将自动允许；删除/付款/发消息/验证码等敏感操作仍会停下来等你确认。") : t("默认开启。单聊/群聊协议模式与保活网页的普通工具授权将自动允许；删除/付款/发消息/验证码等敏感操作仍会停下来等你确认。")}</div>
       <label class="setting-row" for="modal-protocol-transport-checkbox">
         <span class="setting-label">${tHtml("启用协议直连加速（Hark / Muse / Cue / 小豆，失败自动回退 WebView）")}</span>
         <input id="modal-protocol-transport-checkbox" class="setting-checkbox" type="checkbox" ${modal.enableProtocolTransport ? "checked" : ""} ${saving ? "disabled" : ""} />
@@ -10352,7 +10394,7 @@ function renderAccountRowHtml(
             <button class="action-icon-btn ${switching ? "spinning" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-reload-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("强制刷新页面")}" type="button" ${switching ? "disabled" : ""}>${ICON_REFRESH}</button>
           ` : ""}
           ${(acc.providerId === "hark" || acc.providerId === "muse") && (acc.authState === "authenticated" || acc.lightweightChat) ? `
-            <button class="action-icon-btn lightweight-toggle-btn ${acc.lightweightChat ? "active" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-toggle-lightweight-uuid="${escapeHtml(acc.uuid)}" data-lightweight-enabled="${acc.lightweightChat ? "1" : "0"}" title="${acc.lightweightChat ? t("当前为原生轻量单聊，点击切回网页端") : t("开启原生轻量单聊（省内存防遮挡）")}" aria-label="${tHtml("切换原生轻量单聊")}" type="button">${ICON_BOLT}</button>
+            <button class="action-icon-btn lightweight-toggle-btn ${usesNativeDirectStage(acc) ? "active" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-toggle-lightweight-uuid="${escapeHtml(acc.uuid)}" data-lightweight-enabled="${usesNativeDirectStage(acc) ? "1" : "0"}" title="${usesNativeDirectStage(acc) ? t("当前为协议单聊，点击切回网页端") : t("当前为网页单聊，点击切到协议单聊")}" aria-label="${tHtml("切换协议/网页单聊")}" type="button">${ICON_BOLT}</button>
           ` : ""}
           ${supportsCookieCopy ? `
             <button class="action-icon-btn copy-cookie-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-copy-cookie-uuid="${escapeHtml(acc.uuid)}" data-copy-label="${tHtml("复制 Cookie")}" aria-label="${tHtml("复制 Cookie")}" type="button">
@@ -11224,12 +11266,10 @@ function renderDesktopControlFloatingBar(): string {
 }
 
 function usesNativeDirectStage(acc: AccountRecord | undefined): boolean {
-  if (!acc) return false;
-  if (acc.providerId === "cue" || acc.providerId === "xiaodou") return true;
-  if (acc.providerId === "dot") return Boolean(acc.lightweightChat) || isMobilePlatform(snapshot?.platform);
-  if (acc.authState !== "authenticated") return false;
   const phoneReady = Boolean(snapshot?.phonePaired) && !snapshot?.settings.computerUse?.phoneControlOptOut;
-  return (acc.providerId === "hark" || acc.providerId === "muse") && (Boolean(acc.lightweightChat) || phoneReady);
+  // 用户显式选过的模式（acc.directModePref，后端持久化）优先于
+  // phoneReady 强制原生；判定逻辑与后端同口径，见 direct-mode.ts。
+  return resolveUsesNativeDirectStage(acc, phoneReady, isMobilePlatform(snapshot?.platform));
 }
 
 type DirectShellConfig = {
@@ -11668,7 +11708,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                   : msg.status === "streaming"
                     ? `<span class="group-status-pill streaming">${tHtml("输入中…")}</span>`
                     : msg.status === "waiting_approval"
-                      ? `<span class="group-status-pill warn">${tHtml("待授权确认")}</span>`
+                      ? `<span class="group-status-pill warn">${tHtml("待你确认 · 点下方按钮")}</span>`
                       : msg.status === "needs_auth"
                         ? `<span class="group-status-pill warn">${tHtml("需重新授权")}</span>`
                         : msg.status === "error"
@@ -11695,7 +11735,9 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                       ? `<div class="group-msg-pending"><span class="fleet-typing-dots" aria-hidden="true"><i></i><i></i><i></i></span>${tHtml("已建立连接，正在思考…")}</div>`
                       : msg.status === "streaming"
                         ? `<div class="group-msg-pending"><span class="fleet-typing-dots" aria-hidden="true"><i></i><i></i><i></i></span>${tHtml("正在输入回复内容…")}</div>`
-                        : "";
+                        : msg.status === "waiting_approval"
+                          ? `<div class="group-msg-pending">${tHtml("等待你的授权确认，请点下方按钮…")}</div>`
+                          : "";
               const approvalHtml =
                 msg.status === "waiting_approval" && msg.pendingApproval
                   ? `<div class="direct-approval-card">
@@ -11771,9 +11813,13 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
   const archivedTopics: DirectChatTopic[] = directChat?.archivedTopics ?? [];
   const hasTopics = archivedTopics.length > 0;
   const activeTopicTitle = directChat?.activeTopicTitle?.trim() || t("当前对话");
+  // 话题列表必须渲染在顶栏操作行之外（见下方 return 处）：移动端
+  // 操作行是横向滚动容器（overflow-x:auto），绝对定位的弹层放在
+  // 里面会被裁到行高以内，真机上点「话题(n)」看不到列表、切不了。
   const topicsPopoverHtml =
     directTopicsOpen && (hasTopics || allMessages.length > 0)
       ? `
+        <button class="direct-topics-backdrop" data-close-direct-topics="1" type="button" aria-label="${tHtml("关闭历史话题")}"></button>
         <div class="direct-topics-popover" role="menu">
           <div class="direct-topics-head">
             <span>${tHtml("历史话题 ({0})", archivedTopics.length)}</span>
@@ -11811,13 +11857,14 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
           ${renderDesktopPaneToggleGroup()}
           ${cfg.presenceDotHtml ?? ""}
           <span class="cue-direct-name">${escapeHtml(cfg.displayName)}</span>
-          ${cfg.modeSegHtml ?? cfg.badgeHtml}
+          ${cfg.modeSegHtml ? "" : cfg.badgeHtml}
           ${cfg.quotaPillHtml ?? ""}
         </div>
         <div class="group-header-actions cue-direct-actions">
+          ${cfg.modeSegHtml ?? ""}
           <button id="direct-search-toggle-btn" class="btn ${directSearchOpen ? "primary" : ""}" type="button" title="${tHtml("搜索当前对话")}">${ICON_SEARCH}</button>
           <button id="direct-export-md-btn" class="btn" type="button" title="${tHtml("导出为 Markdown")}" ${allMessages.length === 0 ? "disabled" : ""}>${ICON_EXPORT}</button>
-          ${hasTopics ? `<div class="direct-topics-wrap"><button id="direct-topics-toggle-btn" class="btn ${directTopicsOpen ? "primary" : ""}" type="button" title="${tHtml("切换历史话题")}">${ICON_HISTORY}<span>${tHtml("话题({0})", archivedTopics.length)}</span></button>${topicsPopoverHtml}</div>` : ""}
+          ${hasTopics ? `<button id="direct-topics-toggle-btn" class="btn ${directTopicsOpen ? "primary" : ""}" type="button" aria-haspopup="menu" aria-expanded="${directTopicsOpen}" title="${tHtml("切换历史话题")}">${ICON_HISTORY}<span>${tHtml("话题({0})", archivedTopics.length)}</span></button>` : ""}
           <button id="cue-direct-new-topic-btn" class="btn" type="button" ${!canNewTopic || cueStageBusy ? "disabled" : ""}>${tHtml("新对话")}</button>
           ${cfg.extraHeaderActionsHtml}
           ${cfg.logoutBtnHtml ?? ""}
@@ -11833,14 +11880,15 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
           <div class="cue-direct-title-col">
             <div class="cue-direct-title-row">
               <span class="cue-direct-name">${escapeHtml(cfg.displayName)}</span>
-              ${cfg.modeSegHtml ?? cfg.badgeHtml}
+              ${cfg.modeSegHtml ? "" : cfg.badgeHtml}
             </div>
             ${cfg.quotaPillHtml ? `<div class="cue-direct-sub">${cfg.quotaPillHtml}</div>` : cfg.subHtml ? `<div class="cue-direct-sub">${cfg.subHtml}</div>` : ""}
           </div>
         </div>
         <div class="group-header-actions cue-direct-actions wx-mob-hdr-ops">
+          ${cfg.modeSegHtml ?? ""}
           <button id="direct-search-toggle-btn" class="wx-hdr-btn icon-only ${directSearchOpen ? "active" : ""}" type="button" title="${tHtml("搜索当前对话")}">${ICON_SEARCH}</button>
-          ${hasTopics ? `<div class="direct-topics-wrap"><button id="direct-topics-toggle-btn" class="wx-hdr-btn ${directTopicsOpen ? "active" : ""}" type="button" title="${tHtml("历史话题")}">${tHtml("话题({0})", archivedTopics.length)}</button>${topicsPopoverHtml}</div>` : ""}
+          ${hasTopics ? `<button id="direct-topics-toggle-btn" class="wx-hdr-btn ${directTopicsOpen ? "active" : ""}" type="button" aria-haspopup="menu" aria-expanded="${directTopicsOpen}" title="${tHtml("历史话题")}">${tHtml("话题({0})", archivedTopics.length)}</button>` : ""}
           <button id="cue-direct-new-topic-btn" class="wx-hdr-btn" type="button" ${!canNewTopic || cueStageBusy ? "disabled" : ""}>${tHtml("新对话")}</button>
           ${cfg.extraHeaderActionsHtml}
           ${cfg.logoutBtnHtml ?? ""}
@@ -11853,6 +11901,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
   return `
     <${wrapTag} class="${wrapClass}" data-direct-provider="${escapeHtml(cfg.providerId)}" data-cue-uuid="${escapeHtml(cfg.uuid)}">
       ${headerHtml}
+      ${topicsPopoverHtml}
       ${cfg.cueAgentBarHtml ?? ""}
       ${
         directSearchOpen
@@ -12066,9 +12115,9 @@ function renderNativeDirectStageCard(
     const modeSegHtml = !canSwitchWebView
       ? `<span class="wx-stage-mode-pill proto" title="${tHtml("{0} 原生协议通道", isCue ? "Cue" : isDot ? "Dot" : t("小豆"))}">${tHtml("⚡ 原生协议")}</span>`
       : `
-        <div class="wx-mode-seg" role="group" aria-label="${tHtml("对话模式切换")}">
-          <span class="wx-mode-opt active">${tHtml("⚡ 协议")}</span>
-          <button id="direct-switch-webview-btn" class="wx-mode-opt" type="button" title="${tHtml("切换为网页隔离模式")}" ${cueStageBusy ? "disabled" : ""}>${tHtml("网页")}</button>
+        <div class="wx-mode-seg" role="group" aria-label="${tHtml("对话模式切换（当前：协议）")}">
+          <span class="wx-mode-opt active" data-mode="proto" aria-current="true">${tHtml("⚡ 协议")}</span>
+          <button id="direct-switch-webview-btn" class="wx-mode-opt" data-mode="web" type="button" title="${tHtml("切换为网页隔离模式")}" ${cueStageBusy ? "disabled" : ""}>${tHtml("网页")}</button>
         </div>
       `;
     const quotaPillHtml =
@@ -13351,7 +13400,7 @@ function renderGroupMessagesHtml(
                   : msg.status === "streaming"
                     ? `<span class="group-status-pill streaming">${waitingDispatch ? tHtml("等待派单") : tHtml("输入中…")}</span>`
                     : msg.status === "waiting_approval"
-                      ? `<span class="group-status-pill warn">${tHtml("待交互确认")}</span>`
+                      ? `<span class="group-status-pill warn">${tHtml("待你确认 · 点下方按钮")}</span>`
                       : msg.status === "needs_auth"
                         ? `<span class="group-status-pill warn">${tHtml("需重新登录")}</span>`
                         : msg.status === "error"
@@ -13385,7 +13434,9 @@ function renderGroupMessagesHtml(
                       ? `<div class="group-msg-pending"><span class="fleet-typing-dots" aria-hidden="true"><i></i><i></i><i></i></span>${tHtml("已收到问题，正在组织思路…")}</div>`
                       : msg.status === "streaming"
                         ? `<div class="group-msg-pending"><span class="fleet-typing-dots" aria-hidden="true"><i></i><i></i><i></i></span>${tHtml("正在输入回复内容…")}</div>`
-                        : "";
+                        : msg.status === "waiting_approval"
+                          ? `<div class="group-msg-pending">${tHtml("等待你的授权确认，请点下方按钮…")}</div>`
+                          : "";
 
             // 一行收纳：非指挥官成员默认只露一行纯文本预览，流式/发送中/
             // 排队同样收纳（手动展开才看全文）；错误/待授权/需登录、带媒体
@@ -13974,7 +14025,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
           }
           `
             : `
-        ${(() => { if (groupControlsGroupId !== activeGroup.id) { groupControlsGroupId = activeGroup.id; groupControlsOpen = true; } return ""; })()}
+        ${(() => { if (groupControlsGroupId !== activeGroup.id) { groupControlsGroupId = activeGroup.id; groupControlsOpen = groupControlsOpenOnEnter(activeGroup.id, justCreatedGroupId); if (groupControlsOpen) justCreatedGroupId = null; } return ""; })()}
         <button id="group-controls-toggle-btn" class="group-controls-toggle ${groupControlsOpen ? "is-open" : ""}" type="button" aria-expanded="${groupControlsOpen}" title="${tHtml(groupControlsOpen ? "收起选项" : "展开选项")}"><span class="group-controls-chevron"></span></button>
         <div class="group-controls-wrap ${groupControlsOpen ? "is-open" : "is-closed"}" ${groupControlsOpen ? "" : "inert aria-hidden=\"true\""}>
         <div class="group-workflow-bar">
@@ -14114,6 +14165,7 @@ let preservedIdsMerged = false;
 function render(): void {
   const root = document.querySelector<HTMLElement>("#app");
   if (!root || !snapshot) return;
+  reportViewingTarget();
   // 点进/切换到正在看的会话立刻清未读（群聊、移动端 cue-auth 单聊 modal、
   // 桌面单聊都在 clearUnreadForActiveSelection 里判定；停在列表时不清）。
   clearUnreadForActiveSelection(snapshot);
@@ -19849,6 +19901,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       directTopicsOpen = false;
       rerenderPreservingScroll();
     });
+    document.querySelector("[data-close-direct-topics]")?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      directTopicsOpen = false;
+      rerenderPreservingScroll();
+    });
     document.querySelectorAll<HTMLElement>("[data-switch-topic-id]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const topicId = btn.dataset.switchTopicId;
@@ -22435,6 +22492,16 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             name: currentModal.nameDraft.trim(),
             members: currentModal.selectedMembers,
           });
+          if (saved) {
+            // 首次建群：进入新群时弹一次控制面板，之后默认收起。
+            // callCommand 已渲染过一次，重置 groupControlsGroupId
+            // 让关弹窗后的渲染重新判定展开状态。
+            justCreatedGroupId = snapshot?.activeGroupId ?? null;
+            groupControlsGroupId = "";
+            if (isMobilePlatform(state.platform)) {
+              mobileGroupListOpen = false;
+            }
+          }
         }
       } finally {
         currentModal.saving = false;
@@ -23658,29 +23725,17 @@ async function bootstrap(): Promise<void> {
 
   await listen<AiReplyNotificationPayload>("ai-reply-notify", (event) => {
     const p = event.payload;
-    // 以 Rust 跟踪的窗口前后台为准：移动端切后台后 document.hasFocus() 可能仍为 true。
-    const isFocused = typeof p.windowFocused === "boolean" ? p.windowFocused : document.hasFocus();
-    const viewingSameGroup = Boolean(
-      snapshot &&
-        p.kind === "group" &&
-        p.groupId &&
-        viewMode === "groups" &&
-        snapshot.activeGroupId === p.groupId &&
-        (!isMobilePlatform(snapshot.platform) || !mobileGroupListOpen)
-    );
-    const viewingSameDirect = Boolean(
-      snapshot &&
-        p.kind === "direct" &&
-        p.providerId &&
-        p.accountUuid &&
-        viewMode === "provider" &&
-        snapshot.activeAccount?.providerId === p.providerId &&
-        snapshot.activeAccount?.uuid === p.accountUuid &&
-        (!isMobilePlatform(snapshot.platform) ||
-          (modal.kind === "cue-auth" &&
-            modal.providerId === p.providerId &&
-            modal.uuid === p.accountUuid))
-    );
+    // 正在看哪个对话以 computeViewingTarget 为准（与上报后端抑制横幅
+    // 同一口径）。旧判定要求 viewMode==="provider"，移动端从列表进
+    // 单聊 modal 时 viewMode 可能还停在 groups，导致正在看也弹/响。
+    const viewing = computeViewingTarget();
+    const viewingSame = isViewingNotificationTarget(viewing, p);
+    const viewingSameGroup = viewingSame && p.kind === "group";
+    const viewingSameDirect =
+      (viewingSame && p.kind === "direct") ||
+      (p.kind === "alert" &&
+        Boolean(p.providerId && p.accountUuid) &&
+        viewing === directViewingTarget(p.providerId!, p.accountUuid!));
     if (p.kind !== "test") {
       // 正在看的会话来新消息不加未读，不依赖窗口焦点（移动端 windowFocused
       // 可能误报 false，导致看完返回列表仍冒红角标）。
@@ -23700,7 +23755,9 @@ async function bootstrap(): Promise<void> {
         }
       }
     }
-    if (p.kind !== "test" && p.onlyWhenBackground && isFocused && (viewingSameGroup || viewingSameDirect)) {
+    // 正在看的对话来新消息不响铃（横幅由后端按上报的查看目标抑制），
+    // 不再以 onlyWhenBackground/windowFocused 为前提。
+    if (p.kind !== "test" && viewingSame) {
       return;
     }
     if (p.playSound) {
@@ -24123,6 +24180,8 @@ async function bootstrap(): Promise<void> {
     void maybeAutoCheckForUpdates();
   });
   document.addEventListener("visibilitychange", () => {
+    // 切后台立刻上报「没在看」，后端恢复横幅；回前台重新上报当前对话。
+    reportViewingTarget(true);
     if (document.visibilityState === "visible") {
       if (clearUnreadForActiveSelection(snapshot)) {
         rerenderPreservingScroll();
@@ -24131,6 +24190,12 @@ async function bootstrap(): Promise<void> {
       void maybeAutoCheckForUpdates();
     }
   });
+  // 后端查看目标 90s 过期兜底，前台静止时靠心跳续报。
+  window.setInterval(() => {
+    if (document.visibilityState === "visible" && computeViewingTarget()) {
+      reportViewingTarget(true);
+    }
+  }, 30_000);
 }
 
 let imQrPollSeq = 0;

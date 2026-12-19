@@ -528,6 +528,49 @@ pub const NET_HOOK_INIT_JS: &str = r#"(() => {
       return '';
     };
 
+    // 快照/累计文本与已累积文本合并：缺首字快照不许覆盖完整
+    // 累积，累计文本误入 delta 通道不追加成重复（与 Rust 通用
+    // 核 reply_capture 同口径的 JS 版，网页成员共用）。
+    const compactText = (t) => String(t || '').replace(/\s+/g, '');
+    const headSlice = (text, n) => {
+      let seen = 0;
+      for (let i = 0; i < text.length; i++) {
+        if (!/\s/.test(text[i])) { seen++; if (seen === n) return text.slice(0, i + 1); }
+      }
+      return text;
+    };
+    const restoreHeadJs = (complete, missing) => {
+      const cc = compactText(complete), cm = compactText(missing);
+      if (!cc || !cm || cm.startsWith(cc)) return '';
+      for (let h = 1; h <= Math.min(16, cc.length - 1); h++) {
+        const core = cc.slice(h);
+        let overlap = 0;
+        while (overlap < core.length && overlap < cm.length && core[overlap] === cm[overlap]) overlap++;
+        if (overlap >= 6 || overlap === core.length || overlap === cm.length) {
+          return headSlice(complete, h) + missing;
+        }
+      }
+      return '';
+    };
+    const mergeSnapshotText = (existing, snapshot) => {
+      if (!snapshot) return existing || '';
+      if (!existing) return snapshot;
+      const ce = compactText(existing), cs = compactText(snapshot);
+      if (cs.includes(ce)) return snapshot;
+      if (ce.includes(cs)) return existing;
+      return restoreHeadJs(existing, snapshot) || restoreHeadJs(snapshot, existing) || snapshot;
+    };
+    const applyPiece = (current, piece) => {
+      if (!piece) return current || '';
+      if (piece.startsWith('\x00REPLACE:')) return mergeSnapshotText(current, piece.slice(9));
+      const cc = compactText(current), cp = compactText(piece);
+      if (cc.length >= 4 && cp.length > cc.length && cp.startsWith(cc)) {
+        return mergeSnapshotText(current, piece);
+      }
+      if (cp.length >= 8 && cc.startsWith(cp)) return current;
+      return (current || '') + piece;
+    };
+
     const consumeStream = async (resp, entry) => {
       let reader = null;
       let hitLimit = false;
@@ -572,23 +615,21 @@ pub const NET_HOOK_INIT_JS: &str = r#"(() => {
               try {
                 const parsed = JSON.parse(payload);
                 const piece = pickTextFromJson(parsed);
-                if (piece.startsWith('\x00REPLACE:')) {
-                  entry.text = piece.slice(9);
-                } else if (piece) {
-                  entry.text += piece;
-                }
+                if (piece) entry.text = applyPiece(entry.text, piece);
               } catch (_) {}
             }
           }
         }
-        if (!entry.text && buf.trim()) {
+        // 最后一行无换行也要解析（尾帧常是最后一片文本），
+        // 不只在 entry.text 为空时才处理。
+        if (buf.trim()) {
           try {
-            const parsed = JSON.parse(buf.trim());
-            const piece = pickTextFromJson(parsed);
-            if (piece.startsWith('\x00REPLACE:')) {
-              entry.text = piece.slice(9);
-            } else if (piece) {
-              entry.text = piece;
+            let rawBuf = buf.trim();
+            if (rawBuf.startsWith('data:')) rawBuf = rawBuf.slice(5).trim();
+            if (rawBuf && rawBuf !== '[DONE]') {
+              const parsed = JSON.parse(rawBuf);
+              const piece = pickTextFromJson(parsed);
+              if (piece) entry.text = applyPiece(entry.text, piece);
             }
           } catch (_) {}
         }
@@ -672,8 +713,7 @@ pub const NET_HOOK_INIT_JS: &str = r#"(() => {
                       const d = JSON.parse(sliced);
                       if (d && typeof d === 'object') {
                         const piece = pickTextFromJson(d);
-                        if (piece.startsWith('\x00REPLACE:')) entry.text = piece.slice(9);
-                        else if (piece) entry.text += piece;
+                        if (piece) entry.text = applyPiece(entry.text, piece);
                         if (isApiJson) {
                           const hasErr = Boolean(d.error || d.errors || d.code || d.ok === false || d.authenticated === false);
                           if (hasErr || url.includes('/api/session') || url.includes('/api/auth/')) {
@@ -749,8 +789,7 @@ pub const NET_HOOK_INIT_JS: &str = r#"(() => {
                 try {
                   const parsed = JSON.parse(raw);
                   const piece = pickTextFromJson(parsed);
-                  if (piece.startsWith('\x00REPLACE:')) state.esText = piece.slice(9);
-                  else if (piece) state.esText += piece;
+                  if (piece) state.esText = applyPiece(state.esText, piece);
                 } catch (_) {}
               });
             }
@@ -786,8 +825,7 @@ pub const NET_HOOK_INIT_JS: &str = r#"(() => {
                   try {
                     const parsed = JSON.parse(ev.data);
                     const piece = pickTextFromJson(parsed);
-                    if (piece.startsWith('\x00REPLACE:')) state.wsText = piece.slice(9);
-                    else if (piece && piece.length <= 32000) state.wsText += piece;
+                    if (piece && piece.length <= 32000) state.wsText = applyPiece(state.wsText, piece);
                   } catch (_) {}
                 }
               });

@@ -651,6 +651,12 @@ impl SessionManager {
           }
           if incoming.lightweight_chat && !existing.provider_id.is_dot() {
             existing.lightweight_chat = true;
+            if existing.direct_mode_pref.is_none() {
+              existing.direct_mode_pref = Some("proto".to_string());
+            }
+          }
+          if existing.direct_mode_pref.is_none() && incoming.direct_mode_pref.is_some() {
+            existing.direct_mode_pref = incoming.direct_mode_pref.clone();
           }
           if !incoming.cue_agents.is_empty() {
             for inc_agent in incoming.cue_agents {

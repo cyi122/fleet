@@ -2813,6 +2813,11 @@ impl SessionManager {
       locked.store.settings.minimize_to_tray = minimize_to_tray;
       locked.store.settings.global_shortcut = shortcut;
       locked.store.settings.auto_approve = next_auto_approve;
+      if auto_approve.is_some() {
+        // 用户在设置里明确选过（含关掉）：打标记，一次性
+        // 「默认开」迁移之后不再覆盖他的选择。
+        locked.store.settings.auto_approve_default_on_applied = true;
+      }
       locked.store.settings.isolate_same_proxy_keep_alive = next_isolate;
       locked.store.settings.max_warm_desktop_views = next_max_warm;
       locked.store.settings.idle_reclaim_mins = next_idle_reclaim;

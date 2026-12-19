@@ -836,9 +836,12 @@ pub struct CueSendResult {
 }
 
 fn extract_event_content(ev: &serde_json::Map<String, Value>) -> String {
+  // content 与 contents 是同一气泡双表示：都收集走通用合并，
+  // 不许先到先得拿到缺首字版。
+  let mut candidates: Vec<String> = Vec::new();
   let raw = ev.get("content").and_then(|v| v.as_str()).unwrap_or("");
-  if !raw.is_empty() {
-    return raw.to_string();
+  if !raw.trim().is_empty() {
+    candidates.push(raw.to_string());
   }
   if let Some(arr) = ev.get("contents").and_then(|v| v.as_array()) {
     let mut parts = Vec::new();
@@ -854,10 +857,11 @@ fn extract_event_content(ev: &serde_json::Map<String, Value>) -> String {
       }
     }
     if !parts.is_empty() {
-      return parts.join("\n");
+      candidates.push(parts.join("\n"));
     }
   }
-  String::new()
+  let refs: Vec<&str> = candidates.iter().map(|c| c.as_str()).collect();
+  crate::reply_capture::merge_complete_reply(&refs)
 }
 
 fn extract_event_attachments(
@@ -970,7 +974,8 @@ impl CueStreamAccumulator {
         if !self.streams.contains_key(&target_id) {
           self.active_order.push(target_id.clone());
         }
-        self.streams.entry(target_id).or_default().push_str(chunk);
+        let entry = self.streams.entry(target_id).or_default();
+        *entry = crate::reply_capture::apply_delta_chunk(entry, chunk);
         true
       }
       "chat" => {
@@ -1021,8 +1026,10 @@ impl CueStreamAccumulator {
             self.active_order.push(msg_id.clone());
           }
           let entry = self.streams.entry(msg_id).or_default();
-          if content != entry.as_str() {
-            *entry = content;
+          // chat 快照缺首字不许覆盖 delta 累积的完整版。
+          let merged = crate::reply_capture::apply_snapshot(entry, &content);
+          if merged != entry.as_str() {
+            *entry = merged;
             changed = true;
           }
         }
@@ -2211,5 +2218,25 @@ mod tests {
       classify_cue_attachment_kind("https://cdn.example.com/clip.mp4", Some("video/mp4"), Some("clip.mp4")),
       "video"
     );
+  }
+
+  #[test]
+  fn first_char_survives_chat_snapshot_after_delta() {
+    let mut acc = CueStreamAccumulator::default();
+    let delta = serde_json::json!({
+      "type": "event", "sessionId": "s1",
+      "event": { "type": "chatDelta", "id": "d1", "targetEventId": "m1",
+        "sender": "assistant", "delta": { "content": "正在截取" } }
+    });
+    assert!(acc.push_frame(&delta, "s1"));
+    // chat 快照缺首字带长尾：不覆盖 delta 累积完整版。
+    let chat = serde_json::json!({
+      "type": "event", "sessionId": "s1",
+      "event": { "type": "chat", "id": "m1", "sender": "assistant",
+        "content": "在截取当前手机屏幕。",
+        "contents": [{ "value": "正在截取当前手机屏幕。" }] }
+    });
+    acc.push_frame(&chat, "s1");
+    assert_eq!(acc.combined_text(), "正在截取当前手机屏幕。");
   }
 }

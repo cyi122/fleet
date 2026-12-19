@@ -257,6 +257,29 @@ impl SessionManager {
             }
           }
           for (rid, clean) in cleaned {
+            // 回拉气泡是已有气泡的完整版（已有缺首字）：更新已有
+            // 气泡补头，不把完整版作为新气泡追加在缺字版下面。
+            let existing_texts: Vec<String> = g.messages.iter()
+              .filter(|m| m.id == initial_msg_id
+                || m.reply_to_id.as_deref() == Some(initial_msg_id.as_str()))
+              .map(|m| m.content.clone()).collect();
+            if let Some((idx, merged)) =
+              crate::reply_capture::head_restore_target(&existing_texts, &clean)
+            {
+              let target_id = g.messages.iter()
+                .filter(|m| m.id == initial_msg_id
+                  || m.reply_to_id.as_deref() == Some(initial_msg_id.as_str()))
+                .nth(idx).map(|m| m.id.clone());
+              if let Some(target_id) = target_id {
+                if let Some(m) = g.messages.iter_mut().find(|m| m.id == target_id) {
+                  if m.content != merged {
+                    m.content = merged;
+                    mutated = true;
+                  }
+                }
+              }
+              continue;
+            }
             let suffix = rid.clone().unwrap_or_else(|| {
               use std::hash::{Hash, Hasher};
               let mut h = std::collections::hash_map::DefaultHasher::new();

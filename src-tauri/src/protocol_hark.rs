@@ -713,10 +713,13 @@ fn apply_hark_frame_val_with_ctx(
                 .or_else(|| fields.get("message"))
                 .and_then(|v| v.as_str())
               {
-                existing.content = c.to_string();
+                // 快照缺首字不许覆盖 delta 累积的完整版。
+                existing.content =
+                  crate::reply_capture::apply_snapshot(&existing.content, c);
               }
               if let Some(delta) = fields.get("delta").and_then(|v| v.as_str()) {
-                existing.content.push_str(delta);
+                existing.content =
+                  crate::reply_capture::apply_delta_chunk(&existing.content, delta);
               }
               if let Some(s) = fields.get("isStreaming").and_then(|v| v.as_bool()) {
                 existing.is_streaming = s;
@@ -840,6 +843,14 @@ fn upsert_hark_msg_with_ctx(
     .cloned()
     .unwrap_or_default();
   let pending_approval = extract_hark_pending_approval(m, cid, ignored_request_ids);
+  // snapshot/entry_add 整条覆盖时同样不许把已累积完整版换成
+  // 缺首字版（同 id 先 delta 后 snapshot 是常见顺序）。
+  let content = match messages.get(id) {
+    Some(prev) if !prev.content.trim().is_empty() => {
+      crate::reply_capture::apply_snapshot(&prev.content, &content)
+    }
+    _ => content,
+  };
   messages.insert(
     id.to_string(),
     HarkMsgState {
@@ -1851,11 +1862,24 @@ fn evaluate_hark_poll_state_inner(
         .filter(|m| m.id != best.id && !m.content.trim().is_empty())
         .map(|m| (Some(m.id.clone()), m.content.clone()))
         .collect();
+      // 其他条目若是主气泡的完整版（主气泡缺首字），先补主气泡
+      // 的头而不是把完整版作为第二气泡追加。
+      let mut main_text = best.content.clone();
+      let mut rest_others: Vec<(Option<String>, String)> = Vec::new();
+      for (oid, text) in others {
+        match crate::reply_capture::head_restore_target(
+          std::slice::from_ref(&main_text),
+          &text,
+        ) {
+          Some((_, merged)) => main_text = merged,
+          None => rest_others.push((oid, text)),
+        }
+      }
       let extra = crate::reply_capture::followup_new_bubbles(
-        &[best.content.clone()],
-        &others,
+        &[main_text.clone()],
+        &rest_others,
       );
-      let mut full = best.content.clone();
+      let mut full = main_text;
       for (_, text) in extra {
         if !full.trim().is_empty() {
           full.push_str("\n\n");
@@ -2489,5 +2513,40 @@ mod tests {
       }
       _ => panic!("expected Complete for attachment-only message"),
     }
+  }
+
+  #[test]
+  fn first_char_survives_snapshot_after_delta() {
+    let mut map = HashMap::new();
+    let snap = serde_json::json!({
+      "type": "snapshot",
+      "data": { "messages": [{
+        "id": "m1", "role": "assistant", "content": "正在截取",
+        "isStreaming": true, "jobStatus": "running"
+      }]}
+    }).to_string();
+    apply_hark_frame(&snap, &mut map);
+    // 后到 snapshot 缺首字带长尾：不覆盖完整累积。
+    let snap2 = serde_json::json!({
+      "type": "snapshot",
+      "data": { "messages": [{
+        "id": "m1", "role": "assistant", "content": "在截取当前手机屏幕。",
+        "isStreaming": false, "jobStatus": "completed"
+      }]}
+    }).to_string();
+    apply_hark_frame(&snap2, &mut map);
+    assert_eq!(map.get("m1").unwrap().content, "正在截取当前手机屏幕。");
+    // message_update content 快照同理。
+    let patch = serde_json::json!({
+      "type": "patches",
+      "data": [{ "op": "message_update", "id": "m1",
+        "fields": { "content": "在截取当前手机屏幕，请稍等。" } }]
+    }).to_string();
+    apply_hark_frame(&patch, &mut map);
+    assert!(
+      map.get("m1").unwrap().content.starts_with("正在截取"),
+      "{}",
+      map.get("m1").unwrap().content
+    );
   }
 }

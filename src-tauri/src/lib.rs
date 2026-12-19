@@ -1056,6 +1056,15 @@ async fn dismiss_notice(mgr: State<'_, Arc<SessionManager>>) -> Result<ManagerSn
 }
 
 #[tauri::command]
+async fn report_viewing_target(
+  mgr: State<'_, Arc<SessionManager>>,
+  target: Option<String>,
+) -> Result<(), String> {
+  mgr.report_viewing_target(target);
+  Ok(())
+}
+
+#[tauri::command]
 async fn trigger_quota_sync(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -3193,6 +3202,7 @@ pub fn run() {
       open_official_site,
       resolve_uuid_conflict,
       dismiss_notice,
+      report_viewing_target,
       trigger_quota_sync,
       update_app_settings,
       test_reply_notification,

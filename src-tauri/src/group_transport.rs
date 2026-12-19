@@ -299,28 +299,59 @@ pub fn extract_openai_content_text(content: &Value) -> Option<String> {
   (!out.is_empty()).then_some(out)
 }
 
-pub fn extract_openai_sse_delta(line: &str) -> Option<String> {
-  let trimmed = line.trim();
+/// SSE 一帧的文本形态：delta 是增量分片，message 是整条快照。
+/// 两者不分型一律 append 时，快照帧会把全文重复追加、缺首字
+/// 快照还会污染已累积完整版。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenAiSsePiece {
+  Delta(String),
+  Snapshot(String),
+}
+
+pub fn extract_openai_sse_piece(line: &str) -> Option<OpenAiSsePiece> {
+  let trimmed = line.trim().trim_start_matches('\u{feff}');
   let payload = trimmed.strip_prefix("data:")?.trim();
   if payload.is_empty() || payload == "[DONE]" {
     return None;
   }
   let parsed: Value = serde_json::from_str(payload).ok()?;
   let choice = parsed.get("choices")?.get(0)?;
-  for key in ["delta", "message"] {
-    if let Some(text) = choice
-      .get(key)
-      .and_then(|d| d.get("content"))
-      .and_then(extract_openai_content_text)
-    {
-      return Some(text);
-    }
+  // delta 与 message 同帧双表示时合并选完整者，不先到先得。
+  let delta_text = choice
+    .get("delta")
+    .and_then(|d| d.get("content"))
+    .and_then(extract_openai_content_text);
+  let message_text = choice
+    .get("message")
+    .and_then(|d| d.get("content"))
+    .and_then(extract_openai_content_text);
+  match (delta_text, message_text) {
+    (Some(d), Some(m)) => Some(OpenAiSsePiece::Snapshot(
+      crate::reply_capture::merge_complete_reply(&[&d, &m]),
+    )),
+    (Some(d), None) => Some(OpenAiSsePiece::Delta(d)),
+    (None, Some(m)) => Some(OpenAiSsePiece::Snapshot(m)),
+    (None, None) => choice
+      .get("text")
+      .and_then(|v| v.as_str())
+      .filter(|t| !t.is_empty())
+      .map(|t| OpenAiSsePiece::Delta(t.to_string())),
   }
-  choice
-    .get("text")
-    .and_then(|v| v.as_str())
-    .filter(|t| !t.is_empty())
-    .map(str::to_string)
+}
+
+pub fn extract_openai_sse_delta(line: &str) -> Option<String> {
+  match extract_openai_sse_piece(line)? {
+    OpenAiSsePiece::Delta(t) | OpenAiSsePiece::Snapshot(t) => Some(t),
+  }
+}
+
+/// 把一帧套到已累积文本：delta 追加（带累计快照误入防护），
+/// message 快照合并补头不覆盖。
+pub fn apply_openai_sse_piece(accumulated: &str, piece: &OpenAiSsePiece) -> String {
+  match piece {
+    OpenAiSsePiece::Delta(t) => crate::reply_capture::apply_delta_chunk(accumulated, t),
+    OpenAiSsePiece::Snapshot(t) => crate::reply_capture::apply_snapshot(accumulated, t),
+  }
 }
 
 #[cfg_attr(not(desktop), allow(dead_code))]
@@ -719,8 +750,8 @@ where
     while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
       let line_bytes: Vec<u8> = line_buf.drain(..=pos).collect();
       let line = String::from_utf8_lossy(&line_bytes);
-      if let Some(delta) = extract_openai_sse_delta(&line) {
-        accumulated.push_str(&delta);
+      if let Some(piece) = extract_openai_sse_piece(&line) {
+        accumulated = apply_openai_sse_piece(&accumulated, &piece);
       }
     }
     if !accumulated.is_empty() && last_emit.elapsed() >= Duration::from_millis(180) {
@@ -731,8 +762,8 @@ where
 
   if !line_buf.is_empty() {
     let line = String::from_utf8_lossy(&line_buf);
-    if let Some(delta) = extract_openai_sse_delta(&line) {
-      accumulated.push_str(&delta);
+    if let Some(piece) = extract_openai_sse_piece(&line) {
+      accumulated = apply_openai_sse_piece(&accumulated, &piece);
     }
   }
 
@@ -1926,5 +1957,30 @@ mod tests {
     );
     assert!(messages[3]["content"].is_array());
     assert!(messages[4]["content"].is_array());
+  }
+
+  #[test]
+  fn api_stream_snapshot_frame_never_loses_first_char() {
+    // delta 累积完整后 message 快照缺首字：合并补头不重复追加。
+    let mut acc = String::new();
+    for line in [
+      r#"data: {"choices":[{"delta":{"content":"正"}}]}"#,
+      r#"data: {"choices":[{"delta":{"content":"在截取"}}]}"#,
+      r#"data: {"choices":[{"message":{"content":"在截取当前手机屏幕。"}}]}"#,
+    ] {
+      let piece = super::extract_openai_sse_piece(line).unwrap();
+      acc = super::apply_openai_sse_piece(&acc, &piece);
+    }
+    assert_eq!(acc, "正在截取当前手机屏幕。");
+    // 累计型 delta（部分厂商）不追加成重复。
+    let mut acc2 = String::new();
+    for line in [
+      r#"data: {"choices":[{"delta":{"content":"正在截取"}}]}"#,
+      r#"data: {"choices":[{"delta":{"content":"正在截取当前屏幕。"}}]}"#,
+    ] {
+      let piece = super::extract_openai_sse_piece(line).unwrap();
+      acc2 = super::apply_openai_sse_piece(&acc2, &piece);
+    }
+    assert_eq!(acc2, "正在截取当前屏幕。");
   }
 }

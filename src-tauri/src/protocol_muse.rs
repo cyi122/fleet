@@ -1140,7 +1140,7 @@ struct MuseNoiseConn {
   recv_nonce: u64,
   assemblies: HashMap<u64, HashMap<usize, Vec<u8>>>,
   next_stream_id: u64,
-  sub_line_buf: String,
+  sub_line_buf: Vec<u8>,
   queued_sub_lines: VecDeque<String>,
   ended_stream_ids: HashSet<u64>,
 }
@@ -1285,18 +1285,22 @@ impl MuseNoiseConn {
     if bytes.is_empty() {
       return;
     }
-    self.sub_line_buf.push_str(&String::from_utf8_lossy(bytes));
-    while let Some(pos) = self.sub_line_buf.find('\n') {
-      let line: String = self.sub_line_buf.drain(..=pos).collect();
+    // 按字节缓冲、整行才解码：多字节字符被 chunk 切开时
+    // from_utf8_lossy 会把首字打成替换符甚至让整行 JSON 失效。
+    self.sub_line_buf.extend_from_slice(bytes);
+    while let Some(pos) = self.sub_line_buf.iter().position(|&b| b == b'\n') {
+      let line_bytes: Vec<u8> = self.sub_line_buf.drain(..=pos).collect();
+      let line = String::from_utf8_lossy(&line_bytes);
       let trimmed = line.trim();
       if !trimmed.is_empty() {
         self.queued_sub_lines.push_back(trimmed.to_string());
       }
     }
-    let trimmed = self.sub_line_buf.trim();
+    let whole = String::from_utf8_lossy(&self.sub_line_buf).to_string();
+    let trimmed = whole.trim();
     if !trimmed.is_empty() && trimmed.ends_with('}') && serde_json::from_str::<Value>(trimmed).is_ok() {
-      let whole = std::mem::take(&mut self.sub_line_buf);
-      self.queued_sub_lines.push_back(whole.trim().to_string());
+      self.sub_line_buf.clear();
+      self.queued_sub_lines.push_back(trimmed.to_string());
     }
   }
 
@@ -2335,7 +2339,7 @@ async fn connect_muse_noise(
     recv_nonce: 0,
     assemblies: HashMap::new(),
     next_stream_id: 2,
-    sub_line_buf: String::new(),
+    sub_line_buf: Vec::new(),
     queued_sub_lines: VecDeque::new(),
     ended_stream_ids: HashSet::new(),
   })
@@ -3925,23 +3929,10 @@ fn muse_content_parts_text(parts: &[Value]) -> String {
 /// 未覆盖的段落（第二气泡常只落在 content、display 停在第一条）
 /// 必须补上，不能被 display_text 吞掉。
 fn muse_merge_display_and_content(display: &str, content: &str) -> String {
-  let dt = display.trim();
-  let ct = content.trim();
-  if dt.is_empty() {
-    return ct.to_string();
-  }
-  if ct.is_empty() || dt == ct {
-    return dt.to_string();
-  }
-  let mut out = dt.to_string();
-  for para in ct.split("\n\n").map(str::trim).filter(|p| !p.is_empty()) {
-    let covered = dt.split("\n\n").any(|p| p.trim() == para) || dt.contains(para);
-    if !covered {
-      out.push_str("\n\n");
-      out.push_str(para);
-    }
-  }
-  out
+  // display/content 是同一气泡的双表示：走通用合并（差首字补头、
+  // 独有段落追加），旧逻辑 display 缺首字时把完整 content 作为
+  // 重复段追加、缺字版仍挂在上面。
+  crate::reply_capture::merge_reply_texts(display, content)
 }
 
 fn muse_content_text_of(m: &Value) -> String {
@@ -4160,11 +4151,9 @@ fn merge_muse_history_bubbles(
   let glued_streamed = texts.iter().all(|t| streamed.contains(t))
     && streamed.len() <= joined.len() + 8;
   let merged = if streamed_covered || glued_streamed {
-    if joined.len() >= streamed.len() || glued_streamed {
-      joined
-    } else {
-      streamed.to_string()
-    }
+    // 历史版缺首字时不许整段替换流式完整版（粘连判定只看长度差
+    // 时缺字分段版正好胜出）：走通用合并补头/恢复分段。
+    crate::reply_capture::merge_reply_texts(streamed, &joined)
   } else {
     let mut out = streamed.to_string();
     for t in &texts {
@@ -4334,6 +4323,29 @@ fn append_muse_bubble_text(
   let clean = raw_text.trim();
   if clean.is_empty() {
     return false;
+  }
+  // 流式 delta 缺首字、message_done 气泡完整时先补已流式文本的
+  // 头（而不是把完整版作为重复段追加）；反之 done 版缺首字时
+  // 通用合并只补它独有的尾段，不追加缺字重复段。
+  if !state.reply_text.trim().is_empty()
+    && (crate::reply_capture::restore_head_prefix(clean, &state.reply_text).is_some()
+      || crate::reply_capture::restore_head_prefix(&state.reply_text, clean).is_some())
+  {
+    let merged = crate::reply_capture::merge_reply_texts(&state.reply_text, clean);
+    let changed = merged != state.reply_text.trim();
+    if changed {
+      state.reply_text = merged;
+      state.last_text_at = Instant::now();
+      if let Some(ref tx) = progress_tx {
+        let _ = tx.send(state.reply_text.clone());
+        state.last_emit_at = Instant::now();
+        state.last_emit_len = state.reply_text.len();
+      }
+    }
+    if let Some(mid) = msg_id {
+      state.appended_msg_ids.insert(mid.to_string());
+    }
+    return changed;
   }
   // 段落级去重，不按 id/子串整条跳过：两气泡可能共用 turn 级
   // message_id、第二帧 display_text 是累计文本（「在\n\n链接」），
@@ -6800,5 +6812,23 @@ mod tests {
     let mut state2 = test_stream_state("链接在下一条", "responding", false);
     assert!(append_muse_bubble_text(&mut state2, Some("m2"), "在", &None));
     assert_eq!(state2.reply_text, "链接在下一条\n\n在");
+  }
+
+  #[test]
+  fn first_char_survives_display_content_and_history_merge() {
+    // display 缺首字、content 完整：补头不追加重复段。
+    assert_eq!(
+      muse_merge_display_and_content("在截取当前屏幕。", "正在截取当前屏幕。"),
+      "正在截取当前屏幕。"
+    );
+    // 流式粘连完整、历史分段缺首字：历史不许整段替换丢首字。
+    let bubbles = vec![
+      (Some("a1".to_string()), "在截取当前屏幕。".to_string()),
+      (Some("a2".to_string()), "https://example.com/x".to_string()),
+    ];
+    let (merged, _) =
+      merge_muse_history_bubbles("正在截取当前屏幕。https://example.com/x", &bubbles);
+    assert!(merged.starts_with("正在截取"), "{merged}");
+    assert!(merged.contains("https://example.com/x"), "{merged}");
   }
 }

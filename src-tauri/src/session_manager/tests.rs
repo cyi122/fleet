@@ -23,6 +23,7 @@
       cookie_expires_at_ms: None,
       cookie_session_only: false,
       lightweight_chat: false,
+      direct_mode_pref: None,
       cue_agents: Vec::new(),
       active_cue_agent_uid: None,
     }
@@ -52,6 +53,65 @@
     muse.auth_state = AuthState::Authenticated;
     muse.lightweight_chat = true;
     assert!(SessionManager::uses_native_direct_stage(&muse, false));
+    // 用户显式选了网页：phone_ready 也不许强制原生，选网页默认网页。
+    muse.direct_mode_pref = Some("web".to_string());
+    assert!(!SessionManager::uses_native_direct_stage(&muse, true));
+    // 用户显式选了协议：没配对、没开轻量也原生，选协议默认协议。
+    muse.lightweight_chat = false;
+    muse.direct_mode_pref = Some("proto".to_string());
+    assert!(SessionManager::uses_native_direct_stage(&muse, false));
+    // 未登录时显式协议也不强拉原生（先走网页登录）。
+    muse.auth_state = AuthState::Unknown;
+    assert!(!SessionManager::uses_native_direct_stage(&muse, true));
+  }
+
+  #[test]
+  fn frontend_viewing_matches_only_the_viewed_chat() {
+    // 真机在 Muse 单聊内仍弹 Muse 横幅：横幅抑制改以
+    // 前端上报的查看目标为准，只抑制正在看的那个对话。
+    let viewing = Some("direct:muse:u1");
+    assert!(SessionManager::frontend_viewing_matches(
+      viewing,
+      "direct",
+      Some("muse"),
+      Some("u1"),
+      None
+    ));
+    assert!(!SessionManager::frontend_viewing_matches(
+      viewing,
+      "direct",
+      Some("muse"),
+      Some("u2"),
+      None
+    ));
+    assert!(!SessionManager::frontend_viewing_matches(
+      viewing,
+      "group",
+      None,
+      None,
+      Some("g1")
+    ));
+    assert!(SessionManager::frontend_viewing_matches(
+      Some("group:g1"),
+      "group",
+      None,
+      None,
+      Some("g1")
+    ));
+    assert!(!SessionManager::frontend_viewing_matches(
+      None,
+      "direct",
+      Some("muse"),
+      Some("u1"),
+      None
+    ));
+    assert!(!SessionManager::frontend_viewing_matches(
+      viewing,
+      "alert",
+      Some("muse"),
+      Some("u1"),
+      None
+    ));
   }
 
   #[tokio::test]
@@ -1871,6 +1931,14 @@
       ("Enter account password to continue", None, false),
       ("Fill saved card", Some("card_fill"), false),
       ("Use saved credential", Some("credential"), true),
+      // 自动审批默认开后新增闸门：发消息/验证码/下单/汇款/命令执行
+      ("允许向张三发送消息吗？", None, false),
+      ("Send message to the group?", None, false),
+      ("请输入短信验证码继续", None, false),
+      ("确认下单并付款", None, false),
+      ("向该账户汇款", None, false),
+      ("Allow running this command?", Some("execute command"), false),
+      ("Place order for this item?", None, false),
     ] {
       let req = make_req(summary, hint, sec);
       assert_eq!(
@@ -1896,6 +1964,15 @@
     assert_eq!(
       pick_protocol_auto_approve_decision(&ProviderId::muse(), &ext_req).as_deref(),
       Some("approve_once")
+    );
+
+    // summary 含糊、危险词只在选项 label 里：不许蒙混自动放行
+    let mut label_req = make_req("Proceed?", None, false);
+    label_req.options[0].label = "确认删除".to_string();
+    assert_eq!(
+      pick_protocol_auto_approve_decision(&ProviderId::muse(), &label_req),
+      None,
+      "danger word in option label must block auto-approve"
     );
   }
 
