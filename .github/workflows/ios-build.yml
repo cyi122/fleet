@@ -71,6 +71,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ./src-tauri -> target
+          key: ios-xcode16.4-v1
       - name: Ensure iOS CLI dependencies
         run: |
           for pkg in xcodegen libimobiledevice cocoapods; do
