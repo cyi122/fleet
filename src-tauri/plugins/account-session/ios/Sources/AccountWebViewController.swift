@@ -581,6 +581,15 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     headerView.addSubview(spinner)
 
     reloadButton.titleLabel?.font = .systemFont(ofSize: 14, weight: .medium)
+    // 刷新固定完整可见：不被协议按钮/标题挤压（曾只剩「刷」字）。
+    reloadButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+    reloadButton.setContentHuggingPriority(.required, for: .horizontal)
+    directButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+    titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    // 与协议端 seg 同风格：胶囊底。
+    directButton.backgroundColor = UIColor.systemGreen.withAlphaComponent(0.14)
+    directButton.layer.cornerRadius = 16
+    directButton.setTitleColor(.systemGreen, for: .normal)
     reloadButton.addTarget(self, action: #selector(handleReloadTapped), for: .touchUpInside)
     reloadButton.translatesAutoresizingMaskIntoConstraints = false
     headerView.addSubview(reloadButton)
@@ -630,6 +639,9 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       backButton.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
 
       reloadButton.trailingAnchor.constraint(equalTo: headerView.trailingAnchor, constant: -12),
+      reloadButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 54),
+      reloadButton.heightAnchor.constraint(equalToConstant: 32),
+      directButton.heightAnchor.constraint(equalToConstant: 32),
       reloadButton.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
 
       spinner.trailingAnchor.constraint(equalTo: reloadButton.leadingAnchor, constant: -8),

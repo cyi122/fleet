@@ -74,6 +74,28 @@ mod webview_lifecycle;
 #[cfg(test)]
 mod tests;
 
+/// 本轮提示词是否注入手机/桌面控制协议（意图门控，见
+/// notes_desktop_tools::detect_control_prompt_intent）。
+/// 手机与桌面分开判，不互相连带。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct ControlPromptIntent {
+  pub phone: bool,
+  pub desktop: bool,
+}
+
+impl ControlPromptIntent {
+  pub(super) const NONE: Self = Self { phone: false, desktop: false };
+  /// 工具结果续跑：已在操控流程中，双协议都保留注入。
+  pub(super) const CONTINUATION: Self = Self { phone: true, desktop: true };
+
+  pub(super) fn union(self, other: Self) -> Self {
+    Self {
+      phone: self.phone || other.phone,
+      desktop: self.desktop || other.desktop,
+    }
+  }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountPageError {

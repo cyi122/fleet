@@ -1529,7 +1529,9 @@ impl SessionManager {
         ctx_prompt = Some(format!("{note_prefix}\n\n{base_user}"));
       }
       {
-        if let Some(cu_prefix) = Self::build_context_desktop_prompt(&locked) {
+        // 单聊同样门控但关键词放宽（「截个图」必须命中）。
+        let control_intent = Self::detect_control_prompt_intent(&[content.as_str()], true);
+        if let Some(cu_prefix) = Self::build_context_desktop_prompt(&locked, control_intent) {
           let chat_key = format!("direct:{}:{}", key.provider_id.as_str(), uuid);
           crate::desktop_tools::reset_chat_desktop_session(&chat_key);
           let base_user = ctx_prompt.take().unwrap_or_else(|| {
@@ -2668,7 +2670,9 @@ impl SessionManager {
         ctx_prompt = Some(format!("{note_prefix}\n\n{base_user}"));
       }
       {
-        if let Some(cu_prefix) = Self::build_context_desktop_prompt(&locked) {
+        // 重试同样按原用户消息门控（单聊放宽口径）。
+        let control_intent = Self::detect_control_prompt_intent(&[prompt.as_str()], true);
+        if let Some(cu_prefix) = Self::build_context_desktop_prompt(&locked, control_intent) {
           let chat_key = format!("direct:{}:{}", key.provider_id.as_str(), uuid);
           crate::desktop_tools::reset_chat_desktop_session(&chat_key);
           let base_user = ctx_prompt.take().unwrap_or_else(|| {

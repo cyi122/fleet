@@ -602,7 +602,7 @@ body,
 /* 官方图标多为内嵌圆角方块图块（四周透明留白）：按 --logo-scale 放大填满
    头像容器，圆形裁切时不再露出方块边/白角；底色由渲染处按图块底色给。 */
 .avatar-photo.is-logo {
-  transform: scale(var(--logo-scale, 1));
+  transform: scale(calc(var(--logo-scale, 1) * 1.12));
 }
 
 .avatar.muse {
@@ -10139,7 +10139,8 @@ body,
 
 .wx-mobile > .wx-top-toast {
   left: 50%;
-  top: calc(env(safe-area-inset-top, 0px) + 52px);
+  top: auto;
+  bottom: calc(env(safe-area-inset-bottom, 0px) + 92px);
   transform: translateX(-50%);
   max-width: calc(100vw - 24px);
 }
@@ -14464,7 +14465,7 @@ body.wx-col-resizing * {
 .wx-mobile .composer-input-box { gap: 4px; }
 
 /* 官方头像统一：wx 头像 logo 缩放填满圆形，组长 chip 带头像 */
-.wx-avatar-img.is-logo { transform: scale(var(--logo-scale, 1)); }
+.wx-avatar-img.is-logo { transform: scale(calc(var(--logo-scale, 1) * 1.12)); }
 .wx-chat-avatar, .wx-contact-avatar, .wx-drawer-grid-avatar { overflow: visible; }
 .wx-chat-avatar > .wx-avatar-img, .wx-contact-avatar > .wx-avatar-img { border-radius: inherit; }
 .workflow-commander-chip { display: inline-flex; align-items: center; gap: 6px; }
@@ -14661,6 +14662,13 @@ body.wx-col-resizing * {
   object-fit: cover;
   display: block;
   border-radius: 50%;
+  transform: scale(1.12);
+}
+.wx-avatar-clip > .wx-avatar-img.is-logo {
+  transform: scale(calc(var(--logo-scale, 1) * 1.12));
+}
+.avatar.has-photo .avatar-photo:not(.is-logo) {
+  transform: scale(1.12);
 }
 .avatar { border-radius: 50%; }
 .avatar-photo { border-radius: 50%; }
@@ -14787,7 +14795,10 @@ body.wx-col-resizing * {
   padding: 3px;
   border-radius: 999px;
   gap: 3px;
+  flex-shrink: 1;
+  min-width: 0;
 }
+.wx-hdr-btn.icon-only { flex: 0 0 36px; }
 
 .wx-mode-opt {
   height: 28px;
@@ -14812,5 +14823,13 @@ body.wx-col-resizing * {
 
 .wx-mobile .wx-mode-opt {
   height: 32px;
-  padding: 0 14px;
+  padding: 0 11px;
 }
+
+.global-approval-banner{position:fixed;left:12px;right:12px;bottom:calc(env(safe-area-inset-bottom,0px) + 92px);z-index:1300;display:flex;gap:12px;align-items:center;justify-content:space-between;padding:12px 14px;border-radius:16px;background:rgba(255,149,0,.96);color:#fff;box-shadow:0 10px 30px rgba(0,0,0,.28)}
+.global-approval-text{display:flex;flex-direction:column;gap:2px;min-width:0}
+.global-approval-text span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.global-approval-actions{display:flex;gap:8px;flex:0 0 auto}
+.global-approval-btn{border:0;border-radius:999px;padding:8px 14px;font-weight:600;background:rgba(255,255,255,.92);color:#1c1c1e}
+.global-approval-btn.danger{background:rgba(255,59,48,.95);color:#fff}
+@media (min-width:900px){.global-approval-banner{left:auto;right:20px;bottom:20px;max-width:520px}}

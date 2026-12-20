@@ -1163,7 +1163,7 @@ function computeViewingTarget(): ViewingTarget | null {
     if (isMobile && mobileGroupListOpen) return null;
     return groupViewingTarget(snapshot.activeGroupId);
   }
-  if (!isMobile && viewMode === "provider" && snapshot.activeAccount) {
+  if (viewMode === "provider" && snapshot.activeAccount && !(isMobile && mobileTab !== "messages")) {
     return directViewingTarget(snapshot.activeAccount.providerId, snapshot.activeAccount.uuid);
   }
   return null;
@@ -1241,6 +1241,24 @@ function reconcileUnreadCounts(state: ManagerSnapshot | null): void {
   for (const ext of state.externalAgents ?? []) {
     const pid = ext.kind === "openai_api" ? "api" : "cli";
     validKeys.add(unreadKeyForAccount(pid, ext.id));
+  }
+  // 历史堆积清理：单聊最新消息是群聊结论摘要、且未读数不超过摘要条数，
+  // 说明未读全是摘要同步刷的，清掉。
+  for (const chat of state.cueDirectChats ?? []) {
+    if (!chat.providerId) continue;
+    const key = unreadKeyForAccount(chat.providerId, chat.accountUuid);
+    const unread = unreadCountsMap[key] ?? 0;
+    if (!unread || !chat.messages.length) continue;
+    const summaryCount = chat.messages.filter((m) =>
+      m.id.startsWith("group-summary-") || m.content.includes("本轮结论摘要")
+    ).length;
+    const last = chat.messages[chat.messages.length - 1];
+    const lastIsSummary =
+      last.id.startsWith("group-summary-") || last.content.includes("本轮结论摘要");
+    if (lastIsSummary && summaryCount > 0 && unread <= summaryCount) {
+      delete unreadCountsMap[key];
+      saveUnreadCountsMap();
+    }
   }
   let changed = false;
   for (const k of Object.keys(unreadCountsMap)) {
@@ -2349,18 +2367,6 @@ function applyTheme(): void {
   }).catch(() => {});
 }
 
-function themeLabel(mode: ThemeMode): string {
-  if (mode === "dark") return t("深色");
-  if (mode === "light") return t("浅色");
-  return t("跟随");
-}
-
-function themeIcon(mode: ThemeMode): string {
-  if (mode === "dark") return ICON_THEME_DARK;
-  if (mode === "light") return ICON_THEME_LIGHT;
-  return ICON_THEME_SYSTEM;
-}
-
 function cycleThemeMode(): void {
   themeMode = themeMode === "system" ? "light" : themeMode === "light" ? "dark" : "system";
   try {
@@ -3385,7 +3391,7 @@ function startVoiceInput(inputId: string): void {
         interimResults: boolean;
         continuous: boolean;
         onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
-        onerror: (() => void) | null;
+        onerror: ((ev: { error?: string }) => void) | null;
         onend: (() => void) | null;
         start: () => void;
       })
@@ -3409,7 +3415,18 @@ function startVoiceInput(inputId: string): void {
         input.focus();
       }
     };
-    rec.onerror = () => showInlineNotice(t("语音识别失败，可用系统键盘听写（键盘上的麦克风键）"));
+    rec.onerror = (ev) => {
+      const kind = ev?.error ?? "";
+      const reason =
+        kind === "not-allowed" || kind === "service-not-allowed"
+          ? t("语音识别没有麦克风权限")
+          : kind === "no-speech"
+            ? t("没听清，请再说一次")
+            : kind === "network"
+              ? t("语音识别网络不通")
+              : t("语音识别失败");
+      showInlineNotice(`${reason}，${t("可用系统键盘听写（键盘上的麦克风键）")}`);
+    };
     rec.start();
   } catch {
     showInlineNotice(t("当前环境不支持语音识别，可用系统键盘听写（键盘上的麦克风键）"));
@@ -3425,7 +3442,7 @@ document.addEventListener("click", (ev) => {
 function scheduleDesktopNoticeDismiss(text: string): void {
   clearDesktopNoticeTimer();
   const isErr = /失败|错误|异常|拒绝|无法|失效|超时|failed|error|denied|invalid|expired|timeout|forbidden/i.test(text);
-  const delayMs = isErr ? 10000 : 2800;
+  const delayMs = isErr ? 6000 : 2800;
   desktopNoticeTimer = window.setTimeout(() => {
     desktopNoticeTimer = undefined;
     if (desktopNoticeHovering) return;
@@ -3448,6 +3465,35 @@ function syncDesktopNoticeAutoDismiss(state: ManagerSnapshot): void {
     desktopNoticeHovering = false;
     scheduleDesktopNoticeDismiss(cur);
   }
+}
+
+
+function renderGlobalApprovalBanner(state: ManagerSnapshot): string {
+  type Pending = { scope: string; groupId: string; providerId: string; uuid: string; msgId: string; summary: string; options: { label: string; decision: string; destructive?: boolean }[]; inputMode?: string | null };
+  const pendings: Pending[] = [];
+  for (const chat of state.cueDirectChats ?? []) {
+    for (const m of chat.messages) {
+      if (m.status === "waiting_approval" && m.pendingApproval) {
+        pendings.push({ scope: "direct", groupId: "", providerId: chat.providerId ?? "cue", uuid: chat.accountUuid, msgId: m.id, summary: m.pendingApproval.summary, options: m.pendingApproval.options, inputMode: m.pendingApproval.inputMode });
+      }
+    }
+  }
+  for (const g of state.groupChats ?? []) {
+    for (const m of g.messages) {
+      if (m.status === "waiting_approval" && m.pendingApproval) {
+        pendings.push({ scope: "group", groupId: g.id, providerId: "", uuid: "", msgId: m.id, summary: m.pendingApproval.summary, options: m.pendingApproval.options, inputMode: m.pendingApproval.inputMode });
+      }
+    }
+  }
+  if (!pendings.length) return "";
+  const ap = pendings[0];
+  const buttons = ap.inputMode
+    ? `<button class="global-approval-btn primary" data-global-approval-open="${escapeHtml(ap.scope)}:${escapeHtml(ap.groupId)}:${escapeHtml(ap.providerId)}:${escapeHtml(ap.uuid)}" type="button">${tHtml("去处理")}</button>`
+    : ap.options.map((opt) => `<button class="global-approval-btn ${opt.destructive ? "danger" : "primary"}" data-global-approve="${escapeHtml(ap.scope)}|${escapeHtml(ap.groupId)}|${escapeHtml(ap.providerId)}|${escapeHtml(ap.uuid)}|${escapeHtml(ap.msgId)}|${escapeHtml(opt.decision)}" type="button">${escapeHtml(opt.label)}</button>`).join("");
+  return `<div class="global-approval-banner" role="alert">
+    <div class="global-approval-text"><strong>${tHtml("需要授权确认")}</strong><span>${escapeHtml(ap.summary)}</span>${pendings.length > 1 ? `<em>${tHtml("还有 {0} 个待确认", String(pendings.length - 1))}</em>` : ""}</div>
+    <div class="global-approval-actions">${buttons}</div>
+  </div>`;
 }
 
 function renderDesktopNoticeToast(state: ManagerSnapshot): string {
@@ -4381,7 +4427,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
     const lastTs = lastMsg?.createdAtMs ?? g.createdAtMs;
     const rawPreview = lastMsg
       ? lastMsg.content.trim()
-        ? `${lastMsg.senderName || (lastMsg.role === "user" ? t("我") : "AI")}: ${lastMsg.content.trim()}`
+        ? `${lastMsg.senderName || (lastMsg.role === "user" ? t("我") : "AI")}: ${humanizeToolBlocks(lastMsg.content.trim())}`
         : lastMsg.media && lastMsg.media.length > 0
           ? t("{0}: [附件 {1}]", lastMsg.senderName || "AI", lastMsg.media.length)
           : t("{0} 位成员协同", g.members.length)
@@ -4413,7 +4459,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
               <span class="wx-chat-time">${escapeHtml(formatShortTime(lastTs))}</span>
             </div>
             <div class="wx-chat-sub">
-              <span class="wx-chat-preview">${escapeHtml(rawPreview)}</span>
+              <span class="wx-chat-preview">${escapeHtml(humanizeToolBlocks(rawPreview))}</span>
               <button class="wx-pin-btn ${pinned ? "pinned" : ""}" data-desktop-pin-id="${escapeHtml(id)}" title="${pinned ? t("取消置顶") : t("置顶会话")}" type="button">${pinned ? t("已置顶") : t("置顶")}</button>
             </div>
           </div>
@@ -4455,7 +4501,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
       preview = t("已限额{0}", presence.resetText ? ` · ${presence.resetText}` : "");
     } else if (lastDirect) {
       preview = lastDirect.content.trim()
-        ? `${lastDirect.role === "user" ? t("我: ") : ""}${lastDirect.content.trim()}`
+        ? `${lastDirect.role === "user" ? t("我: ") : ""}${humanizeToolBlocks(lastDirect.content.trim())}`
         : t("[附件 {0}]", lastDirect.media?.length ?? 1);
     } else if (!sidebarQuota && acc.quotaText) {
       preview = tBackend(acc.quotaText);
@@ -4487,7 +4533,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
             </div>
             <div class="wx-chat-sub">
-              <span class="wx-chat-preview ${presence.state === "limited" ? "limited" : isAlertSub ? "warn" : ""}">${escapeHtml(preview)}</span>
+              <span class="wx-chat-preview ${presence.state === "limited" ? "limited" : isAlertSub ? "warn" : ""}">${escapeHtml(humanizeToolBlocks(preview))}</span>
               <span class="wx-chat-sub-ops">
                 <button class="wx-pin-btn ${pinned ? "pinned" : ""}" data-desktop-pin-id="${escapeHtml(id)}" title="${pinned ? t("取消置顶") : t("置顶会话")}" type="button">${pinned ? t("已置顶") : t("置顶")}</button>
                 <button class="wx-chat-del-btn ${presence.state === "offline" ? "always-show" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("移除该账号")}" type="button">${ICON_TRASH}</button>
@@ -4520,7 +4566,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
     const id = `ext:${ext.id}`;
     const pinned = desktopPinnedIds.has(id);
     const preview = lastDirect?.content.trim()
-      ? `${lastDirect.role === "user" ? t("我: ") : ""}${lastDirect.content.trim()}`
+      ? `${lastDirect.role === "user" ? t("我: ") : ""}${humanizeToolBlocks(lastDirect.content.trim())}`
       : ext.kind === "openai_api"
         ? ext.model || ext.baseUrl || "OpenAI API"
         : [ext.command, ...ext.args].join(" ") || t("本地 CLI");
@@ -4551,7 +4597,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
             </div>
             <div class="wx-chat-sub">
-              <span class="wx-chat-preview">${escapeHtml(preview)}</span>
+              <span class="wx-chat-preview">${escapeHtml(humanizeToolBlocks(preview))}</span>
               <button class="wx-pin-btn ${pinned ? "pinned" : ""}" data-desktop-pin-id="${escapeHtml(id)}" title="${pinned ? t("取消置顶") : t("置顶会话")}" type="button">${pinned ? t("已置顶") : t("置顶")}</button>
             </div>
           </div>
@@ -5012,7 +5058,7 @@ function renderDesktopNotesTab(state: ManagerSnapshot, query: string): string {
                         <span class="wx-note-title">${n.pinned ? `<span class="wx-note-pin" title="${tHtml("已置顶")}">★</span>` : ""}${escapeHtml(n.title)}</span>
                         <span class="wx-note-time">${escapeHtml(formatShortTime(n.updatedAtMs))}</span>
                       </div>
-                      ${preview ? `<div class="wx-note-preview">${escapeHtml(preview)}</div>` : ""}
+                      ${preview ? `<div class="wx-note-preview">${escapeHtml(humanizeToolBlocks(preview))}</div>` : ""}
                       ${tagsHtml || n.sourceLabel ? `<div class="wx-note-meta">${tagsHtml}${n.sourceLabel ? `<span class="wx-note-src">${escapeHtml(n.sourceLabel)}</span>` : ""}</div>` : ""}
                     </div>
                   `;
@@ -10576,7 +10622,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
             </div>
             <div class="wx-chat-sub">
-              <span class="wx-chat-preview ${hasNeedsAuth ? "warn" : ""}">${escapeHtml(preview)}</span>
+              <span class="wx-chat-preview ${hasNeedsAuth ? "warn" : ""}">${escapeHtml(humanizeToolBlocks(preview))}</span>
               <button class="wx-pin-btn ${pinned ? "pinned" : ""}" data-desktop-pin-id="${escapeHtml(id)}" title="${pinned ? t("取消置顶") : t("置顶会话")}" type="button">${pinned ? t("已置顶") : t("置顶")}</button>
             </div>
           </div>
@@ -10658,7 +10704,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
             </div>
             <div class="wx-chat-sub">
-              <span class="wx-chat-preview ${presence.state === "limited" ? "limited" : isAlertSub ? "warn" : ""}">${escapeHtml(preview)}</span>
+              <span class="wx-chat-preview ${presence.state === "limited" ? "limited" : isAlertSub ? "warn" : ""}">${escapeHtml(humanizeToolBlocks(preview))}</span>
               <span class="wx-chat-sub-ops">
                 <button class="wx-pin-btn ${pinned ? "pinned" : ""}" data-desktop-pin-id="${escapeHtml(id)}" title="${pinned ? t("取消置顶") : t("置顶会话")}" type="button">${pinned ? t("已置顶") : t("置顶")}</button>
                 ${
@@ -10723,7 +10769,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
             </div>
             <div class="wx-chat-sub">
-              <span class="wx-chat-preview">${escapeHtml(preview)}</span>
+              <span class="wx-chat-preview">${escapeHtml(humanizeToolBlocks(preview))}</span>
               <button class="wx-pin-btn ${pinned ? "pinned" : ""}" data-desktop-pin-id="${escapeHtml(id)}" title="${pinned ? t("取消置顶") : t("置顶会话")}" type="button">${pinned ? t("已置顶") : t("置顶")}</button>
             </div>
           </div>
@@ -11181,14 +11227,6 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
               <span class="me-cell-label">${tHtml("应用设置")}</span>
               <span class="me-cell-sub">${supportsPool ? t("自动审批 · 协议直连 · 代理池") : t("自动审批 · 协议直连")}</span>
             </span>
-            <span class="me-cell-arrow">›</span>
-          </button>
-          <button id="theme-toggle-btn" class="me-cell" type="button">
-            <span class="me-cell-icon">${themeIcon(themeMode)}</span>
-            <span class="me-cell-main">
-              <span class="me-cell-label">${tHtml("外观主题")}</span>
-            </span>
-            <span class="me-cell-val">${themeLabel(themeMode)}</span>
             <span class="me-cell-arrow">›</span>
           </button>
           <button id="check-update-btn" class="me-cell" type="button">
@@ -11664,7 +11702,15 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
   const draftKey = `${cfg.providerId}:${cfg.uuid}`;
   const owner = `direct:${draftKey}:${directChat?.activeTopicId ?? ""}`;
   const page = chatPage(state, owner, allMessages, q);
-  const draftVal = cueDirectDrafts[draftKey] ?? "";
+  let draftVal = cueDirectDrafts[draftKey] ?? "";
+  // 群聊结论摘要/增量纪要不许串进单聊输入框：草稿里出现这类块直接剔除。
+  if (draftVal.includes("结论摘要") || draftVal.includes("增量纪要")) {
+    draftVal = draftVal
+      .replace(/【群聊[^】]*结论摘要】[\s\S]*?(?=\n\n\S|$)/g, "")
+      .replace(/\[增量纪要\][\s\S]*?(?=\n\n\S|$)/g, "")
+      .trim();
+    cueDirectDrafts[draftKey] = draftVal;
+  }
   const attached = directAttachedFiles[draftKey] ?? [];
   const hasBusyMsg = allMessages.some(
     (m) => m.status === "sending" || m.status === "streaming" || m.status === "queued"
@@ -12960,6 +13006,24 @@ function renderInlineMarkdown(text: string, memberAliases: string[]): string {
     .join("");
 }
 
+
+// 工具块人话化：fleet-phone / diehao-desktop 代码块不露原文，
+// 显示「[操控手机：intent]」；解析不到 intent 就只显示类别。
+function humanizeToolBlocks(text: string): string {
+  if (!text.includes("fleet-phone") && !text.includes("diehao-desktop") && !text.includes("fleet_phone")) return text;
+  const label = (tag: string, body: string): string => {
+    const kind = tag.includes("desktop") ? t("操控电脑") : t("操控手机");
+    const m = /"intent"\s*:\s*"([^"]{1,60})"/.exec(body);
+    return m ? `[${kind}：${m[1]}]` : `[${kind}]`;
+  };
+  let out = text.replace(/```(fleet-phone|fleet_phone|diehao-desktop)[^\n]*\n?([\s\S]*?)```/g,
+    (_all, tag: string, body: string) => label(tag, body));
+  // 未闭合的流式中间态 / 同行 JSON
+  out = out.replace(/```(fleet-phone|fleet_phone|diehao-desktop)[^\n]*\n?([\s\S]*)$/,
+    (_all, tag: string, body: string) => label(tag, body));
+  return out;
+}
+
 function renderMarkdownBlocks(segment: string, memberAliases: string[]): string {
   segment = segment.replace(/\[\[hatch_widget:[^\]]+\]\]/g, "");
   segment = segment.replace(/<message_break\s*\/>/g, "\n\n");
@@ -13106,7 +13170,7 @@ function renderMessageTextWithMentions(
 }
 
 function renderMessageTextWithMentionsUncached(content: string, memberAliases: string[]): string {
-  const normalized = content.replace(/\r\n/g, "\n");
+  const normalized = humanizeToolBlocks(content.replace(/\r\n/g, "\n"));
   const fenceRegex = /```([a-zA-Z0-9_.+-]*)[ \t]*\n([\s\S]*?)```/g;
   let out = "";
   let cursor = 0;
@@ -14278,6 +14342,7 @@ function render(): void {
           </div>
           ${renderGroupRightStage(snapshot)}
           ${renderDesktopNoticeToast(snapshot)}
+          ${renderGlobalApprovalBanner(snapshot)}
           ${renderDownloadToast()}
           ${renderModal(snapshot, provider)}
         </div>
@@ -14312,6 +14377,7 @@ function render(): void {
             </button>
           </nav>
           ${renderDesktopNoticeToast(snapshot)}
+          ${renderGlobalApprovalBanner(snapshot)}
           ${renderDownloadToast()}
           ${renderModal(snapshot, provider)}
         </div>
@@ -14335,6 +14401,7 @@ function render(): void {
         </div>
         ${renderDesktopControlFloatingBar()}
         ${renderDesktopNoticeToast(snapshot)}
+          ${renderGlobalApprovalBanner(snapshot)}
         ${renderDownloadToast()}
         ${renderModal(snapshot, provider)}
       </div>
@@ -14970,6 +15037,30 @@ function bindGroupMessageRegionEvents(
 }
 
 function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
+
+  document.querySelectorAll<HTMLButtonElement>("[data-global-approve]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const parts = (btn.dataset.globalApprove ?? "").split("|");
+      const [scope, groupId, providerId, uuid, msgId, decision] = parts;
+      if (!msgId || !decision) return;
+      try {
+        snapshot = scope === "group"
+          ? await invoke<ManagerSnapshot>("resolve_group_approval", { groupId, msgId, decision, inputText: null })
+          : await invoke<ManagerSnapshot>("resolve_direct_approval", { providerId, uuid, msgId, decision, inputText: null });
+        rerenderPreservingScroll();
+      } catch (err) { showInlineNotice(String(err)); }
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-global-approval-open]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const [scope, groupId, providerId, uuid] = (btn.dataset.globalApprovalOpen ?? "").split(":");
+      if (scope === "group" && groupId) { await callCommand("set_active_group", { groupId }); return; }
+      if (providerId && uuid) {
+        await callCommand("switch_account", { providerId, uuid });
+        if (isMobilePlatform(state.platform)) await setModal({ kind: "cue-auth", providerId: providerId as ProviderId, uuid });
+      }
+    });
+  });
   const openSyncModal = async (initialTab?: "lan" | "webdav" | "file") => {
     if (modal.kind !== "none") return;
     let savedRelay = "";
@@ -17415,10 +17506,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     void submitGroupMessage();
   });
 
-  document.querySelector("#theme-toggle-btn")?.addEventListener("click", () => {
-    cycleThemeMode();
-  });
-
   const openSettingsModal = async (initialTab: SettingsTab = "general") => {
     if (modal.kind !== "none") return;
     const bridgeCfg = state.settings.browserBridge;
@@ -19550,6 +19637,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           uuid: activeCueUuid,
           enabled: false,
         });
+        // 切换兼作网页手动重载：网页显示不全时切一下恢复。
+        snapshot = await invoke<ManagerSnapshot>("reload_account", {
+          providerId: activeDirectPid,
+          uuid: activeCueUuid,
+        }).catch(() => snapshot);
       });
     };
 
@@ -23594,7 +23686,9 @@ function groupModalVisualSignature(s: ManagerSnapshot): string {
 // markdown + innerHTML 重建（内容越长单次越贵，O(n²)），群聊协议
 // 成员逐 token 时尤其卡。数据即时更新，DOM 绘制合并到 ~12fps，
 // 尾随 flush 保证停顿时最后一帧落地；done 后快照全量渲染兜底。
-const STREAM_PAINT_MIN_INTERVAL_MS = 80;
+const STREAM_PAINT_MIN_INTERVAL_MS = 120;
+let lastSnapshotRenderMs = 0;
+let snapshotRenderTimer: number | null = null;
 const streamPaintSlots = new Map<
   string,
   {
@@ -23794,6 +23888,24 @@ async function bootstrap(): Promise<void> {
     if (snapshot.activeAccount || !snapshot.switchingAccount) {
       optimisticSwitching = null;
     }
+    // 流式期间快照全量渲染合并节流：token 级状态变化不逐个重建整页，
+    // 流式绘制走 paintStreamText 局部更新；全量渲染最多 4fps 尾随落地。
+    const anyStreaming =
+      snapshot.groupChats.some((g) => g.messages.some((m) => m.status === "streaming")) ||
+      (snapshot.cueDirectChats ?? []).some((c) => c.messages.some((m) => m.status === "streaming"));
+    const nowMs = performance.now();
+    if (anyStreaming && nowMs - lastSnapshotRenderMs < 250) {
+      if (snapshotRenderTimer === null) {
+        snapshotRenderTimer = window.setTimeout(() => {
+          snapshotRenderTimer = null;
+          lastSnapshotRenderMs = performance.now();
+          render();
+          restoreScrollPosition();
+        }, 250 - (nowMs - lastSnapshotRenderMs));
+      }
+      return;
+    }
+    lastSnapshotRenderMs = nowMs;
     render();
     restoreScrollPosition();
   });
@@ -23889,8 +24001,11 @@ async function bootstrap(): Promise<void> {
     if (p.kind !== "test") {
       // 正在看的会话来新消息不加未读，不依赖窗口焦点（移动端 windowFocused
       // 可能误报 false，导致看完返回列表仍冒红角标）。
-      const shouldAddUnread =
-        p.kind === "group"
+      const isGroupSummarySync =
+        p.kind === "direct" && /结论摘要|群聊摘要同步/.test(`${p.title} ${p.body}`);
+      const shouldAddUnread = isGroupSummarySync
+        ? false
+        : p.kind === "group"
           ? !viewingSameGroup
           : p.kind === "direct" || p.kind === "alert"
             ? !viewingSameDirect

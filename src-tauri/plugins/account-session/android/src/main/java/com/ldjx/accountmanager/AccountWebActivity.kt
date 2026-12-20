@@ -1314,6 +1314,7 @@ class AccountWebActivity : AppCompatActivity() {
         directBtn = Button(this).apply {
             textSize = 13f
             isAllCaps = false
+            minWidth = dp(72)
             visibility = View.GONE
             setOnClickListener {
                 // 认证弹窗打开时不切协议，避免打断登录流程。
@@ -1332,6 +1333,12 @@ class AccountWebActivity : AppCompatActivity() {
         refreshBtn = Button(this).apply {
             textSize = 13f
             isAllCaps = false
+            // 刷新固定完整可见，不被协议按钮挤压。
+            minWidth = dp(56)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
             setOnClickListener {
                 val target = popupWebView ?: mainWebView
                 if (target != null) {

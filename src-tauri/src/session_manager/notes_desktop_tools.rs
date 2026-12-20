@@ -842,7 +842,174 @@ impl SessionManager {
     None
   }
 
-  pub(super) fn build_context_desktop_prompt(locked: &InnerState) -> Option<String> {
+  /// 按本轮文本判操控意图，决定注入哪类控制协议。
+  ///
+  /// 此前只要配对/启用就每轮无条件注入手机+桌面协议，群聊里每个
+  /// 成员每轮都收到「最高优先级」操控指令，弱模型被带偏去输出
+  /// fleet-phone 工具块答非所问（2026-12-19 办公室群实测）。
+  /// 现在手机/桌面分开门控：文本里明确出现对应操控词才注入，
+  /// 普通问答/派活一律不带协议。`relaxed` 用于单聊（关键词放宽，
+  /// 「截个图」「点一下」也要命中）；群聊用严格口径。
+  /// 工具结果续跑文本（[本机控制执行结果]…）直接判双注入：
+  /// 已在操控流程中，不能中途抽走协议。
+  pub(super) fn detect_control_prompt_intent(
+    texts: &[&str],
+    relaxed: bool,
+  ) -> ControlPromptIntent {
+    let text = texts.join("\n").to_lowercase();
+    if text.contains("[本机控制执行结果]") {
+      return ControlPromptIntent::CONTINUATION;
+    }
+    // 关键词出现且未被紧邻的否定词修饰（见 hit_at）。
+    let hit = |kw: &str| -> bool {
+      text.match_indices(kw).any(|(idx, _)| hit_at(&text, idx))
+    };
+    // 关键词出现，且紧邻窗口内没有限定词（如「电脑截图」不算手机截图、
+    // 「手机桌面」不算桌面控制、「软键盘」不算桌面键盘）。
+    let hit_unqualified = |kw: &str, qualifiers: &[&str]| -> bool {
+      text.match_indices(kw).any(|(idx, _)| {
+        if !hit_at(&text, idx) {
+          return false;
+        }
+        let before: String = text[..idx].chars().rev().take(8).collect::<Vec<_>>()
+          .into_iter().rev().collect();
+        let after: String = text[idx + kw.len()..].chars().take(6).collect();
+        !qualifiers
+          .iter()
+          .any(|q| before.contains(q) || after.contains(q))
+      })
+    };
+    // 否定词窗口取关键词前 6 字：最长否定词 3 字（没必要/不需要），
+    // 紧邻修饰时完整落在窗口内；不放宽到 8 字，避免「不要犹豫，截图」
+    // 这类前文否定词误伤正常操控句。
+    fn hit_at(text: &str, idx: usize) -> bool {
+      let prefix: String = text[..idx].chars().rev().take(6).collect::<Vec<_>>()
+        .into_iter().rev().collect();
+      !(prefix.contains("不要")
+        || prefix.contains("不用")
+        || prefix.contains("无需")
+        || prefix.contains("禁止")
+        || prefix.contains("没必要")
+        || prefix.contains("不需要")
+        || prefix.contains("不必")
+        || prefix.ends_with('别'))
+    }
+    // 「截图/看屏幕」等词若被电脑/桌面限定，归桌面不归手机。
+    let screen_word_qualified = |kw: &str| -> bool {
+      text.match_indices(kw).any(|(idx, _)| {
+        if !hit_at(&text, idx) {
+          return false;
+        }
+        let before: String = text[..idx].chars().rev().take(8).collect::<Vec<_>>()
+          .into_iter().rev().collect();
+        let after: String = text[idx + kw.len()..].chars().take(6).collect();
+        ["电脑", "桌面"].iter().any(|q| before.contains(q) || after.contains(q))
+      })
+    };
+
+    const PHONE_STRONG: &[&str] = &[
+      "操控手机", "操作手机", "控制手机", "控手机", "手机控制", "手机操控",
+      "ictrl", "fleet-phone", "fleet_phone", "phone_screenshot",
+      "phone_read_screen", "phone_tap", "phone_swipe", "phone_type",
+      "phone_open_app", "读屏", "手机屏幕", "手机界面", "当前界面",
+      "看界面", "在手机上", "用手机", "打开手机", "手机桌面",
+      "软键盘", "手机键盘",
+    ];
+    const SCREEN_WORDS: &[&str] = &[
+      "截图", "截屏", "截个图", "截一张图", "截张图", "看屏幕",
+      "看一下屏幕", "看看屏幕", "当前屏幕",
+    ];
+    const PHONE_RELAXED: &[&str] = &[
+      "点一下", "点开", "帮我点", "滑一下", "滑动", "往下滑", "往上滑",
+      "往下划", "往上划", "帮我输入", "输入一下", "帮我打字",
+      "回桌面", "回到桌面",
+    ];
+    const DESKTOP_STRONG: &[&str] = &[
+      "操控电脑", "操作电脑", "控制电脑", "控电脑", "电脑控制",
+      "电脑操控", "操控桌面", "操作桌面", "控制桌面", "桌面控制",
+      "电脑桌面", "电脑屏幕", "电脑界面", "在电脑上", "用电脑",
+      "打开电脑", "远程电脑", "鼠标", "diehao-desktop",
+      "desktop_screenshot", "desktop_mouse", "desktop_keyboard",
+      "desktop_shell", "desktop_file", "看电脑",
+    ];
+
+    let phone = PHONE_STRONG.iter().any(|kw| hit(kw))
+      || SCREEN_WORDS
+        .iter()
+        .any(|kw| hit_unqualified(kw, &["电脑", "桌面"]))
+      || hit_unqualified("打开app", &["电脑"])
+      || hit_unqualified("打开 app", &["电脑"])
+      || (relaxed && PHONE_RELAXED.iter().any(|kw| hit(kw)));
+    let desktop = DESKTOP_STRONG.iter().any(|kw| hit(kw))
+      || SCREEN_WORDS.iter().any(|kw| screen_word_qualified(kw))
+      || hit_unqualified("桌面", &["手机", "回"])
+      || hit_unqualified("键盘", &["软", "手机"]);
+    ControlPromptIntent { phone, desktop }
+  }
+
+  /// 群聊成员的操控意图：指挥官派活时成员只看得到派活文本，
+  /// 按派活文本判（派活明确操控的那位才注入，不整群连带）；
+  /// 派活里指代原请求（「按老大要求执行」之类）时才回看用户原话。
+  /// 非指挥官模式成员直接面对用户原话+阶段要求，两者一起判。
+  pub(super) fn control_intent_for_group_member(
+    raw_user_content: &str,
+    stage_instruction: Option<&str>,
+    is_commander_stage: bool,
+  ) -> ControlPromptIntent {
+    if is_commander_stage {
+      let stage = stage_instruction.unwrap_or_default();
+      let mut intent = Self::detect_control_prompt_intent(&[stage], false);
+      const REFERENTIAL: &[&str] = &[
+        "按用户要求", "按老大要求", "按老板要求", "按他要求",
+        "按要求执行", "用户原请求", "原请求", "刚才的要求",
+        "刚才说的", "按原话", "照刚才", "如上所述", "同上",
+      ];
+      if REFERENTIAL.iter().any(|kw| stage.contains(kw)) {
+        intent = intent.union(Self::detect_control_prompt_intent(
+          &[raw_user_content],
+          false,
+        ));
+      }
+      intent
+    } else {
+      Self::detect_control_prompt_intent(
+        &[raw_user_content, stage_instruction.unwrap_or_default()],
+        false,
+      )
+    }
+  }
+
+  /// 纯组装（可单测）：意图命中且对应能力可用才拼入协议段。
+  pub(super) fn assemble_control_prompt(
+    local_os: Option<&str>,
+    remote_hosts: &[(String, String, String)],
+    phone_allowed: bool,
+    intent: ControlPromptIntent,
+  ) -> Option<String> {
+    let mut sections: Vec<String> = Vec::new();
+    if intent.desktop && (local_os.is_some() || !remote_hosts.is_empty()) {
+      sections.push(crate::desktop_tools::build_desktop_control_prompt_with_hosts(
+        local_os,
+        remote_hosts,
+      ));
+    }
+    if intent.phone && phone_allowed {
+      sections.push(crate::phone_control::build_phone_control_prompt());
+    }
+    if sections.is_empty() {
+      None
+    } else {
+      Some(sections.join("\n\n"))
+    }
+  }
+
+  pub(super) fn build_context_desktop_prompt(
+    locked: &InnerState,
+    intent: ControlPromptIntent,
+  ) -> Option<String> {
+    if intent == ControlPromptIntent::NONE {
+      return None;
+    }
     let local_os = if cfg!(desktop) && locked.store.settings.computer_use.enabled {
       Some(if cfg!(target_os = "macos") {
         "macOS"
@@ -855,26 +1022,12 @@ impl SessionManager {
       None
     };
     let remote_hosts = Self::collect_online_remote_control_hosts(locked);
-    let mut sections: Vec<String> = Vec::new();
-    if local_os.is_some() || !remote_hosts.is_empty() {
-      sections.push(crate::desktop_tools::build_desktop_control_prompt_with_hosts(
-        local_os,
-        &remote_hosts,
-      ));
-    }
-    if locked
+    let phone_allowed = locked
       .store
       .settings
       .computer_use
-      .phone_control_allowed(&locked.app_data_dir)
-    {
-      sections.push(crate::phone_control::build_phone_control_prompt());
-    }
-    if sections.is_empty() {
-      None
-    } else {
-      Some(sections.join("\n\n"))
-    }
+      .phone_control_allowed(&locked.app_data_dir);
+    Self::assemble_control_prompt(local_os, &remote_hosts, phone_allowed, intent)
   }
 
   #[cfg(desktop)]
@@ -1745,9 +1898,11 @@ impl SessionManager {
     };
 
     self.emit_snapshot(app, &prep.4);
+    // 工具结果续跑：已在操控流程中，双协议保留注入，不走意图门控。
     let cu_prefix = {
       let locked = self.inner.lock().await;
-      Self::build_context_desktop_prompt(&locked).unwrap_or_default()
+      Self::build_context_desktop_prompt(&locked, ControlPromptIntent::CONTINUATION)
+        .unwrap_or_default()
     };
     let effective_followup = if key.provider_id.is_muse() {
       Self::build_muse_direct_prompt(&prep.3, &followup_prompt).unwrap_or(followup_prompt)
@@ -2948,5 +3103,147 @@ impl SessionManager {
       let _ = download_id;
       Err("当前平台不支持打开本地文件夹".to_string())
     }
+  }
+}
+
+#[cfg(test)]
+mod control_prompt_gate_tests {
+  use super::*;
+
+  fn assemble(intent: ControlPromptIntent) -> String {
+    SessionManager::assemble_control_prompt(Some("macOS"), &[], true, intent)
+      .unwrap_or_default()
+  }
+
+  #[test]
+  fn ordinary_dispatch_gets_no_control_protocol() {
+    let intent =
+      SessionManager::detect_control_prompt_intent(&["查一下上游有没有更新"], false);
+    assert_eq!(intent, ControlPromptIntent::NONE);
+    let prompt = assemble(intent);
+    assert!(!prompt.contains("手机控制协议"), "{prompt}");
+    assert!(!prompt.contains("电脑控制协议"), "{prompt}");
+  }
+
+  #[test]
+  fn phone_words_get_phone_protocol_only() {
+    for text in ["帮我截图看看", "操控手机打开微信", "读屏看一下当前界面"] {
+      let intent = SessionManager::detect_control_prompt_intent(&[text], false);
+      assert!(intent.phone && !intent.desktop, "{text}: {intent:?}");
+      let prompt = assemble(intent);
+      assert!(prompt.contains("手机控制协议"), "{text}");
+      assert!(!prompt.contains("电脑控制协议"), "{text}");
+    }
+  }
+
+  #[test]
+  fn desktop_words_get_desktop_protocol_only() {
+    for text in ["操控电脑打开浏览器", "用鼠标键盘操作桌面", "把电脑截图发我"] {
+      let intent = SessionManager::detect_control_prompt_intent(&[text], false);
+      assert!(intent.desktop && !intent.phone, "{text}: {intent:?}");
+      let prompt = assemble(intent);
+      assert!(prompt.contains("电脑控制协议"), "{text}");
+      assert!(!prompt.contains("手机控制协议"), "{text}");
+    }
+  }
+
+  #[test]
+  fn continuation_keeps_both_protocols() {
+    let intent = SessionManager::detect_control_prompt_intent(
+      &["[本机控制执行结果]\n截图已完成，请继续下一步"],
+      false,
+    );
+    assert_eq!(intent, ControlPromptIntent::CONTINUATION);
+    let prompt = assemble(intent);
+    assert!(prompt.contains("手机控制协议"));
+    assert!(prompt.contains("电脑控制协议"));
+    let prompt = assemble(ControlPromptIntent::CONTINUATION);
+    assert!(prompt.contains("手机控制协议") && prompt.contains("电脑控制协议"));
+  }
+
+  #[test]
+  fn commander_dispatch_gates_per_member() {
+    // 用户原话提了截图，但派给这位成员的活只是查更新：不注入。
+    let intent = SessionManager::control_intent_for_group_member(
+      "截图看看，再查上游更新",
+      Some("你负责查上游更新并汇报"),
+      true,
+    );
+    assert_eq!(intent, ControlPromptIntent::NONE);
+    // 派活明确让这位成员截图：注入手机协议。
+    let intent = SessionManager::control_intent_for_group_member(
+      "截图看看，再查上游更新",
+      Some("你负责截图并描述当前界面"),
+      true,
+    );
+    assert!(intent.phone && !intent.desktop);
+    // 派活指代原请求时回看用户原话。
+    let intent = SessionManager::control_intent_for_group_member(
+      "帮我截图",
+      Some("按老大要求执行"),
+      true,
+    );
+    assert!(intent.phone);
+    // 非指挥官模式：成员直接面对用户原话。
+    let intent =
+      SessionManager::control_intent_for_group_member("帮我截图", None, false);
+    assert!(intent.phone);
+    let intent =
+      SessionManager::control_intent_for_group_member("查上游更新", None, false);
+    assert_eq!(intent, ControlPromptIntent::NONE);
+  }
+
+  #[test]
+  fn direct_chat_relaxed_keywords() {
+    for text in ["截个图", "帮我点一下那个按钮", "往下滑看看"] {
+      let intent = SessionManager::detect_control_prompt_intent(&[text], true);
+      assert!(intent.phone, "{text}: {intent:?}");
+    }
+    // 严格口径（群聊）下「点一下」不触发，避免普通派活误注入。
+    let intent =
+      SessionManager::detect_control_prompt_intent(&["点一下链接看看"], false);
+    assert_eq!(intent, ControlPromptIntent::NONE);
+    // 「回到桌面」是手机动作，不带桌面协议。
+    let intent = SessionManager::detect_control_prompt_intent(&["回到桌面"], true);
+    assert!(intent.phone && !intent.desktop, "{intent:?}");
+  }
+
+  #[test]
+  fn negated_and_unavailable_capability_get_no_protocol() {
+    let intent =
+      SessionManager::detect_control_prompt_intent(&["不要截图，只查上游更新"], false);
+    assert_eq!(intent, ControlPromptIntent::NONE);
+    // 意图命中但手机未配对/已关闭：不拼手机协议。
+    let intent = SessionManager::detect_control_prompt_intent(&["截图"], false);
+    let prompt =
+      SessionManager::assemble_control_prompt(None, &[], false, intent).unwrap_or_default();
+    assert!(!prompt.contains("手机控制协议"));
+  }
+
+  #[test]
+  fn extended_negations_get_no_protocol() {
+    for text in ["没必要截图，只查上游更新", "不需要操控手机", "不必读屏"] {
+      let intent = SessionManager::detect_control_prompt_intent(&[text], false);
+      assert_eq!(intent, ControlPromptIntent::NONE, "{text}: {intent:?}");
+    }
+  }
+
+  #[test]
+  fn extended_referential_dispatch_looks_back_at_raw_request() {
+    for stage in ["按老板要求执行", "如上所述，照刚才的来"] {
+      let intent = SessionManager::control_intent_for_group_member(
+        "帮我操控手机打开微信",
+        Some(stage),
+        true,
+      );
+      assert!(intent.phone, "{stage}: {intent:?}");
+    }
+    // 无指代词的普通派活不回看原话，不整群连带注入。
+    let intent = SessionManager::control_intent_for_group_member(
+      "帮我操控手机打开微信",
+      Some("查一下上游有没有更新"),
+      true,
+    );
+    assert_eq!(intent, ControlPromptIntent::NONE);
   }
 }

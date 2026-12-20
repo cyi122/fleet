@@ -4007,7 +4007,15 @@ impl SessionManager {
     } else {
       None
     };
-    let desktop_section = Self::build_context_desktop_prompt(&locked);
+    // 控制协议意图门控：群聊默认不注入，只有本轮派活/原话明确
+    // 操控手机或电脑的那位成员才带对应协议（见
+    // control_intent_for_group_member），避免普通派活被协议带偏。
+    let control_intent = Self::control_intent_for_group_member(
+      raw_user_content,
+      stage_clean,
+      group.workflow_mode == GroupWorkflowMode::Commander && stage_clean.is_some(),
+    );
+    let desktop_section = Self::build_context_desktop_prompt(&locked, control_intent);
 
     let mut cutoff = group
       .messages

@@ -181,4 +181,13 @@ check("看群聊时该群新消息 -> 抑制；alert/test 不抑制", () => {
   assert.equal(isViewingNotificationTarget(null, { kind: "group", groupId: "g1" }), false);
 });
 
+check("记住选择：成员互不串（A选网页 B选协议各自恢复）", () => {
+  assert.equal(resolveUsesNativeDirectStage(muse({ directModePref: "web" }), true, true), false);
+  assert.equal(resolveUsesNativeDirectStage(muse({ directModePref: "proto" }), false, true), true);
+});
+check("记录损坏（非法值）回退默认不卡", () => {
+  assert.equal(resolveUsesNativeDirectStage(muse({ directModePref: "garbage" }), false, true), false);
+  assert.equal(resolveUsesNativeDirectStage(muse({ directModePref: "garbage" }), true, true), true);
+});
+
 console.log(`\n${passed} passed`);
