@@ -102,6 +102,64 @@ struct LatestPlatformAsset {
   size: Option<u64>,
 }
 
+
+/// 检查更新说明只给人话：latest.json 的 notes 曾被 CI 写成 git log
+/// （"- ci: ..." 提交记录墙）。无新版本返回空（界面显示已是最新）；
+/// 提交记录行整行丢弃，剩下的人话去重保留。与前端 update-notes.ts 同口径。
+fn is_commit_log_line(line: &str) -> bool {
+  let clean = line.trim().trim_start_matches(['-', '*', '•']).trim_start();
+  if clean.is_empty() {
+    return true;
+  }
+  let lower = clean.to_ascii_lowercase();
+  for prefix in [
+    "ci", "fix", "feat", "docs", "chore", "refactor", "test", "tests", "build", "perf",
+    "style", "revert", "merge", "release",
+  ] {
+    if let Some(rest) = lower.strip_prefix(prefix) {
+      let rest = rest.trim_start_matches('!');
+      if rest.starts_with(':') {
+        return true;
+      }
+      if rest.starts_with('(') {
+        if let Some(close) = rest.find(')') {
+          if rest[close + 1..].trim_start_matches('!').starts_with(':') {
+            return true;
+          }
+        }
+      }
+    }
+  }
+  // "... (local 173ba0d)" 带本地提交哈希标注的行也是提交记录。
+  if lower.ends_with(')') {
+    if let Some(open) = lower.rfind("(local ") {
+      let hash = &lower[open + 7..lower.len() - 1];
+      if hash.len() >= 6 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        return true;
+      }
+    }
+  }
+  false
+}
+
+fn human_release_notes(raw: &str, has_update: bool) -> String {
+  if !has_update {
+    return String::new();
+  }
+  let mut seen = std::collections::HashSet::new();
+  let mut kept = Vec::new();
+  for line in raw.lines() {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || is_commit_log_line(trimmed) {
+      continue;
+    }
+    if seen.insert(trimmed.to_string()) {
+      kept.push(trimmed);
+    }
+  }
+  kept.join("\n")
+}
+
 fn clean_version(raw: &str) -> &str {
   raw.trim().trim_start_matches(['v', 'V'])
 }
@@ -298,7 +356,7 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
           latest_version
         },
         has_update,
-        release_notes: manifest.notes,
+        release_notes: human_release_notes(&manifest.notes, has_update),
         pub_date: manifest.pub_date,
         download_url: asset.map(|a| a.url.clone()),
         sha256: asset.and_then(|a| extract_sha256_digest(a.sha256.as_deref())),
@@ -889,5 +947,36 @@ pub async fn open_external_url(app: &AppHandle, raw_url: &str) -> Result<(), Str
   #[cfg(mobile)]
   {
     crate::platform::mobile::open_external_url(app, parsed.as_str()).await
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::{human_release_notes, is_commit_log_line};
+
+  #[test]
+  fn commit_log_notes_are_dropped() {
+    let raw = "- ci: fresh iOS rust-cache key for Xcode 16.4\n- fix: stable batch 0.3.9 check build (local 173ba0d)\n- docs: README 更新到 v0.3.8 最新版";
+    assert_eq!(human_release_notes(raw, true), "");
+  }
+
+  #[test]
+  fn no_update_shows_no_notes() {
+    assert_eq!(human_release_notes("修复键盘自动弹。", false), "");
+  }
+
+  #[test]
+  fn human_notes_kept_and_deduped() {
+    let raw = "修复键盘自动弹。\n- fix: keyboard\n修复键盘自动弹。\n多气泡拆分。";
+    assert_eq!(
+      human_release_notes(raw, true),
+      "修复键盘自动弹。\n多气泡拆分。"
+    );
+  }
+
+  #[test]
+  fn scoped_commit_prefix_is_commit_line() {
+    assert!(is_commit_log_line("- feat(phone): layer 2"));
+    assert!(!is_commit_log_line("- 修复：键盘自动弹"));
   }
 }

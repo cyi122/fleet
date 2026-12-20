@@ -36,6 +36,7 @@ import {
   shouldIncrementUnreadForNotification,
   unreadKeyForViewingTarget,
 } from "./focus-gate";
+import { humanReleaseNotes } from "./update-notes";
 
 // 首次启动默认语言纠正：i18n 的旧判定「非 zh 即 en」会把日文等
 // 设备判成英文，界面大半中文、已翻译按钮变英文（「完成」→Done）。
@@ -7174,7 +7175,7 @@ function renderUpdateModal(): string {
             ? `<span>→</span><span class="update-version-pill latest">${tHtml("最新 v{0}", escapeHtml(res.latestVersion))}</span>`
             : ""
         }
-        ${res.size ? `<span class="update-size-label">${escapeHtml(formatBytes(res.size))}</span>` : ""}
+        ${hasUpdate && res.size ? `<span class="update-size-label">${escapeHtml(formatBytes(res.size))}</span>` : ""}
       </div>
     `
     : updateState.error
@@ -7189,14 +7190,15 @@ function renderUpdateModal(): string {
       </div>
     `;
   } else if (res) {
-    const noteText = res.releaseNotes.trim();
+    // 只展示人话更新内容：提交记录行过滤掉，无更新时为空。
+    const noteText = humanReleaseNotes(res.releaseNotes, hasUpdate);
     if (hasUpdate) {
       bodyHtml += `<div class="update-notes">${escapeHtml(noteText || t("包含稳定性改进与问题修复。"))}</div>`;
       if (!res.downloadUrl) {
         bodyHtml += `<div class="modal-desc">${tHtml("当前发布尚未包含本平台自动安装包，请点击「发布页」手动下载。")}</div>`;
       }
     } else {
-      bodyHtml += `<div class="modal-desc">${escapeHtml(noteText || t("当前已是最新版本。"))}</div>`;
+      bodyHtml += `<div class="modal-desc">${escapeHtml(t("当前已是最新版本。"))}</div>`;
     }
   }
 

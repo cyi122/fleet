@@ -18,6 +18,7 @@ import {
   shouldIncrementUnreadForNotification,
   unreadKeyForViewingTarget,
 } from "../src/focus-gate.ts";
+import { humanReleaseNotes, isCommitLogLine } from "../src/update-notes.ts";
 import { readFileSync } from "node:fs";
 
 let passed = 0;
@@ -386,6 +387,27 @@ check("styles.css 接线：输入框容器纵向排布、字数统计留位", ()
   const tail = css.slice(css.lastIndexOf("输入框占位/附件重叠修正"));
   assert.match(tail, /flex-direction: column/);
   assert.match(tail, /padding-right: 56px/);
+});
+
+
+check("检查更新说明：提交记录过滤、无更新为空、人话保留去重", () => {
+  const commitWall = [
+    "- ci: fresh iOS rust-cache key for Xcode 16.4",
+    "- ci: pin DEVELOPER_DIR to Xcode 16.4 for iOS build",
+    "- fix: stable batch 0.3.9 check build (local 173ba0d)",
+    "- docs: README 更新到 v0.3.8 最新版",
+  ].join("\n");
+  assert.equal(humanReleaseNotes(commitWall, true), "");
+  assert.equal(humanReleaseNotes("修复键盘自动弹。", false), "");
+  assert.equal(
+    humanReleaseNotes("修复键盘自动弹。\n- fix: keyboard\n修复键盘自动弹。\n多气泡拆分。", true),
+    "修复键盘自动弹。\n多气泡拆分。"
+  );
+  assert.equal(isCommitLogLine("- feat(phone): layer 2"), true);
+  assert.equal(isCommitLogLine("- 修复：键盘自动弹"), false);
+  const main = readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
+  assert.match(main, /humanReleaseNotes\(res\.releaseNotes, hasUpdate\)/);
+  assert.doesNotMatch(main, /noteText \|\| t\("当前已是最新版本。"\)/);
 });
 
 console.log(`\n${passed} passed`);
