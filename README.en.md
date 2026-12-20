@@ -14,6 +14,14 @@
 
 A cross-platform (iOS / Android / Windows; macOS builds from source) multi-account isolation and multi-agent group orchestration app built with Tauri 2. Installed app name: **舰队 (Fleet)**. Bring Muse, ChatGPT, Doubao, Qwen, DeepSeek, Gemini and more into one group chat. Free and open source, no membership, and no built-in API keys or quota — you add your own keys. Fork of [@ldjx7](https://github.com/ldjx7)'s [multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager), Apache-2.0, attribution retained.
 
+## What's New in v0.3.10 (latest)
+- Keyboard / Done: opening a chat no longer pops the keyboard up; it appears when you tap the input, and the Done button above the keyboard no longer gets in the way.
+- Multiple bubbles: consecutive messages from a member show as separate bubbles instead of crowding or overwriting each other.
+- Banner & unread dots: new-message banners are more accurate; unread dots clear once read and stay until you do.
+- Long messages: long replies display and scroll more steadily, without freezing, jumping or truncation.
+- Update check: human-readable notes only, no commit log; no false new-version prompt when already current.
+- No built-in keys: the app ships with no API keys. Bring your own key for API members; web members just sign in. Downloads: [Releases](https://github.com/cyi122/fleet/releases/tag/v0.3.10) (iOS `.ipa` self-sign / Android `.apk` / Windows `setup.exe` / macOS `.dmg`).
+
 ## What's New in v0.3.2
 
 - **Second-bubble fix**: when Muse / Xiaodou send two messages in a row, both arrive (streaming-chunk overwrite and history-pullback mis-anchoring fixed, covered by protocol-frame tests).
