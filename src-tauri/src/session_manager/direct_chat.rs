@@ -1120,6 +1120,15 @@ impl SessionManager {
         msg.pending_approval = ap_opt;
       }
       let has_content = !msg.content.trim().is_empty() || !msg.media.is_empty();
+      // 流式时正在看单聊且已有内容 = 已看；Done 晚到不再补横幅。
+      self.mark_reply_seen_if_viewing(
+        format!("direct:{}:{account_uuid}:{msg_id}", provider_id.as_str()),
+        "direct",
+        Some(provider_id.as_str()),
+        Some(account_uuid),
+        None,
+        has_content && msg.role == "assistant",
+      );
       // 审批出现必须提醒：群聊路径早有通知，单聊只有 Done 通知，
       // 用户不在这个会话里就只看到「思考中」挂着（真机反馈）。
       // notify_ai_reply 内部会抑制「正在看同一会话」的系统弹窗。
@@ -1144,6 +1153,10 @@ impl SessionManager {
         && status == GroupReplyStatus::Done
         && msg.role == "assistant"
         && has_content
+        && !self.take_reply_seen(&format!(
+          "direct:{}:{account_uuid}:{msg_id}",
+          provider_id.as_str()
+        ))
       {
         let preview = Self::format_notification_preview(
           &msg.content, !msg.media.is_empty(), self.ui_english.load(Ordering::Relaxed),

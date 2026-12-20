@@ -114,6 +114,53 @@
     ));
   }
 
+  #[test]
+  fn reply_seen_marked_only_when_viewing_with_content() {
+    // 2026-12-20 真机：群里看完流式内容返回主界面，Done 晚到
+    // 补弹横幅。流式有内容且正在看该群才记已看，Done 时抑制；
+    // 只看到空占位或没在看，不记，内容后到仍正常提醒。
+    assert!(SessionManager::reply_seen_should_mark(
+      Some("group:g1"),
+      "group",
+      None,
+      None,
+      Some("g1"),
+      true
+    ));
+    assert!(!SessionManager::reply_seen_should_mark(
+      Some("group:g1"),
+      "group",
+      None,
+      None,
+      Some("g1"),
+      false
+    ));
+    assert!(!SessionManager::reply_seen_should_mark(
+      None,
+      "group",
+      None,
+      None,
+      Some("g1"),
+      true
+    ));
+    assert!(!SessionManager::reply_seen_should_mark(
+      Some("group:g2"),
+      "group",
+      None,
+      None,
+      Some("g1"),
+      true
+    ));
+    assert!(SessionManager::reply_seen_should_mark(
+      Some("direct:muse:u1"),
+      "direct",
+      Some("muse"),
+      Some("u1"),
+      None,
+      true
+    ));
+  }
+
   #[tokio::test]
   async fn reorder_accounts_updates_only_target_provider_and_validates() {
     let temp_dir = std::env::temp_dir().join(format!("maam-reorder-test-{}", Uuid::new_v4()));

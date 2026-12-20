@@ -28,6 +28,22 @@ import {
   resolveUsesNativeDirectStage,
   type ViewingTarget,
 } from "./direct-mode";
+import { mayRestoreInputFocus } from "./focus-gate";
+
+// 用户亲手点按可编辑输入框的时刻（id -> 时间戳）。全量渲染恢复焦点
+// 只认这个，不认 userActivation（任意点按后数秒内都为 true，成员
+// 回复落进窗口会误弹键盘）。
+const lastInputTapAt = new Map<string, number>();
+document.addEventListener(
+  "pointerdown",
+  (ev) => {
+    const el = ev.target as HTMLElement | null;
+    if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA") && el.id) {
+      lastInputTapAt.set(el.id, Date.now());
+    }
+  },
+  true
+);
 import {
   attachLiquidLens,
   animateModalMorphClose,
@@ -14481,15 +14497,15 @@ function render(): void {
       | HTMLTextAreaElement
       | null;
     // 不抢焦点：iOS 上用户下滑收起键盘后元素仍是 activeElement，后台
-    // 流式/状态渲染若无条件 refocus 会把键盘重新弹起。仅当键盘确实开着
-    // （ios-kb-open）或本次渲染源于用户激活（刚点按输入框）才恢复焦点。
-    const mayRestoreFocus =
-      snapshot.platform !== "ios" ||
-      document.documentElement.classList.contains("ios-kb-open") ||
-      Boolean(
-        (navigator as Navigator & { userActivation?: { isActive?: boolean } })
-          .userActivation?.isActive
-      );
+    // 流式/状态渲染若 refocus 会把键盘重新弹起（成员回复自动拉起
+    // 输入法）。仅键盘确实开着（ios-kb-open）或用户刚亲手点了这个
+    // 输入框才恢复；userActivation 任意点按后数秒内都为 true，不能用。
+    const tapAt = lastInputTapAt.get(accountInputSelection.id);
+    const mayRestoreFocus = mayRestoreInputFocus({
+      platform: snapshot.platform,
+      keyboardOpen: document.documentElement.classList.contains("ios-kb-open"),
+      msSinceInputTap: tapAt === undefined ? null : Date.now() - tapAt,
+    });
     if (mayRestoreFocus) input?.focus({ preventScroll: true });
     if (
       mayRestoreFocus &&

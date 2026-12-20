@@ -950,6 +950,13 @@ pub struct SessionManager {
   /// 及上报时刻。移动端 Focused 事件不可靠，横幅抑制以此为准，
   /// 90s 未续报自动过期（前端前台 30s 心跳、切后台上报 None）。
   frontend_viewing: std::sync::Mutex<Option<(String, std::time::Instant)>>,
+  /// 流式期间用户正在看该对话、已看到有内容的回复消息 key
+  /// （"group:{gid}:{msg}" / "direct:{pid}:{uuid}:{msg}"）。
+  /// 通知在 Done 跃迁时才发，若用户看完流式内容后离开、Done 晚到，
+  /// 只按通知时刻的查看状态判定会补弹已看消息的横幅并加未读
+  /// （2026-12-20 真机：17:30 的消息 17:35 返回主界面后弹横幅）。
+  /// Done 时命中此集合则不发通知并移除。
+  seen_reply_messages: std::sync::Mutex<HashSet<String>>,
   ui_english: AtomicBool,
   notification_seq: std::sync::atomic::AtomicI32,
   notification_targets: std::sync::Mutex<HashMap<i32, NotificationClickTarget>>,
@@ -1055,6 +1062,7 @@ impl SessionManager {
       protocol_capture: AtomicBool::new(false),
       main_window_focused: AtomicBool::new(true),
       frontend_viewing: std::sync::Mutex::new(None),
+      seen_reply_messages: std::sync::Mutex::new(HashSet::new()),
       ui_english: AtomicBool::new(false),
       notification_seq: std::sync::atomic::AtomicI32::new(100),
       notification_targets: std::sync::Mutex::new(HashMap::new()),
@@ -1539,6 +1547,54 @@ impl SessionManager {
       }
       _ => false,
     }
+  }
+
+  /// 回复更新时若用户正在看该对话且已有内容，记为已看；
+  /// Done 晚到时据此抑制补弹。无内容不记，避免只看到占位就离开、
+  /// 内容后到却被误抑制。
+  pub(super) fn reply_seen_should_mark(
+    viewing: Option<&str>,
+    kind: &str,
+    provider_id: Option<&str>,
+    account_uuid: Option<&str>,
+    group_id: Option<&str>,
+    has_content: bool,
+  ) -> bool {
+    has_content
+      && Self::frontend_viewing_matches(viewing, kind, provider_id, account_uuid, group_id)
+  }
+
+  pub(super) fn mark_reply_seen_if_viewing(
+    &self,
+    seen_key: String,
+    kind: &str,
+    provider_id: Option<&str>,
+    account_uuid: Option<&str>,
+    group_id: Option<&str>,
+    has_content: bool,
+  ) {
+    if !has_content
+      || !self.frontend_is_viewing(kind, provider_id, account_uuid, group_id)
+    {
+      return;
+    }
+    if let Ok(mut seen) = self.seen_reply_messages.lock() {
+      // 防无界增长：异常路径没走到 Done 的残留定期清掉。
+      if seen.len() > 512 {
+        seen.clear();
+      }
+      seen.insert(seen_key);
+    }
+  }
+
+  /// Done 跃迁时取走已看标记：命中说明内容流式时已被看到，
+  /// 不再发完成通知（横幅与未读都不补）。
+  pub(super) fn take_reply_seen(&self, seen_key: &str) -> bool {
+    self
+      .seen_reply_messages
+      .lock()
+      .map(|mut seen| seen.remove(seen_key))
+      .unwrap_or(false)
   }
 
   pub fn set_ui_language(&self, english: bool) {

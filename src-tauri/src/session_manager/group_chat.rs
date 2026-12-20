@@ -3072,13 +3072,22 @@ impl SessionManager {
           task.has_dispatch = has_dispatch;
         }
       }
+      let has_content = !m.content.trim().is_empty() || !m.media.is_empty();
+      // 流式时正在看群聊且已有内容 = 已看；Done 晚到不再补横幅。
+      self.mark_reply_seen_if_viewing(
+        format!("group:{group_id}:{msg_id}"),
+        "group",
+        None,
+        None,
+        Some(group_id),
+        has_content && m.role == "assistant",
+      );
       if !changed && !persist {
         return true;
       }
       if text_only && Self::emit_stream_text(app, &format!("group:{group_id}"), msg_id, &m.content) {
         return true;
       }
-      let has_content = !m.content.trim().is_empty() || !m.media.is_empty();
       let notify_info = if prev_status != GroupReplyStatus::WaitingApproval
         && status == GroupReplyStatus::WaitingApproval
         && m.role == "assistant"
@@ -3100,6 +3109,7 @@ impl SessionManager {
         && status == GroupReplyStatus::Done
         && m.role == "assistant"
         && has_content
+        && !self.take_reply_seen(&format!("group:{group_id}:{msg_id}"))
       {
         let preview = Self::format_notification_preview(
           &m.content, !m.media.is_empty(), self.ui_english.load(Ordering::Relaxed),

@@ -10,6 +10,7 @@ import {
   groupViewingTarget,
   isViewingNotificationTarget,
 } from "../src/direct-mode.ts";
+import { mayRestoreInputFocus } from "../src/focus-gate.ts";
 
 let passed = 0;
 function check(name, fn) {
@@ -188,6 +189,20 @@ check("记住选择：成员互不串（A选网页 B选协议各自恢复）", (
 check("记录损坏（非法值）回退默认不卡", () => {
   assert.equal(resolveUsesNativeDirectStage(muse({ directModePref: "garbage" }), false, true), false);
   assert.equal(resolveUsesNativeDirectStage(muse({ directModePref: "garbage" }), true, true), true);
+});
+
+check("iOS 键盘收起+没点输入框 -> 不恢复焦点（成员回复不弹键盘）", () => {
+  assert.equal(mayRestoreInputFocus({ platform: "ios", keyboardOpen: false, msSinceInputTap: null }), false);
+  assert.equal(mayRestoreInputFocus({ platform: "ios", keyboardOpen: false, msSinceInputTap: 3000 }), false);
+});
+check("iOS 键盘开着 -> 恢复焦点（输入中不丢）", () => {
+  assert.equal(mayRestoreInputFocus({ platform: "ios", keyboardOpen: true, msSinceInputTap: null }), true);
+});
+check("iOS 刚亲手点输入框 -> 恢复焦点（重建丢焦点瞬间）", () => {
+  assert.equal(mayRestoreInputFocus({ platform: "ios", keyboardOpen: false, msSinceInputTap: 100 }), true);
+});
+check("非 iOS 保持原行为", () => {
+  assert.equal(mayRestoreInputFocus({ platform: "macos", keyboardOpen: false, msSinceInputTap: null }), true);
 });
 
 console.log(`\n${passed} passed`);
