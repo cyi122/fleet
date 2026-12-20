@@ -2548,7 +2548,9 @@ impl SessionManager {
       let mut last_pushed_is_transient = false;
       let mut poll_eval_misses = 0usize;
       let mut delivered_context = Some(context_ids);
-      for _ in 0..420 {
+      // 圈数须覆盖排队延长等待上限（QUEUE_WAIT_CAP_MS=240s）：
+      // 620*450ms≈279s。常规超时由 JS 轮询先判，外层只兜底。
+      for _ in 0..620 {
         tokio::time::sleep(std::time::Duration::from_millis(450)).await;
         let res = match Self::eval_json_callback(&wv, &poll_js).await {
           Some(v) => {
@@ -2581,18 +2583,26 @@ impl SessionManager {
         };
 
         let state = res.get("state").and_then(|v| v.as_str()).unwrap_or("streaming");
-        let is_transient = res.get("transient").and_then(|v| v.as_bool()).unwrap_or(false);
+        let mut is_transient = res.get("transient").and_then(|v| v.as_bool()).unwrap_or(false);
         let raw_text = res
           .get("text")
           .and_then(|v| v.as_str())
           .unwrap_or("")
           .trim()
           .to_string();
-        let text = if is_transient {
+        let mut text = if is_transient {
           raw_text
         } else {
-          Self::clean_extracted_reply_text(&raw_text)
+          // 剥头部站点警告（额度/模型切换/免责声明横幅），只剥头部。
+          crate::site_adapters::strip_leading_site_warning(
+            &Self::clean_extracted_reply_text(&raw_text),
+          )
         };
+        // 排队兜底：JS 没标 transient 时，纯排队提示也不许当回复。
+        if !is_transient && crate::site_adapters::is_queue_status_text(&text) {
+          is_transient = true;
+          text = crate::site_adapters::queue_progress_text(&text);
+        }
         let err_opt = res
           .get("error")
           .and_then(|v| v.as_str())
@@ -2969,9 +2979,12 @@ impl SessionManager {
             return None;
           }
           _ => {
-            if !is_transient && !text.is_empty() && text != last_pushed_text {
+            // transient 进度（排队等待等）也要推给气泡显示，
+            // 否则排队期间只剩「思考中」、看不出在等什么；
+            // last_pushed_is_transient 保证它不被当最终回复。
+            if !text.is_empty() && text != last_pushed_text {
               last_pushed_text = text.clone();
-              last_pushed_is_transient = false;
+              last_pushed_is_transient = is_transient;
               if !self
                 .update_group_message_state(
                   app,
@@ -3985,18 +3998,26 @@ impl SessionManager {
       };
       eval_misses = 0;
       let state = res.get("state").and_then(|v| v.as_str()).unwrap_or("streaming");
-      let is_transient = res.get("transient").and_then(|v| v.as_bool()).unwrap_or(false);
+      let mut is_transient = res.get("transient").and_then(|v| v.as_bool()).unwrap_or(false);
       let raw_text = res
         .get("text")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim()
         .to_string();
-      let text = if is_transient {
+      let mut text = if is_transient {
         raw_text
       } else {
-        Self::clean_extracted_reply_text(&raw_text)
+        // 剥头部站点警告（额度/模型切换/免责声明横幅），只剥头部。
+        crate::site_adapters::strip_leading_site_warning(
+          &Self::clean_extracted_reply_text(&raw_text),
+        )
       };
+      // 排队兜底：JS 没标 transient 时，纯排队提示也不许当回复。
+      if !is_transient && crate::site_adapters::is_queue_status_text(&text) {
+        is_transient = true;
+        text = crate::site_adapters::queue_progress_text(&text);
+      }
       let err_opt = res
         .get("error")
         .and_then(|v| v.as_str())

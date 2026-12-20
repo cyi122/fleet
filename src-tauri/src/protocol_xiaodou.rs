@@ -1,7 +1,7 @@
 use crate::platform::{new_reqwest_client_builder, ImportedCookieSpec};
 use crate::protocol_client::{
-  build_protocol_http_client, classify_media_kind, extract_markdown_media, DirectUploadAttachment,
-  ProtocolOutcome, ProtocolReply, CHROME_UA,
+  build_protocol_http_client, build_protocol_stream_http_client, classify_media_kind,
+  extract_markdown_media, DirectUploadAttachment, ProtocolOutcome, ProtocolReply, CHROME_UA,
 };
 use base64::Engine as _;
 use crate::storage::{GroupMediaAttachment, QuotaDetail};
@@ -2455,7 +2455,13 @@ pub async fn send_and_stream_reply(
       return ProtocolOutcome::FallbackWebView(error);
     }
   }
-  let mut resp = match client
+  // 流式专用客户端（读闲置超时 180s、无总超时）：共用 client 的
+  // 120s 是含响应体的总超时，长回复生成超 120s 尾部被硬切断。
+  let stream_client = match build_protocol_stream_http_client(proxy_url, 180) {
+    Ok(c) => c,
+    Err(e) => return ProtocolOutcome::FallbackWebView(e),
+  };
+  let mut resp = match stream_client
     .post(chat_url)
     .headers(json_headers(cookie_header, "text/event-stream"))
     .json(&body)
@@ -2520,6 +2526,10 @@ pub async fn send_and_stream_reply(
   let mut finished_at: Option<Instant> = None;
   let mut last_growth_at: Option<Instant> = None;
   let mut last_growth_sig: (usize, usize) = (0, 0);
+  // 流是否干净结束（收到终帧/正常 EOF）：异常断流时回复可能
+  // 还在生成，回拉确认要更耐心，见下方 pullback 节奏。
+  let mut stream_clean_finish = false;
+  let mut line_overflow = false;
   loop {
     let chunk_res = if let Some(fin) = finished_at {
       let silence_deadline =
@@ -2540,27 +2550,51 @@ pub async fn send_and_stream_reply(
     };
     match chunk_res {
       Ok(Some(bytes)) => {
-        for &b in bytes.iter() {
-          if b == b'\n' {
-            if line_buf.last() == Some(&b'\r') {
-              line_buf.pop();
+        // 按行切片拼接（不逐字节）：累计快照帧随长回复变大，
+        // 逐字节循环 + 每 chunk 全文 combined 是长消息卡顿源。
+        let mut rest: &[u8] = &bytes;
+        loop {
+          match rest.iter().position(|&b| b == b'\n') {
+            Some(nl) => {
+              if !line_overflow {
+                line_buf.extend_from_slice(&rest[..nl]);
+              }
+              rest = &rest[nl + 1..];
+              if line_buf.last() == Some(&b'\r') {
+                line_buf.pop();
+              }
+              let line = String::from_utf8_lossy(&line_buf).to_string();
+              line_buf.clear();
+              line_overflow = false;
+              // 首行 BOM / 行首空格不许让第一帧（常是首字 delta）
+              // 因 strip_prefix 失败整帧丢失。
+              let line = line.trim_start_matches('\u{feff}').trim_start_matches(' ');
+              if line.is_empty() {
+                flush_frame(&mut cur_event, &mut cur_data_lines, &mut acc, &progress_tx);
+              } else if let Some(rest) = line.strip_prefix("event:") {
+                cur_event = rest.trim().to_string();
+              } else if let Some(rest) = line.strip_prefix("data:") {
+                cur_data_lines.push(rest.trim_start().to_string());
+              }
+              if rest.is_empty() {
+                break;
+              }
             }
-            let line = String::from_utf8_lossy(&line_buf).to_string();
-            line_buf.clear();
-            // 首行 BOM / 行首空格不许让第一帧（常是首字 delta）
-            // 因 strip_prefix 失败整帧丢失。
-            let line = line.trim_start_matches('\u{feff}').trim_start_matches(' ');
-            if line.is_empty() {
-              flush_frame(&mut cur_event, &mut cur_data_lines, &mut acc, &progress_tx);
-            } else if let Some(rest) = line.strip_prefix("event:") {
-              cur_event = rest.trim().to_string();
-            } else if let Some(rest) = line.strip_prefix("data:") {
-              cur_data_lines.push(rest.trim_start().to_string());
+            None => {
+              // 单行上限 64MiB（累计快照整段 JSON 随回复增长，
+              // 旧 4MiB 上限到顶直接 clear 缓冲，行尾残片被当
+              // 新行解析、整帧丢失）：超限后整行丢弃到换行止，
+              // 不污染后续帧。
+              if line_buf.len() + rest.len() <= 64 * 1024 * 1024 {
+                if !line_overflow {
+                  line_buf.extend_from_slice(rest);
+                }
+              } else {
+                line_overflow = true;
+                line_buf.clear();
+              }
+              break;
             }
-          } else if line_buf.len() < 4 * 1024 * 1024 {
-            line_buf.push(b);
-          } else {
-            line_buf.clear();
           }
         }
         let sig = (acc.combined_text().len(), acc.media.len());
@@ -2578,13 +2612,19 @@ pub async fn send_and_stream_reply(
           last_growth_at = finished_at;
         }
       }
-      Ok(None) => break,
+      Ok(None) => {
+        stream_clean_finish = acc.error_msg.is_none();
+        break;
+      }
       Err(e) => {
         // 读流失败不早期返回：历史里可能已有回复，继续走回拉兜底。
         eprintln!("[xiaodou] stream read error (fallthrough to pullback): {e}");
         break;
       }
     }
+  }
+  if acc.finished && acc.error_msg.is_none() {
+    stream_clean_finish = true;
   }
   if !line_buf.is_empty() {
     let line = String::from_utf8_lossy(&line_buf).to_string();
@@ -2657,16 +2697,26 @@ pub async fn send_and_stream_reply(
         stable_rounds = stable_rounds.saturating_add(1);
       }
       let elapsed = pull_started.elapsed();
+      // 异常断流（没收到终帧）时回复可能还在生成：回拉到的
+      // 只是生成中途的截断版，两轮稳定就定稿会把尾部丢掉，
+      // 故确认窗口拉长；干净结束保持原节奏不拖慢。
       let cap = if final_text.is_empty() {
         Duration::from_secs(20)
-      } else {
+      } else if stream_clean_finish {
         Duration::from_secs(12)
+      } else {
+        Duration::from_secs(45)
       };
       if elapsed >= cap {
         break;
       }
-      if stable_rounds >= 2
-        && elapsed >= Duration::from_millis(2500)
+      let (need_stable, need_elapsed) = if stream_clean_finish {
+        (2, Duration::from_millis(2500))
+      } else {
+        (4, Duration::from_secs(10))
+      };
+      if stable_rounds >= need_stable
+        && elapsed >= need_elapsed
         && !final_text.is_empty()
       {
         break;

@@ -28,7 +28,23 @@ import {
   resolveUsesNativeDirectStage,
   type ViewingTarget,
 } from "./direct-mode";
-import { mayRestoreInputFocus } from "./focus-gate";
+import {
+  mayRestoreInputFocus,
+  resolveDefaultLanguage,
+  shouldBlurRefocusOnInputTap,
+  shouldIncrementUnreadForNotification,
+  unreadKeyForViewingTarget,
+} from "./focus-gate";
+
+// 首次启动默认语言纠正：i18n 的旧判定「非 zh 即 en」会把日文等
+// 设备判成英文，界面大半中文、已翻译按钮变英文（「完成」→Done）。
+// 没存过选择且系统语言不是英文时切回中文（setLanguage 会落盘，
+// 之后以用户在设置里的选择为准）。
+try {
+  const savedLanguage = localStorage.getItem("maam_language");
+  const resolvedLanguage = resolveDefaultLanguage(savedLanguage, navigator.language);
+  if (resolvedLanguage !== getLanguage()) setLanguage(resolvedLanguage);
+} catch {}
 
 // 用户亲手点按可编辑输入框的时刻（id -> 时间戳）。全量渲染恢复焦点
 // 只认这个，不认 userActivation（任意点按后数秒内都为 true，成员
@@ -37,9 +53,57 @@ const lastInputTapAt = new Map<string, number>();
 document.addEventListener(
   "pointerdown",
   (ev) => {
-    const el = ev.target as HTMLElement | null;
-    if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA") && el.id) {
-      lastInputTapAt.set(el.id, Date.now());
+    const target = ev.target as HTMLElement | null;
+    if (!target) return;
+    // 点在输入框本体，或点在输入框容器（.composer-input-box 的
+    // 内边距/附件条空白处，字数统计 pointer-events:none 也落这里）
+    // 都算点输入框；附件删除等按钮不算。
+    let el = target.closest<HTMLInputElement | HTMLTextAreaElement>(
+      "input, textarea"
+    );
+    if (!el && !target.closest("button, a, img, [data-media-preview-btn]")) {
+      el =
+        target
+          .closest(".composer-input-box")
+          ?.querySelector<HTMLInputElement | HTMLTextAreaElement>(
+            "textarea, input"
+          ) ?? null;
+    }
+    if (!el || el.disabled || el.readOnly) return;
+    // 只处理会弹键盘的文本类输入；checkbox/file 等不碰焦点。
+    if (
+      el instanceof HTMLInputElement &&
+      !["", "text", "search", "password", "email", "url", "tel", "number"].includes(
+        el.type
+      )
+    ) {
+      return;
+    }
+    if (el.id) lastInputTapAt.set(el.id, Date.now());
+    const platform = document.documentElement.dataset.platform ?? "";
+    const keyboardOpen =
+      document.documentElement.classList.contains("ios-kb-open");
+    if (
+      shouldBlurRefocusOnInputTap({
+        platform,
+        keyboardOpen,
+        alreadyFocused: document.activeElement === el,
+      })
+    ) {
+      // iOS 收起键盘后元素仍是 activeElement，再点没有焦点变化、
+      // 系统不弹键盘。手势内 blur+refocus 制造焦点变化把键盘拉起，
+      // 光标位置保存后恢复。群回复到达不走这里，不会误弹。
+      const start = el.selectionStart;
+      const end = el.selectionEnd;
+      const direction = el.selectionDirection;
+      el.blur();
+      el.focus({ preventScroll: true });
+      try {
+        el.setSelectionRange(start, end, direction ?? undefined);
+      } catch {}
+    } else if (document.activeElement !== el && target !== el) {
+      // 点在容器空白处：原生不会聚焦，主动聚焦弹键盘。
+      el.focus({ preventScroll: true });
     }
   },
   true
@@ -1170,6 +1234,10 @@ let directTopicsOpen = false;
 // 页面隐藏时上报 null，后端另有 90s 过期兜底。
 function computeViewingTarget(): ViewingTarget | null {
   if (!snapshot || document.visibilityState !== "visible") return null;
+  // 桌面窗口被别的 app 盖住时 visibilityState 仍是 visible，但用户
+  // 没在看：按不在对话处理，横幅+红点照常。移动端 hasFocus 不可靠，
+  // 只以 visibilityState 为准。
+  if (!isMobilePlatform(snapshot.platform) && !document.hasFocus()) return null;
   if (modal.kind === "cue-auth") {
     return directViewingTarget(modal.providerId ?? "cue", modal.uuid);
   }
@@ -1179,7 +1247,10 @@ function computeViewingTarget(): ViewingTarget | null {
     if (isMobile && mobileGroupListOpen) return null;
     return groupViewingTarget(snapshot.activeGroupId);
   }
-  if (viewMode === "provider" && snapshot.activeAccount && !(isMobile && mobileTab !== "messages")) {
+  // 移动端单聊只以 cue-auth modal 呈现（上面已处理）；退回消息列表
+  // 后 activeAccount/viewMode 仍停在该账号，若照桌面口径上报，
+  // 心跳会一直续报「正在看」，后端横幅与前端未读红点全被抑制。
+  if (!isMobile && viewMode === "provider" && snapshot.activeAccount) {
     return directViewingTarget(snapshot.activeAccount.providerId, snapshot.activeAccount.uuid);
   }
   return null;
@@ -1311,26 +1382,11 @@ function incrementUnreadForTarget(key: string): void {
 
 function clearUnreadForActiveSelection(state: ManagerSnapshot | null): boolean {
   if (!state) return false;
-  // 只在真正在看该会话时清未读：移动端停在消息列表/我页时 activeAccount
-  // 仍有值，回前台就清会造成「响了通知却没未读角标」。
-  const isMobile = isMobilePlatform(state.platform);
-  if (viewMode === "groups" && state.activeGroupId) {
-    if (isMobile && mobileGroupListOpen) return false;
-    return clearUnreadForTarget(unreadKeyForGroup(state.activeGroupId));
-  }
-  if (viewMode === "provider" && state.activeAccount) {
-    if (isMobile) {
-      const viewingDirect =
-        modal.kind === "cue-auth" &&
-        modal.providerId === state.activeAccount.providerId &&
-        modal.uuid === state.activeAccount.uuid;
-      if (!viewingDirect) return false;
-    }
-    return clearUnreadForTarget(
-      unreadKeyForAccount(state.activeAccount.providerId, state.activeAccount.uuid)
-    );
-  }
-  return false;
+  // 只清真正在看的那个会话的未读，与横幅抑制共用 computeViewingTarget
+  // 口径：停在列表/我页、开着设置等弹窗时 activeAccount/activeGroupId
+  // 仍有值，照旧清会把刚到的未读红点清掉（响了通知却没角标）。
+  const key = unreadKeyForViewingTarget(computeViewingTarget());
+  return key ? clearUnreadForTarget(key) : false;
 }
 
 function renderUnreadBadgeHtml(count: number, cls = "wx-unread-badge"): string {
@@ -24008,25 +24064,10 @@ async function bootstrap(): Promise<void> {
     // 单聊 modal 时 viewMode 可能还停在 groups，导致正在看也弹/响。
     const viewing = computeViewingTarget();
     const viewingSame = isViewingNotificationTarget(viewing, p);
-    const viewingSameGroup = viewingSame && p.kind === "group";
-    const viewingSameDirect =
-      (viewingSame && p.kind === "direct") ||
-      (p.kind === "alert" &&
-        Boolean(p.providerId && p.accountUuid) &&
-        viewing === directViewingTarget(p.providerId!, p.accountUuid!));
     if (p.kind !== "test") {
-      // 正在看的会话来新消息不加未读，不依赖窗口焦点（移动端 windowFocused
-      // 可能误报 false，导致看完返回列表仍冒红角标）。
-      const isGroupSummarySync =
-        p.kind === "direct" && /结论摘要|群聊摘要同步/.test(`${p.title} ${p.body}`);
-      const shouldAddUnread = isGroupSummarySync
-        ? false
-        : p.kind === "group"
-          ? !viewingSameGroup
-          : p.kind === "direct" || p.kind === "alert"
-            ? !viewingSameDirect
-            : false;
-      if (shouldAddUnread) {
+      // 不在该对话才加未读红点，正在看不加；不依赖窗口焦点
+      // （移动端 windowFocused 可能误报 false）。
+      if (shouldIncrementUnreadForNotification(viewing, p)) {
         if (p.kind === "group" && p.groupId) {
           incrementUnreadForTarget(unreadKeyForGroup(p.groupId));
           rerenderPreservingScroll();
@@ -24471,12 +24512,17 @@ async function bootstrap(): Promise<void> {
       void maybeAutoCheckForUpdates();
     }
   });
-  // 后端查看目标 90s 过期兜底，前台静止时靠心跳续报。
+  // 后端查看目标 90s 过期兜底，前台静止时靠心跳续报。没在看时也要
+  // 续报 null：只在 viewing 非空时心跳会让离开对话前的旧目标在后端
+  // 挂满 90s，期间横幅被误抑制。
   window.setInterval(() => {
-    if (document.visibilityState === "visible" && computeViewingTarget()) {
+    if (document.visibilityState === "visible") {
       reportViewingTarget(true);
     }
   }, 30_000);
+  window.addEventListener("blur", () => {
+    window.setTimeout(() => reportViewingTarget(true), 0);
+  });
 }
 
 let imQrPollSeq = 0;

@@ -1262,8 +1262,14 @@ async fn poll_hark_reply(
   let mut last_emitted = String::new();
   let mut saw_change = pre_texts.is_none();
   let started_at = Instant::now();
-  let hard_deadline = started_at + Duration::from_secs(240);
+  // 硬上限与 Cue/Muse/Dot 对齐 600s：240s 到期直接 Fallback，
+  // 仍在生成的长回复整段丢失；闲置判定仍按活动延长，不拖死流。
+  let hard_deadline = started_at + Duration::from_secs(600);
   let mut idle_deadline = started_at + Duration::from_secs(90);
+  // 完成稳定性确认：job_status/isStreaming 滞后于 content 时，
+  // 首个「不活跃」轮次拿到的可能只是长回复的前半段。Complete
+  // 需连续两轮文本不变才定稿（约 +300ms），文本还在涨就继续等。
+  let mut pending_complete: Option<(String, Vec<Value>)> = None;
 
   while Instant::now() < idle_deadline && Instant::now() < hard_deadline {
     let query: Vec<(&str, String)> = vec![
@@ -1320,18 +1326,40 @@ async fn poll_hark_reply(
         }
         HarkPollDecision::Error(msg) => return ProtocolOutcome::FallbackWebView(msg),
         HarkPollDecision::Complete(text, media_items) => {
-          let media = resolve_hark_media_items(client, proxy_url, cookie_header, &media_items).await;
-          return ProtocolOutcome::Ok(ProtocolReply {
-            text,
-            media,
-            thread_url: Some(format!("https://app.hark.com/chat/{cid}")),
-          });
+          let stable = pending_complete
+            .as_ref()
+            .is_some_and(|(prev, _)| prev == &text);
+          if stable {
+            let media =
+              resolve_hark_media_items(client, proxy_url, cookie_header, &media_items).await;
+            return ProtocolOutcome::Ok(ProtocolReply {
+              text,
+              media,
+              thread_url: Some(format!("https://app.hark.com/chat/{cid}")),
+            });
+          }
+          pending_complete = Some((text, media_items));
         }
       }
+    } else {
+      // 又活跃起来了：之前的完成候选作废。
+      pending_complete = None;
     }
 
     let sleep_ms = if !last_emitted.is_empty() { 300 } else { 450 };
     tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+  }
+
+  // 截止时已有完成候选（只差一轮确认）：返回它，不整段丢弃。
+  if let Some((text, media_items)) = pending_complete {
+    if !text.trim().is_empty() {
+      let media = resolve_hark_media_items(client, proxy_url, cookie_header, &media_items).await;
+      return ProtocolOutcome::Ok(ProtocolReply {
+        text,
+        media,
+        thread_url: Some(format!("https://app.hark.com/chat/{cid}")),
+      });
+    }
   }
 
   ProtocolOutcome::FallbackWebView("Hark 协议拉取回复超时，切换 WebView 兜底".to_string())

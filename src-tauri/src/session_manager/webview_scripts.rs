@@ -3753,6 +3753,90 @@ pub(super) fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, pro
     .replace("__PROMPT__", &prompt_json)
 }
 
+/// 抓取清洗共用 JS：排队状态识别 + 头部站点警告剥离。
+/// 与 crate::site_adapters::{is_queue_status_text,
+/// strip_leading_site_warning} 同口径的 JS 版（网页成员共用，
+/// poll 与 sync-latest 两处 cleanChrome 注入同一份，避免漂移）。
+#[cfg_attr(not(desktop), allow(dead_code))]
+const CLEAN_CHROME_HELPERS_JS: &str = r#"
+    const isQueueStatusText = (txt) => {
+      const s = String(txt || '').trim();
+      if (!s || s.length > 120 || s.split(/\r?\n/).length > 3) return false;
+      if (/排队中|正在排队|排队等待|排队人数|当前排队|已排队|排队位置|排队序号|需要排队|队列中|前方还有|前面还有|in queue|in the queue|queue position|waiting in line|you are in line/i.test(s)) return true;
+      if (s.includes('排队') && /请|等待|稍候|稍后|耐心|前方|前面|位|人/.test(s)) return true;
+      if (/服务繁忙|系统繁忙|人数较多|访问量较大|请求量较大|high demand|at capacity/i.test(s)
+        && /等待|稍候|稍后|耐心|wait|please/i.test(s)) return true;
+      return s.length <= 60 && /等待生成|等待回复|等待响应|waiting for response/i.test(s);
+    };
+    const isSiteWarningSegment = (segRaw) => {
+      const seg = String(segRaw || '').trim().replace(/^>\s*/, '').trim();
+      if (seg.length < 4 || seg.length > 260) return false;
+      if (/^[#\-*`|]/.test(seg) || /[?？]$/.test(seg) || /^\d+[.、)]/.test(seg)) return false;
+      const topic = /limit|quota|model|upgrade|disclaimer|mistake|slower|capacity|额度|上限|模型|升级|免责|出错|繁忙|临时|暂时/i.test(seg);
+      const labelled = /^[⚠❗🔔ℹ]/.test(seg)
+        || /^(?:warning|notice|alert|提示|警告|公告|系统提示|温馨提示)(?:[:：\s!！—-]|$)/i.test(seg);
+      if (labelled && topic) return true;
+      const quotaTopic = /额度|上限|用量|使用次数|quota|usage limit|message limit|rate limit|image limit|\slimit/i.test(seg);
+      const quotaState = /已达|达到|用完|耗尽|剩余|还剩|恢复|重置|请稍后|稍后再试|reached|exceeded|exhausted|remaining|reset|try again/i.test(seg);
+      const siteVoice = /you|your|please|您|你已|您的|已|请/i.test(seg);
+      if (quotaTopic && quotaState && siteVoice) return true;
+      if (/upgrade to (?:plus|pro)/i.test(seg) && seg.length <= 160) return true;
+      const modelTopic = /模型|model/i.test(seg);
+      const switchVerb = /已切换|切换至|切换到|自动切换|switched to|switching to|responses will use|will use a different/i.test(seg);
+      const currentUse = /当前使用|正在使用|now using|改用/i.test(seg)
+        && /暂时|临时|temporarily|额度|上限|limit|本次/i.test(seg);
+      if (modelTopic && (switchVerb || currentUse)) return true;
+      const modelSubject = /chatgpt|gemini|claude|deepseek|grok|kimi|\sai\s|this ai|模型|千问|通义|豆包/i.test(seg)
+        || /^ai\s/i.test(seg);
+      const disclaimer = (modelSubject
+          && /can make mistakes|may make mistakes|can be inaccurate|may be inaccurate|可能会出错|可能出错|可能会犯错|可能犯错|回答可能不准确|内容可能不准确/i.test(seg))
+        || /请核查重要信息|请核实重要信息|check important info/i.test(seg)
+        || (/由\s*AI\s*生成|AI\s*生成|人工智能生成/i.test(seg)
+          && /仅供参考|仔细甄别|请核查|请核实|本回答|本内容/.test(seg));
+      if (disclaimer) return true;
+      const capacity = /服务繁忙|系统繁忙|访问量较大|请求量较大|high demand|at capacity|responses may be slower|may take longer than usual|回复可能变慢|响应可能较慢/i.test(seg);
+      return capacity && seg.length <= 160
+        && /请|稍|等待|耐心|may|please|繁忙|demand|capacity/i.test(seg);
+    };
+    const isWarningContinuation = (segRaw) => {
+      const seg = String(segRaw || '').trim();
+      return seg.length <= 80
+        && /try again|please wait|please try|稍后再试|请稍后|请耐心等待|耐心等待|稍候再试/i.test(seg);
+    };
+    // 只剥头部警告段（最多三段），剥完必须还有正文；整段都是
+    // 警告（含续句碎片）时保留原文，交给额度/限流判定。
+    const stripLeadingSiteWarning = (txt) => {
+      const splitHead = (str) => {
+        const nl = str.indexOf('\n');
+        if (nl >= 0 && str.slice(0, nl).length <= 260) {
+          return [str.slice(0, nl), str.slice(nl + 1)];
+        }
+        const m = str.match(/^([\s\S]{1,260}?[。！]|[^\n]{1,260}?[.!]\s)/);
+        return m ? [m[1], str.slice(m[1].length)] : null;
+      };
+      let s = String(txt || '').trim();
+      let strippedAny = false;
+      for (let k = 0; k < 3; k++) {
+        const parts = splitHead(s);
+        if (!parts) break;
+        const segment = parts[0];
+        const rest = parts[1].trim();
+        const strippable = isSiteWarningSegment(segment)
+          || (strippedAny && isWarningContinuation(segment));
+        if (!rest || !strippable) break;
+        const restParts = splitHead(rest);
+        const restOnlyWarning = restParts
+          ? (!restParts[1].trim()
+            && (isSiteWarningSegment(restParts[0]) || isWarningContinuation(restParts[0])))
+          : (isSiteWarningSegment(rest) || isWarningContinuation(rest));
+        if (restOnlyWarning) break;
+        strippedAny = true;
+        s = rest;
+      }
+      return s.trim();
+    };
+"#;
+
 #[cfg_attr(not(desktop), allow(dead_code))]
 pub(super) fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> String {
   let adapter_json = serde_json::to_string(adapter).unwrap_or_else(|_| "{}".to_string());
@@ -3972,6 +4056,20 @@ pub(super) fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> 
       }
     }
 
+    __CLEAN_HELPERS__
+    // 排队状态识别：只看状态类容器（toast/banner/status/queue 等），
+    // 不扫全文，避免旧消息里提到「排队」误判。排队中不许被额度/
+    // 限流判定抢先判死（排队提示常带「稍后再试」字样）。
+    const detectQueueStatus = () => {
+      const boxes = document.querySelectorAll('[role="status"], [role="alert"], [aria-live], [class*="toast" i], [class*="banner" i], [class*="notice" i], [class*="queue" i], [class*="waiting" i]');
+      for (const box of boxes) {
+        if (box.closest && box.closest('nav, aside, header')) continue;
+        if (!isVisibleEl(box, 60, 20)) continue;
+        const t = (box.innerText || '').trim();
+        if (t && isQueueStatusText(t)) return t.slice(0, 160);
+      }
+      return '';
+    };
     const detectUsageLimit = () => {
       const classify = (txt) => {
         const t = String(txt || '').replace(/\s+/g, ' ').trim();
@@ -3997,8 +4095,14 @@ pub(super) fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> 
       return JSON.stringify({ state: 'waiting_approval', text: job.lastText || '', approval: authPrompt });
     }
     const cleanupJobEarly = () => { try { if (job.observer) job.observer.disconnect(); } catch (_) {} delete window.__maamGroupJobs[jobId]; };
+    const queueHit = detectQueueStatus();
+    if (queueHit) {
+      job.queueSeenAt = job.queueSeenAt || Date.now();
+      job.queueLastSeenAt = Date.now();
+      domGenerating = true;
+    }
     const limitHit = detectUsageLimit();
-    if (limitHit && !domGenerating) {
+    if (limitHit && !domGenerating && !queueHit) {
       cleanupJobEarly();
       return JSON.stringify({ state: 'usage_limit', text: job.lastText || '', limitKind: limitHit.kind, error: limitHit.detail });
     }
@@ -4028,7 +4132,7 @@ pub(super) fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> 
       }
     }
 
-    const busyRe = /Researching\s+\w+|Searching\s+for\b|正在搜索|正在联网搜索|正在检索|正在读取|正在解析|正在加载|正在生成|正在处理|努力思考中|努力工作中/gi;
+    const busyRe = /Researching\s+\w+|Searching\s+for\b|正在搜索|正在联网搜索|正在检索|正在读取|正在解析|正在加载|正在生成|正在处理|努力思考中|努力工作中|排队中|正在排队|排队等待|耐心等待/gi;
     const curBodyBusyCount = ((document.body && document.body.innerText) ? (document.body.innerText.match(busyRe) || []).length : 0);
     if (curBodyBusyCount > (job.baselineBodyBusyCount || 0)) {
       domGenerating = true;
@@ -4052,6 +4156,7 @@ pub(super) fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> 
     const isTransientProgressOnly = (txt) => {
       const s = (txt || '').trim();
       if (!s) return false;
+      if (isQueueStatusText(s)) return true;
       if (isTransientStatusText(s)) return !isIdleOnlyStatus(s);
       const lines = s.split(/\r?\n/).map((l) => l.trim().replace(/[。….\s]+$/g, '')).filter(Boolean);
       if (lines.length === 0 || lines.length > 3 || s.length > 100) return false;
@@ -4082,6 +4187,7 @@ pub(super) fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> 
       s = s.replace(leadStatusRe, '').trim();
       const leadSpeakerRe = /^(?:(?:Gemini|ChatGPT|Claude|DeepSeek|Grok|Kimi|Qwen|千问|通义|豆包|小豆|Muse|Hark|Cue|Dot|Codex)\s*(?:说|said|says)\s*[:：]?\s*\r?\n+|(?:Gemini|ChatGPT|Claude|DeepSeek|Grok|Kimi|Qwen|千问|通义|豆包|小豆|Muse|Hark|Cue|Dot|Codex)\s*(?:说|said|says)\s*[:：]\s*)+/i;
       s = s.replace(leadSpeakerRe, '').trim();
+      s = stripLeadingSiteWarning(s);
       if (/^(?:Gemini|ChatGPT|Claude|DeepSeek|Grok|Kimi|Qwen|千问|通义|豆包|小豆|Muse|Hark|Cue|Dot|Codex)\s*(?:说|said|says)\s*[:：]?$/i.test(s)) {
         return '';
       }
@@ -4369,7 +4475,7 @@ pub(super) fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> 
 
     const extractAfterUserTurn = (rootNode, turnBox) => {
       if (!rootNode || !turnBox) return { text: '', hasFreshDom: false };
-      const skipSel = 'nav, aside, header, footer, form, button, script, style, time, svg, noscript, template, [hidden], [aria-hidden="true"]';
+      const skipSel = 'nav, aside, header, footer, form, button, script, style, time, svg, noscript, template, [hidden], [aria-hidden="true"], [role="alert"]';
       const blockSel = 'p, div, li, tr, h1, h2, h3, h4, h5, h6, pre, blockquote, article, section';
       const parts = [];
       let hasFreshDom = false;
@@ -4714,9 +4820,18 @@ pub(super) fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> 
       return JSON.stringify({ state: 'streaming', text: job.lastText, transient: false });
     }
 
+    // 排队状态汇总：状态容器命中，或抓到的进度文本本身就是排队
+    // 提示。排队中视为生成中（延长等待），且不许被 429/限流判死。
+    const queueActive = Boolean(queueHit) || isQueueStatusText(progressText);
+    if (queueActive) {
+      job.queueSeenAt = job.queueSeenAt || now;
+      job.queueLastSeenAt = now;
+      if (!progressText) progressText = queueHit || '排队等待中，请稍候…';
+    }
+    const queueRecently = Boolean(job.queueLastSeenAt && (now - job.queueLastSeenAt) < 15000);
     const okPost = [...relevantNet].reverse().find((e) => e.method === 'POST' && e.status >= 200 && e.status < 300);
     const fatalChatNet = [...relevantNet].reverse().find((e) => e.status === 401 || e.status === 403 || e.status === 429 || (e.method === 'POST' && e.status >= 400));
-    if (!isGenerating && fatalChatNet && (now - (fatalChatNet.updatedAt || fatalChatNet.startedAt)) >= 2500) {
+    if (!isGenerating && !queueRecently && fatalChatNet && (now - (fatalChatNet.updatedAt || fatalChatNet.startedAt)) >= 2500) {
       cleanupJob();
       const msg = (fatalChatNet.status === 401 || fatalChatNet.status === 403)
         ? ('目标站点鉴权失效（HTTP ' + fatalChatNet.status + '），请前往该账号页面重新登录')
@@ -4781,21 +4896,43 @@ pub(super) fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> 
         : '消息已发出，等待服务端响应…';
     }
 
-    const timedOut = stillUnsent
-      ? (elapsedMs >= (isAsyncAgent ? ((isWarmingUp || hasDisabledSendBtn) ? 55000 : 35000) : 20000))
-      : isAsyncAgent
-        ? (elapsedMs >= 95000)
-        : (!isGenerating && elapsedMs >= 65000);
+    // 排队兜底：排队中把等待延长到上限（与 Rust QUEUE_WAIT_CAP_MS
+    // 同步注入），不走常规几十秒超时；排队太久且页面有「重试」
+    // 按钮时点一次（站点原生重试，不重发消息、不污染对话）。
+    const queueCapMs = __QUEUE_CAP_MS__;
+    if (queueActive && elapsedMs >= 90000 && !job.queueRetryClickedAt) {
+      const retryBtns = (chatCol || document).querySelectorAll('button, [role="button"]');
+      for (const b of retryBtns) {
+        if (!isInteractiveBtn(b)) continue;
+        if (composerBar && composerBar.contains(b)) continue;
+        const label = ((b.innerText || b.getAttribute('aria-label') || '') + '').trim();
+        if (/^(重试|再次尝试|Retry|Try again)$/i.test(label)) {
+          job.queueRetryClickedAt = now;
+          try { b.click(); } catch (_) {}
+          progressText = '排队较久，已点击页面重试，继续等待…';
+          break;
+        }
+      }
+    }
+    const queueTimedOut = queueRecently && elapsedMs >= queueCapMs;
+    const timedOut = queueTimedOut
+      || (!queueRecently && (stillUnsent
+        ? (elapsedMs >= (isAsyncAgent ? ((isWarmingUp || hasDisabledSendBtn) ? 55000 : 35000) : 20000))
+        : isAsyncAgent
+          ? (elapsedMs >= 95000)
+          : (!isGenerating && elapsedMs >= 65000)));
     if (timedOut) {
       cleanupJob();
       const waitedSec = Math.round(elapsedMs / 1000);
-      const msg = stillUnsent
-        ? '消息已填入但未能自动触发发送，请前往该账号页面检查输入框'
-        : okPost
-          ? ('服务端已接收消息（HTTP ' + okPost.status + '，已等待 ' + waitedSec + ' 秒），但未返回回复（可能服务端静默跳过或长连接中断），可前往查看或手动重试')
-          : (!sentIntoDom && !relevantNet.some((e) => e.method === 'POST'))
-            ? '未检测到发送请求发出，请检查该账号登录或网络状态后重试'
-            : ('发送后未检测到新回复（已等待 ' + waitedSec + ' 秒），可前往查看或手动重试');
+      const msg = (queueTimedOut && sentIntoDom)
+        ? ('站点排队等待超时（已等待约 ' + waitedSec + ' 秒仍在排队），请稍后重试或换成员继续')
+        : stillUnsent
+          ? '消息已填入但未能自动触发发送，请前往该账号页面检查输入框'
+          : okPost
+            ? ('服务端已接收消息（HTTP ' + okPost.status + '，已等待 ' + waitedSec + ' 秒），但未返回回复（可能服务端静默跳过或长连接中断），可前往查看或手动重试')
+            : (!sentIntoDom && !relevantNet.some((e) => e.method === 'POST'))
+              ? '未检测到发送请求发出，请检查该账号登录或网络状态后重试'
+              : ('发送后未检测到新回复（已等待 ' + waitedSec + ' 秒），可前往查看或手动重试');
       return JSON.stringify({ state: 'error', text: '', error: msg });
     }
 
@@ -4806,6 +4943,8 @@ pub(super) fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> 
 })()"#
     .replace("__ADAPTER__", &adapter_json)
     .replace("__JOB_ID__", &job_json)
+    .replace("__CLEAN_HELPERS__", CLEAN_CHROME_HELPERS_JS)
+    .replace("__QUEUE_CAP_MS__", &crate::site_adapters::QUEUE_WAIT_CAP_MS.to_string())
 }
 
 #[cfg(desktop)]
@@ -5073,7 +5212,7 @@ pub(super) fn build_group_sync_latest_js(
       if (t) return t;
       return extractCleanText(el, false);
     };
-
+__CLEAN_HELPERS__
     const extraWords = Array.isArray(adapter.transientStatusWords)
       ? adapter.transientStatusWords.map((w) => String(w || '').trim()).filter(Boolean)
       : [];
@@ -5089,6 +5228,7 @@ pub(super) fn build_group_sync_latest_js(
     const isTransientProgressOnly = (txt) => {
       const s = (txt || '').trim();
       if (!s) return false;
+      if (isQueueStatusText(s)) return true;
       if (isTransientStatusText(s)) return !isIdleOnlyStatus(s);
       const lines = s.split(/\r?\n/).map((l) => l.trim().replace(/[。….\s]+$/g, '')).filter(Boolean);
       if (lines.length === 0 || lines.length > 3 || s.length > 100) return false;
@@ -5111,6 +5251,7 @@ pub(super) fn build_group_sync_latest_js(
       s = s.replace(leadStatusRe, '').trim();
       const leadSpeakerRe = /^(?:(?:Gemini|ChatGPT|Claude|DeepSeek|Grok|Kimi|Qwen|千问|通义|豆包|小豆|Muse|Hark|Cue|Dot|Codex)\s*(?:说|said|says)\s*[:：]?\s*\r?\n+|(?:Gemini|ChatGPT|Claude|DeepSeek|Grok|Kimi|Qwen|千问|通义|豆包|小豆|Muse|Hark|Cue|Dot|Codex)\s*(?:说|said|says)\s*[:：]\s*)+/i;
       s = s.replace(leadSpeakerRe, '').trim();
+      s = stripLeadingSiteWarning(s);
       if (/^(?:Gemini|ChatGPT|Claude|DeepSeek|Grok|Kimi|Qwen|千问|通义|豆包|小豆|Muse|Hark|Cue|Dot|Codex)\s*(?:说|said|says)\s*[:：]?$/i.test(s)) return '';
       const tailRe = /(?:(?:Muse|Hark)[ \t\r\n]+(?:正在[\u4e00-\u9fa5]{1,10}|[\u4e00-\u9fa5]{1,8}中|已连接|已阅读|消息|Thinking|Warming\s*up|Sending|Working|Searching|Researching|Replying|Retrieving|Loading|Idle|Connected)(?:[ \t\r\n]+消息)?)+$|(?:\r?\n|\s|^)(?:Muse|Hark|已连接|连接中|正在连接|正在预热|预热中|空闲中|仍在发送中|发送中|努力工作中|工作中|努力思考中|正在思考|思考中|正在搜索|正在搜索网页|搜索中|正在检索|检索中|正在回复|回复中|正在分析|分析中|正在查询|查询中|正在处理|处理中|正在生成|生成中|正在准备|准备中|加载中|待命中|消息|停止|发送|Sending|已阅读|给\s*Hark\s*发消息|附加文件|开始听写|添加附件|发送消息|留下心情|共享页面|更多选项|Go to Ideas|Customize your Feed|\d{1,2}:\d{2})$/i;
       for (let k = 0; k < 10; k++) {
@@ -5254,7 +5395,7 @@ pub(super) fn build_group_sync_latest_js(
 
     const extractAfterUserTurn = (rootNode, turnBox) => {
       if (!rootNode || !turnBox) return '';
-      const skipSel = 'nav, aside, header, footer, form, button, script, style, time, svg, noscript, template, [hidden], [aria-hidden="true"]';
+      const skipSel = 'nav, aside, header, footer, form, button, script, style, time, svg, noscript, template, [hidden], [aria-hidden="true"], [role="alert"]';
       const blockSel = 'p, div, li, tr, h1, h2, h3, h4, h5, h6, pre, blockquote, article, section';
       const parts = [];
       let lastBlk = null;
@@ -5347,5 +5488,59 @@ pub(super) fn build_group_sync_latest_js(
     .replace("__ADAPTER__", &adapter_json)
     .replace("__QUERY__", &query_json)
     .replace("__MATCH_ORIGINAL__", if match_original { "true" } else { "false" })
+    .replace("__CLEAN_HELPERS__", CLEAN_CHROME_HELPERS_JS)
 }
 
+#[cfg(test)]
+mod clean_chrome_helpers_tests {
+  use super::{build_group_poll_js, build_group_sync_latest_js, CLEAN_CHROME_HELPERS_JS};
+  use crate::site_adapters::{builtin_site_adapters, QUEUE_WAIT_CAP_MS};
+
+  fn adapter(id: &str) -> crate::site_adapters::SiteAdapterConfig {
+    builtin_site_adapters()
+      .into_iter()
+      .find(|a| a.id == id)
+      .expect("builtin adapter")
+  }
+
+  #[test]
+  fn poll_js_injects_queue_and_warning_helpers_with_cap() {
+    let js = build_group_poll_js(&adapter("qwen"), "job-1");
+    // 占位符必须全部替换干净，否则页面里是语法错误。
+    assert!(!js.contains("__CLEAN_HELPERS__"));
+    assert!(!js.contains("__QUEUE_CAP_MS__"));
+    assert!(!js.contains("__ADAPTER__"));
+    // 排队识别 + 延长等待上限与 Rust 常量同步。
+    assert!(js.contains("isQueueStatusText"));
+    assert!(js.contains("detectQueueStatus"));
+    assert!(js.contains(&format!("const queueCapMs = {QUEUE_WAIT_CAP_MS};")));
+    assert!(js.contains("站点排队等待超时"));
+    // 头部警告剥离进 cleanChrome。
+    assert!(js.contains("stripLeadingSiteWarning(s)"));
+    // 千问适配器带排队状态词。
+    assert!(js.contains("排队中"));
+  }
+
+  #[test]
+  fn sync_latest_js_injects_helpers_without_placeholders() {
+    let js = build_group_sync_latest_js(&adapter("dot"), "问题", false);
+    assert!(!js.contains("__CLEAN_HELPERS__"));
+    assert!(js.contains("stripLeadingSiteWarning(s)"));
+    assert!(js.contains("isQueueStatusText"));
+  }
+
+  #[test]
+  fn helpers_cover_generic_warning_and_queue_semantics() {
+    // 通用语义组合而非整句硬编码：额度/模型切换/免责/繁忙四类。
+    for needle in [
+      "quotaTopic",
+      "switchVerb",
+      "can make mistakes",
+      "服务繁忙",
+      "排队等待",
+      "前方还有",
+    ] {
+      assert!(CLEAN_CHROME_HELPERS_JS.contains(needle), "missing {needle}");
+    }
+  }
+}

@@ -260,7 +260,18 @@ pub fn builtin_site_adapters() -> Vec<SiteAdapterConfig> {
       new_chat_selectors: Vec::new(),
       new_chat_url: None,
       thread_url_patterns: svec(&["/chat/", "/c/", "sessionId="]),
-      transient_status_words: svec(&["思考中", "正在思考", "生成中", "正在生成"]),
+      transient_status_words: svec(&[
+        "思考中",
+        "正在思考",
+        "生成中",
+        "正在生成",
+        "排队中",
+        "正在排队",
+        "排队等待中",
+        "队列中",
+        "等待生成",
+        "等待回复",
+      ]),
       chat_api_patterns: svec(&["/api/", "/chat", "/conversation", "/completion"]),
       prefer_enter_submit: true,
       async_agent: false,
@@ -460,6 +471,360 @@ pub fn reset_overrides(app_data_dir: &Path) -> Result<SiteAdaptersSnapshot, Stri
     fs::remove_file(&path).map_err(|e| format!("删除自定义站点规则失败: {e}"))?;
   }
   Ok(get_adapters_snapshot(app_data_dir))
+}
+
+/// 网页成员排队等待的上限（毫秒）：识别到排队状态后，轮询超时
+/// 从常规的几十秒延长到这个上限，超过仍在排队才报人话错误。
+/// JS 轮询脚本（webview_scripts）与 Rust 外层轮询圈数须与此同步：
+/// 外层总时长必须大于本上限，否则延长等待会被外层先掐断。
+pub const QUEUE_WAIT_CAP_MS: u64 = 240_000;
+
+/// 一段短文本是否只是站点的排队/繁忙等待提示（不是回复正文）。
+/// 通用语义组合判定，不硬编码某站点的整句文案；正文里讨论
+/// 「排队论/如何排队」等话题不算（须带排队进行时/位置/等待语境）。
+pub fn is_queue_status_text(text: &str) -> bool {
+  let s = text.trim();
+  if s.is_empty() || s.chars().count() > 120 || s.lines().count() > 3 {
+    return false;
+  }
+  let lower = s.to_ascii_lowercase();
+  let queue_core = [
+    "排队中",
+    "正在排队",
+    "排队等待",
+    "排队人数",
+    "当前排队",
+    "已排队",
+    "排队位置",
+    "排队序号",
+    "需要排队",
+    "队列中",
+    "前方还有",
+    "前面还有",
+    "in queue",
+    "in the queue",
+    "queue position",
+    "waiting in line",
+    "you are in line",
+  ]
+  .iter()
+  .any(|p| lower.contains(p));
+  if queue_core {
+    return true;
+  }
+  // 「排队」单独出现时须带等待语境，避免误伤正文话题。
+  if s.contains("排队")
+    && ["请", "等待", "稍候", "稍后", "耐心", "前方", "前面", "位", "人"]
+      .iter()
+      .any(|p| s.contains(p))
+  {
+    return true;
+  }
+  let busy = [
+    "服务繁忙",
+    "系统繁忙",
+    "人数较多",
+    "访问量较大",
+    "请求量较大",
+    "high demand",
+    "at capacity",
+  ]
+  .iter()
+  .any(|p| lower.contains(p));
+  let wait = ["等待", "稍候", "稍后", "耐心", "wait", "please"]
+    .iter()
+    .any(|p| lower.contains(p));
+  if busy && wait {
+    return true;
+  }
+  s.chars().count() <= 60
+    && ["等待生成", "等待回复", "等待响应", "waiting for response"]
+      .iter()
+      .any(|p| lower.contains(p))
+}
+
+/// 把排队提示转成给用户看的进度文案，带得上位置数字就带上。
+pub fn queue_progress_text(text: &str) -> String {
+  let s = text.trim();
+  for marker in ["前方还有", "前面还有", "排队位置", "queue position"] {
+    if let Some(pos) = s.to_ascii_lowercase().find(marker) {
+      let tail = &s[pos + marker.len()..];
+      let digits: String = tail
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+      if !digits.is_empty() {
+        return format!("排队等待中（前方约 {digits} 位），请稍候…");
+      }
+    }
+  }
+  "排队等待中，请稍候…".to_string()
+}
+
+fn is_site_warning_segment(segment: &str) -> bool {
+  let seg = segment
+    .trim()
+    .trim_start_matches(['>', ' ', '\t'])
+    .trim();
+  let char_count = seg.chars().count();
+  if !(4..=260).contains(&char_count) {
+    return false;
+  }
+  // 正文形态（标题/列表/代码/表格/提问）不当站点警告剥。
+  if seg.starts_with(['#', '-', '*', '`', '|'])
+    || seg.ends_with(['?', '？'])
+    || seg
+      .chars()
+      .next()
+      .is_some_and(|c| c.is_ascii_digit())
+      && seg
+        .chars()
+        .nth(1)
+        .is_some_and(|c| matches!(c, '.' | '、' | ')'))
+  {
+    return false;
+  }
+  let lower = seg.to_ascii_lowercase();
+  let has = |pats: &[&str]| pats.iter().any(|p| lower.contains(p));
+
+  let topic = has(&[
+    "limit",
+    "quota",
+    "model",
+    "upgrade",
+    "disclaimer",
+    "mistake",
+    "slower",
+    "capacity",
+    "额度",
+    "上限",
+    "模型",
+    "升级",
+    "免责",
+    "出错",
+    "繁忙",
+    "临时",
+    "暂时",
+  ]);
+  let labelled = seg.starts_with(['⚠', '❗', '🔔', 'ℹ'])
+    || [
+      "warning",
+      "notice",
+      "alert",
+      "提示",
+      "警告",
+      "公告",
+      "系统提示",
+      "温馨提示",
+    ]
+    .iter()
+    .any(|label| {
+      lower.strip_prefix(label).is_some_and(|rest| {
+        rest.is_empty()
+          || rest.starts_with([':', '：', ' ', '!', '！', '—', '-'])
+      })
+    });
+  if labelled && topic {
+    return true;
+  }
+
+  // 额度/上限类系统提示：须带站点口吻（已达/剩余/恢复/请/you 等），
+  // 正文泛谈额度不剥。
+  let quota_topic = has(&[
+    "额度",
+    "上限",
+    "用量",
+    "使用次数",
+    "quota",
+    "usage limit",
+    "message limit",
+    "rate limit",
+    "image limit",
+    " limit",
+  ]);
+  let quota_state = has(&[
+    "已达",
+    "达到",
+    "用完",
+    "耗尽",
+    "剩余",
+    "还剩",
+    "恢复",
+    "重置",
+    "请稍后",
+    "稍后再试",
+    "reached",
+    "exceeded",
+    "exhausted",
+    "remaining",
+    "reset",
+    "try again",
+  ]);
+  let site_voice = has(&["you", "your", "please", "您", "你已", "您的"])
+    || seg.contains('已')
+    || seg.contains('请');
+  if quota_topic && quota_state && site_voice {
+    return true;
+  }
+  if has(&["upgrade to plus", "upgrade to pro"]) && char_count <= 160 {
+    return true;
+  }
+
+  // 模型切换类头部：切换动词，或「当前使用+临时/额度语境」。
+  let model_topic = has(&["模型", "model"]);
+  let switch_verb = has(&[
+    "已切换",
+    "切换至",
+    "切换到",
+    "自动切换",
+    "switched to",
+    "switching to",
+    "responses will use",
+    "will use a different",
+  ]);
+  let current_use = has(&["当前使用", "正在使用", "now using", "改用"])
+    && has(&["暂时", "临时", "temporarily", "额度", "上限", "limit", "本次"]);
+  if model_topic && (switch_verb || current_use) {
+    return true;
+  }
+
+  // 免责声明类头部（与尾部免责剥离同口径：须带模型/AI 主体）。
+  let model_subject = has(&[
+    "chatgpt",
+    "gemini",
+    "claude",
+    "deepseek",
+    "grok",
+    "kimi",
+    " ai ",
+    "this ai",
+    "模型",
+    "千问",
+    "通义",
+    "豆包",
+  ]) || lower.starts_with("ai ");
+  let disclaimer = (model_subject
+    && has(&[
+      "can make mistakes",
+      "may make mistakes",
+      "can be inaccurate",
+      "may be inaccurate",
+      "可能会出错",
+      "可能出错",
+      "可能会犯错",
+      "可能犯错",
+      "回答可能不准确",
+      "内容可能不准确",
+    ]))
+    || has(&["请核查重要信息", "请核实重要信息", "check important info"])
+    || (has(&["由 ai 生成", "由ai生成", "ai 生成", "ai生成", "人工智能生成"])
+      && has(&["仅供参考", "仔细甄别", "请核查", "请核实", "本回答", "本内容"]));
+  if disclaimer {
+    return true;
+  }
+
+  // 繁忙/变慢类头部提示。
+  let capacity = has(&[
+    "服务繁忙",
+    "系统繁忙",
+    "访问量较大",
+    "请求量较大",
+    "high demand",
+    "at capacity",
+    "responses may be slower",
+    "may take longer than usual",
+    "回复可能变慢",
+    "响应可能较慢",
+  ]);
+  capacity
+    && char_count <= 160
+    && has(&["请", "稍", "等待", "耐心", "may", "please", "繁忙", "demand", "capacity"])
+}
+
+/// 剥离抓取文本头部的站点警告/提示段（如 ChatGPT 的额度、模型
+/// 切换、免责声明头部横幅被抓进回复气泡）。只剥头部、最多三段，
+/// 且剥完必须还有正文——整段都是警告时原样保留（那是额度/限流
+/// 判定路径要看的原文，不许在这里吞掉）。
+fn split_head_segment(s: &str) -> Option<(&str, &str)> {
+  // 头段候选：首行；首行过长（横幅与正文粘连）时退到首句。
+  if let Some(idx) = s.find('\n') {
+    if s[..idx].chars().count() <= 260 {
+      return Some((&s[..idx], &s[idx + 1..]));
+    }
+  }
+  let bytes = s.as_bytes();
+  for (i, c) in s.char_indices() {
+    if i > 0 && s[..i].chars().count() > 260 {
+      break;
+    }
+    let after = i + c.len_utf8();
+    let sentence_end = match c {
+      '。' | '！' => after < s.len(),
+      '.' | '!' => {
+        after < s.len()
+          && bytes.get(after).is_some_and(|b| *b == b' ')
+          && !s[..i].ends_with(|p: char| p.is_ascii_digit())
+      }
+      _ => false,
+    };
+    if sentence_end {
+      return Some((&s[..after], &s[after..]));
+    }
+  }
+  None
+}
+
+/// 警告的续句碎片（如「Please try again later.」）：单独看不构成
+/// 警告段，但跟在警告后且后面再无正文时，整段仍是警告原文。
+fn is_warning_continuation(segment: &str) -> bool {
+  let seg = segment.trim();
+  if seg.chars().count() > 80 {
+    return false;
+  }
+  let lower = seg.to_ascii_lowercase();
+  [
+    "try again",
+    "please wait",
+    "please try",
+    "稍后再试",
+    "请稍后",
+    "请耐心等待",
+    "耐心等待",
+    "稍候再试",
+  ]
+  .iter()
+  .any(|p| lower.contains(p))
+}
+
+pub fn strip_leading_site_warning(text: &str) -> String {
+  let mut s = text.trim();
+  let mut stripped_any = false;
+  for _ in 0..3 {
+    let Some((segment, rest)) = split_head_segment(s) else {
+      break;
+    };
+    let rest = rest.trim_start();
+    let strippable = is_site_warning_segment(segment)
+      || (stripped_any && is_warning_continuation(segment));
+    if rest.is_empty() || !strippable {
+      break;
+    }
+    // 剥完只剩警告/续句碎片 = 整段都是警告，保留原文。
+    let rest_is_only_warning = match split_head_segment(rest) {
+      Some((head, tail)) => {
+        tail.trim().is_empty()
+          && (is_site_warning_segment(head) || is_warning_continuation(head))
+      }
+      None => is_site_warning_segment(rest) || is_warning_continuation(rest),
+    };
+    if rest_is_only_warning {
+      break;
+    }
+    stripped_any = true;
+    s = rest;
+  }
+  s.trim().to_string()
 }
 
 #[cfg(desktop)]
@@ -841,7 +1206,8 @@ pub const NET_HOOK_INIT_JS: &str = r#"(() => {
 #[cfg(test)]
 mod tests {
   use super::{
-    get_adapters_snapshot, reset_overrides, resolve_adapter_for_host, validate_and_save_overrides,
+    get_adapters_snapshot, is_queue_status_text, queue_progress_text, reset_overrides,
+    resolve_adapter_for_host, strip_leading_site_warning, validate_and_save_overrides,
   };
   use std::fs;
   use uuid::Uuid;
@@ -902,5 +1268,96 @@ mod tests {
     assert_eq!(resolve_adapter_for_host(&dir, "muse.ai").name, "Muse · Meta");
     assert!(!get_adapters_snapshot(&dir).has_overrides);
     let _ = fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn strip_leading_warning_quota_model_and_disclaimer_heads() {
+    // 额度类头部（英文站点口吻）+ 正文保留。
+    assert_eq!(
+      strip_leading_site_warning(
+        "You've reached your message limit. Responses will use a different model until it resets.\n\n这是正文第一段。\n第二段。"
+      ),
+      "这是正文第一段。\n第二段。"
+    );
+    // 模型切换类头部（中文）。
+    assert_eq!(
+      strip_leading_site_warning("已自动切换至基础模型回答本次对话。\n结论：可以这样做。"),
+      "结论：可以这样做。"
+    );
+    // 免责声明类头部。
+    assert_eq!(
+      strip_leading_site_warning("ChatGPT can make mistakes. Check important info.\n答案是 42。"),
+      "答案是 42。"
+    );
+    // 带图标标签的头部 + 两段警告连剥。
+    assert_eq!(
+      strip_leading_site_warning(
+        "⚠️ 额度提醒：今日额度剩余不多。\n系统繁忙，回复可能变慢，请耐心等待。\n正文在这里。"
+      ),
+      "正文在这里。"
+    );
+    // 横幅与正文同行粘连（无换行）按首句剥。
+    assert_eq!(
+      strip_leading_site_warning(
+        "您的使用额度已达上限，请稍后再试。 不过先说结论：方案可行，细节如下。"
+      ),
+      "不过先说结论：方案可行，细节如下。"
+    );
+  }
+
+  #[test]
+  fn strip_leading_warning_keeps_body_and_whole_warning() {
+    // 正文首句泛谈额度/模型，不是站点警告，不剥。
+    let body = "额度管理是订阅产品常见的设计，模型切换也会影响成本。\n下面展开讲。";
+    assert_eq!(strip_leading_site_warning(body), body);
+    // 正文以提问/标题/列表开头不剥。
+    let q = "你问的额度上限是多少？\n答案在下面。";
+    assert_eq!(strip_leading_site_warning(q), q);
+    let list = "- 额度已达上限时怎么办\n- 模型切换的时机";
+    assert_eq!(strip_leading_site_warning(list), list);
+    // 整段都是警告（无正文）原样保留，交给额度判定路径。
+    let only = "You've reached your usage limit. Please try again later.";
+    assert_eq!(strip_leading_site_warning(only), only);
+    // 警告+续句+正文：两段都剥，只剩正文。
+    assert_eq!(
+      strip_leading_site_warning(
+        "You've reached your usage limit.\nPlease try again later.\n但先说结论：可行。"
+      ),
+      "但先说结论：可行。"
+    );
+    // 警告出现在正文中段不剥（只剥头部）。
+    let mid = "先说结论。\n已自动切换至基础模型回答本次对话。\n继续说明。";
+    assert_eq!(strip_leading_site_warning(mid), mid);
+    // 普通正文原样。
+    assert_eq!(strip_leading_site_warning("你好，这是回复。"), "你好，这是回复。");
+  }
+
+  #[test]
+  fn queue_status_text_recognizes_qwen_style_waits() {
+    for s in [
+      "排队中",
+      "正在排队，请耐心等待…",
+      "当前排队人数较多，请耐心等待",
+      "前方还有 12 位，请稍候",
+      "服务繁忙，请稍后再试",
+      "等待生成…",
+      "You are in queue, position 3",
+    ] {
+      assert!(is_queue_status_text(s), "should be queue: {s}");
+    }
+    for s in [
+      "排队论是运筹学的一个分支，研究随机服务系统。",
+      "如何排队买票最快？先说结论。",
+      "这是正常回复正文，内容很长。".repeat(10).as_str(),
+      "",
+      "思考中",
+    ] {
+      assert!(!is_queue_status_text(s), "should not be queue: {s}");
+    }
+    assert_eq!(
+      queue_progress_text("前方还有 12 位，请稍候"),
+      "排队等待中（前方约 12 位），请稍候…"
+    );
+    assert_eq!(queue_progress_text("排队中"), "排队等待中，请稍候…");
   }
 }

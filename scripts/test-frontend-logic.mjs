@@ -10,7 +10,14 @@ import {
   groupViewingTarget,
   isViewingNotificationTarget,
 } from "../src/direct-mode.ts";
-import { mayRestoreInputFocus } from "../src/focus-gate.ts";
+import {
+  mayRestoreInputFocus,
+  resolveDefaultLanguage,
+  shouldBlurRefocusOnInputTap,
+  shouldIncrementUnreadForNotification,
+  unreadKeyForViewingTarget,
+} from "../src/focus-gate.ts";
+import { readFileSync } from "node:fs";
 
 let passed = 0;
 function check(name, fn) {
@@ -203,6 +210,106 @@ check("iOS 刚亲手点输入框 -> 恢复焦点（重建丢焦点瞬间）", ()
 });
 check("非 iOS 保持原行为", () => {
   assert.equal(mayRestoreInputFocus({ platform: "macos", keyboardOpen: false, msSinceInputTap: null }), true);
+});
+
+check("iOS 点已聚焦但键盘收起的输入框 -> blur+refocus 拉键盘", () => {
+  assert.equal(
+    shouldBlurRefocusOnInputTap({ platform: "ios", keyboardOpen: false, alreadyFocused: true }),
+    true
+  );
+});
+check("键盘开着/未聚焦/非 iOS 点输入框 -> 不 blur（不打断输入、原生聚焦）", () => {
+  assert.equal(
+    shouldBlurRefocusOnInputTap({ platform: "ios", keyboardOpen: true, alreadyFocused: true }),
+    false
+  );
+  assert.equal(
+    shouldBlurRefocusOnInputTap({ platform: "ios", keyboardOpen: false, alreadyFocused: false }),
+    false
+  );
+  assert.equal(
+    shouldBlurRefocusOnInputTap({ platform: "android", keyboardOpen: false, alreadyFocused: true }),
+    false
+  );
+});
+
+check("默认语言：日文/中文设备 -> 中文（完成不显示 Done），英文设备 -> 英文", () => {
+  assert.equal(resolveDefaultLanguage(null, "ja-JP"), "zh-CN");
+  assert.equal(resolveDefaultLanguage(null, "zh-CN"), "zh-CN");
+  assert.equal(resolveDefaultLanguage(null, "en-US"), "en");
+  assert.equal(resolveDefaultLanguage(null, ""), "zh-CN");
+});
+check("默认语言：存过的选择优先，不被系统语言覆盖", () => {
+  assert.equal(resolveDefaultLanguage("en", "ja-JP"), "en");
+  assert.equal(resolveDefaultLanguage("zh-CN", "en-US"), "zh-CN");
+  assert.equal(resolveDefaultLanguage("garbage", "en-US"), "en");
+});
+
+check("清未读只认正在看的对话：列表/弹窗（viewing=null）不清", () => {
+  assert.equal(unreadKeyForViewingTarget(null), null);
+  assert.equal(unreadKeyForViewingTarget("group:g1"), "group:g1");
+  assert.equal(unreadKeyForViewingTarget("direct:muse:u1"), "acc:muse:u1");
+  assert.equal(unreadKeyForViewingTarget("direct:api:ext:1"), "acc:api:ext:1");
+  assert.equal(unreadKeyForViewingTarget("direct:muse:"), null);
+});
+check("不在对话新消息 -> 加未读红点；在对话内 -> 不加", () => {
+  assert.equal(
+    shouldIncrementUnreadForNotification(null, { kind: "group", groupId: "g1" }),
+    true
+  );
+  assert.equal(
+    shouldIncrementUnreadForNotification("group:g2", { kind: "group", groupId: "g1" }),
+    true
+  );
+  assert.equal(
+    shouldIncrementUnreadForNotification("group:g1", { kind: "group", groupId: "g1" }),
+    false
+  );
+  assert.equal(
+    shouldIncrementUnreadForNotification(null, {
+      kind: "direct", providerId: "muse", accountUuid: "u1", title: "Muse", body: "hi",
+    }),
+    true
+  );
+  assert.equal(
+    shouldIncrementUnreadForNotification("direct:muse:u1", {
+      kind: "direct", providerId: "muse", accountUuid: "u1", title: "Muse", body: "hi",
+    }),
+    false
+  );
+  assert.equal(
+    shouldIncrementUnreadForNotification("direct:muse:u1", {
+      kind: "alert", providerId: "muse", accountUuid: "u1",
+    }),
+    false
+  );
+});
+check("群结论摘要同步/test 不加未读", () => {
+  assert.equal(
+    shouldIncrementUnreadForNotification(null, {
+      kind: "direct", providerId: "muse", accountUuid: "u1",
+      title: "Muse", body: "本轮结论摘要：…",
+    }),
+    false
+  );
+  assert.equal(shouldIncrementUnreadForNotification(null, { kind: "test" }), false);
+});
+
+// 源码接线守卫：纯逻辑对了但没接进 main.ts/CSS 等于没修。
+check("main.ts 接线：点按 blur+refocus、移动端列表不上报 viewing、语言纠正", () => {
+  const main = readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
+  assert.match(main, /shouldBlurRefocusOnInputTap\(\{/);
+  assert.match(main, /el\.blur\(\);\s*\n\s*el\.focus\(\{ preventScroll: true \}\)/);
+  assert.match(main, /!isMobile && viewMode === "provider"/);
+  assert.match(main, /resolveDefaultLanguage\(savedLanguage, navigator\.language\)/);
+  assert.match(main, /unreadKeyForViewingTarget\(computeViewingTarget\(\)\)/);
+  assert.doesNotMatch(main, />Done</);
+});
+check("styles.css 接线：输入框容器纵向排布、字数统计留位", () => {
+  const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+  const tail = css.slice(css.lastIndexOf("输入框占位/附件重叠修正"));
+  assert.match(tail, /flex-direction: column/);
+  assert.match(tail, /padding-right: 56px/);
 });
 
 console.log(`\n${passed} passed`);

@@ -1,4 +1,7 @@
-use crate::protocol_client::{build_protocol_http_client, ProtocolOutcome, ProtocolReply, SubmissionCheckpoint};
+use crate::protocol_client::{
+  build_protocol_http_client, build_protocol_stream_http_client, ProtocolOutcome, ProtocolReply,
+  SubmissionCheckpoint,
+};
 use crate::storage::QuotaDetail;
 use base64::Engine as _;
 use rand::RngCore;
@@ -2769,6 +2772,7 @@ pub fn assemble_asb_turn_text(completed: &[String], current_delta: &str) -> Stri
 
 async fn send_and_stream_via_asb(
   client: &reqwest::Client,
+  proxy_url: Option<&Url>,
   session: &DotSessionInfo,
   thread_id: &str,
   canonical_url: &str,
@@ -2780,7 +2784,14 @@ async fn send_and_stream_via_asb(
     "method": format!("{DOT_THREAD_SERVICE}/Attach"),
     "request": { "threadId": thread_id },
   });
-  let mut attach_resp = match client
+  // Attach 是长流：流式客户端（读闲置超时、无总超时）。共用
+  // client 的 240s 总超时从建连起算（含前置 profile/room 步骤），
+  // 长回复尾部会被它硬切断。
+  let stream_client = match build_protocol_stream_http_client(proxy_url, 180) {
+    Ok(c) => c,
+    Err(e) => return ProtocolOutcome::FallbackWebView(e),
+  };
+  let mut attach_resp = match stream_client
     .post(DOT_ASB_GRPC_URL)
     .headers(build_asb_headers(session, "application/x-ndjson"))
     .json(&attach_payload)
@@ -2840,7 +2851,9 @@ async fn send_and_stream_via_asb(
   let mut completed_items: Vec<String> = Vec::new();
   let mut current_delta = String::new();
   let started = Instant::now();
-  let total_limit = Duration::from_secs(240);
+  // 总上限与 Cue/Muse 对齐 600s：240s 会把仍在生成的长回复
+  // 按截断版返回；闲置 90s 无数据仍判死，不拖死流。
+  let total_limit = Duration::from_secs(600);
   let idle_limit = Duration::from_secs(90);
 
   let ok_result = |text: String, complete| DotSendResult {
@@ -2879,7 +2892,8 @@ async fn send_and_stream_via_asb(
         match evt {
           DotAttachEvent::Delta { turn_id, delta } => {
             if belongs_to_turn(turn_id.as_deref()) {
-              current_delta.push_str(&delta);
+              current_delta =
+                crate::reply_capture::apply_delta_chunk(&current_delta, &delta);
               let joined = assemble_asb_turn_text(&completed_items, &current_delta);
               if !joined.is_empty() {
                 if let Some(ref tx) = progress_tx {
@@ -2944,7 +2958,8 @@ async fn send_and_stream_via_asb(
       Some(DotAttachEvent::Delta { turn_id, delta })
         if belongs_to_turn(turn_id.as_deref()) =>
       {
-        current_delta.push_str(&delta);
+        current_delta =
+          crate::reply_capture::apply_delta_chunk(&current_delta, &delta);
       }
       Some(DotAttachEvent::ItemText { turn_id, text })
         if belongs_to_turn(turn_id.as_deref()) =>
@@ -3060,6 +3075,7 @@ async fn send_and_stream_with_session(
             if let Some(ref root_tid) = selected.active_root_thread_id {
               return send_and_stream_via_asb(
                 &client,
+                proxy_url,
                 session,
                 root_tid,
                 &canonical_url,
@@ -3077,6 +3093,7 @@ async fn send_and_stream_with_session(
       if let Some(ref root_tid) = selected.active_root_thread_id {
         return send_and_stream_via_asb(
           &client,
+          proxy_url,
           session,
           root_tid,
           &canonical_url,
@@ -3097,6 +3114,7 @@ async fn send_and_stream_with_session(
       };
       return send_and_stream_via_asb(
         &client,
+        proxy_url,
         session,
         &thread_id,
         &canonical_url,

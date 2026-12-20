@@ -5176,7 +5176,9 @@ async fn stream_muse_reply(
   auto_approve: Option<&MuseInlineAutoApprove<'_>>,
 ) -> ProtocolOutcome<ProtocolReply> {
   let started_at = tokio::time::Instant::now();
-  let hard_deadline = started_at + Duration::from_secs(360);
+  // 硬上限与 Cue/Dot/Hark 对齐 600s：360s 会把仍在生成的
+  // 长回复按截断版定稿；闲置判定按活动事件延长，不拖死流。
+  let hard_deadline = started_at + Duration::from_secs(600);
   let mut idle_deadline = started_at + Duration::from_secs(90);
   let mut last_probe_at = Instant::now();
   let mut auto_rounds = 0usize;

@@ -48,11 +48,35 @@ pub fn build_fresh_protocol_http_client(
   proxy_url: Option<&url::Url>,
   timeout_secs: u64,
 ) -> Result<reqwest::Client, String> {
+  build_protocol_http_client_inner(proxy_url, Some(timeout_secs), None)
+}
+
+/// 流式回复专用客户端：只设读闲置超时、不设总超时。reqwest 的
+/// `timeout` 是含响应体在内的总时长，长回复生成超过它（小豆
+/// 旧值 120s）会在尾部被硬切断，表现为长消息截尾；流式路径
+/// 应按「多久没新数据」判死，而不是按总生成时长。
+pub fn build_protocol_stream_http_client(
+  proxy_url: Option<&url::Url>,
+  idle_timeout_secs: u64,
+) -> Result<reqwest::Client, String> {
+  build_protocol_http_client_inner(proxy_url, None, Some(idle_timeout_secs))
+}
+
+fn build_protocol_http_client_inner(
+  proxy_url: Option<&url::Url>,
+  total_timeout_secs: Option<u64>,
+  idle_timeout_secs: Option<u64>,
+) -> Result<reqwest::Client, String> {
   let is_dynamic = proxy_url.is_some_and(crate::proxy_bridge::is_dynamic_rotating_proxy);
   let mut builder = crate::platform::new_reqwest_client_builder()
     .user_agent(CHROME_UA)
-    .connect_timeout(Duration::from_secs(10))
-    .timeout(Duration::from_secs(timeout_secs));
+    .connect_timeout(Duration::from_secs(10));
+  if let Some(secs) = total_timeout_secs {
+    builder = builder.timeout(Duration::from_secs(secs));
+  }
+  if let Some(secs) = idle_timeout_secs {
+    builder = builder.read_timeout(Duration::from_secs(secs));
+  }
   if is_dynamic {
     builder = builder.pool_max_idle_per_host(0);
   } else {

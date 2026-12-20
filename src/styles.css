@@ -14833,3 +14833,35 @@ body.wx-col-resizing * {
 .global-approval-btn{border:0;border-radius:999px;padding:8px 14px;font-weight:600;background:rgba(255,255,255,.92);color:#1c1c1e}
 .global-approval-btn.danger{background:rgba(255,59,48,.95);color:#fff}
 @media (min-width:900px){.global-approval-banner{left:auto;right:20px;bottom:20px;max-width:520px}}
+
+/* 输入框占位/附件重叠修正（2026-12-20 真机反馈）：
+   .wx-mobile .composer-input-box 的 display:flex+align-items:center
+   覆盖了基础的 flex-direction:column，附件条/引用条与 textarea
+   变成横向并排挤压重叠；字数统计的 padding-right:56px 又被
+   .mobile-shell 的 padding 简写（特异性更高）盖掉，压住正文尾部。
+   这里统一回纵向排布并给字数统计留位。 */
+.wx-mobile .composer-input-box,
+.mobile-shell .composer-input-box {
+  flex-direction: column;
+  align-items: stretch;
+}
+.wx-mobile .composer-input-box .composer-attach-tray,
+.wx-mobile .composer-input-box .group-quote-bar {
+  width: 100%;
+  box-sizing: border-box;
+}
+.wx-mobile .composer-input-box:has(.composer-attach-tray),
+.wx-mobile .composer-input-box:has(.group-quote-bar) {
+  border-radius: 24px;
+}
+.composer-input-box .group-chat-input,
+.mobile-shell .composer-input-box .group-chat-input,
+.wx-mobile .composer-input-box .group-chat-input {
+  min-width: 0;
+  padding-right: 56px;
+}
+.group-chat-input::placeholder {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
