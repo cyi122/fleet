@@ -32,6 +32,7 @@ import {
   mayRestoreInputFocus,
   resolveDefaultLanguage,
   shouldBlurRefocusOnInputTap,
+  shouldDeferBackgroundRenderForInput,
   shouldIncrementUnreadForNotification,
   unreadKeyForViewingTarget,
 } from "./focus-gate";
@@ -88,6 +89,7 @@ document.addEventListener(
         platform,
         keyboardOpen,
         alreadyFocused: document.activeElement === el,
+        composing: imeComposing,
       })
     ) {
       // iOS 收起键盘后元素仍是 activeElement，再点没有焦点变化、
@@ -298,7 +300,7 @@ async function refreshProxyHealth(providerId: ProviderId): Promise<void> {
       proxyHealthMap.set(proxyHealthKey(item.providerId, item.uuid), item);
     }
     if (modal.kind === "none") {
-      rerenderPreservingScroll();
+      rerenderPreservingScroll(true);
     }
   } catch {
   } finally {
@@ -3370,6 +3372,8 @@ let groupSending = false;
 let imeComposing = false;
 let lastCompositionEndMs = 0;
 let pendingRenderAfterComposition = false;
+// 输入期间被延后的后台全量渲染：blur / 键盘收起时 flush。
+let pendingBackgroundRender = false;
 let pendingFullRenderAfterBlur = false;
 
 function isImeComposingKeyEvent(ev: KeyboardEvent): boolean {
@@ -3398,13 +3402,13 @@ function clearDesktopNoticeTimer(): void {
   }
 }
 
-function dismissDesktopNoticeNow(): void {
+function dismissDesktopNoticeNow(background = false): void {
   clearDesktopNoticeTimer();
   desktopNoticeHovering = false;
   lastDesktopNoticeText = null;
   if (snapshot?.notice) {
     snapshot = { ...snapshot, notice: null };
-    rerenderPreservingScroll();
+    rerenderPreservingScroll(background);
   }
   void invoke("dismiss_notice").catch(() => {});
 }
@@ -3519,7 +3523,7 @@ function scheduleDesktopNoticeDismiss(text: string): void {
     desktopNoticeTimer = undefined;
     if (desktopNoticeHovering) return;
     if (snapshot?.notice?.trim() === text) {
-      dismissDesktopNoticeNow();
+      dismissDesktopNoticeNow(true);
     }
   }, delayMs);
 }
@@ -3594,7 +3598,7 @@ function scheduleDownloadToastDismiss(): void {
   if (!downloadToast || downloadToast.status === "started") return;
   downloadToastTimer = window.setTimeout(() => {
     downloadToast = null;
-    rerenderPreservingScroll();
+    rerenderPreservingScroll(true);
   }, 12000);
 }
 
@@ -5590,7 +5594,7 @@ async function catchUpManagerState(minGapMs = 15000): Promise<void> {
         JSON.stringify(snapshot.accounts.map((a) => [a.providerId, a.uuid, a.authState])) ||
       next.groupChats.length !== snapshot.groupChats.length;
     snapshot = next;
-    if (changed) rerenderPreservingScroll();
+    if (changed) rerenderPreservingScroll(true);
   } catch {
     // offline / transient: next foreground event retries
   } finally {
@@ -6737,8 +6741,8 @@ function restoreScrollPosition(): void {
   }
 }
 
-function rerenderPreservingScroll(): void {
-  render();
+function rerenderPreservingScroll(background = false): void {
+  render({ background });
 }
 
 function formatBytes(bytes: number): string {
@@ -6793,7 +6797,7 @@ async function runCheckForUpdates(silent: boolean): Promise<void> {
   } finally {
     updateState.checking = false;
     if (!silent || updateState.result?.hasUpdate || modal.kind === "update") {
-      rerenderPreservingScroll();
+      rerenderPreservingScroll(silent);
     }
   }
 }
@@ -6980,7 +6984,7 @@ async function setModal(
       }
     }
   }
-  render();
+  render({ force: true });
   if (next.kind === "add" || next.kind === "rename") {
     const input = document.querySelector<HTMLInputElement>("#modal-alias-input");
     if (input) {
@@ -7084,7 +7088,7 @@ async function callCommand(
       }
       return false;
     } finally {
-      render();
+      render({ background: true });
       restoreScrollPosition();
     }
   }
@@ -7102,7 +7106,7 @@ async function callCommand(
     if (snapshot) {
       snapshot = { ...snapshot, activeAccount: null };
     }
-    render();
+    render({ background: true });
     restoreScrollPosition();
   }
   try {
@@ -7141,7 +7145,7 @@ async function callCommand(
   } finally {
     optimisticSwitching = null;
     busy = false;
-    render();
+    render({ background: true });
     restoreScrollPosition();
   }
 }
@@ -14365,9 +14369,33 @@ const PRESERVED_INPUT_IDS = new Set([
 ]);
 let lastRootHtml = "";
 let preservedIdsMerged = false;
-function render(): void {
+function render(opts?: { background?: boolean; force?: boolean }): void {
   const root = document.querySelector<HTMLElement>("#app");
   if (!root || !snapshot) return;
+  if (!preservedIdsMerged) { preservedIdsMerged = true; for (const id of collectExtensionPreservedInputIds()) PRESERVED_INPUT_IDS.add(id); }
+  // 后台渲染不许打断输入：全量 innerHTML 重建会移除聚焦中的
+  // textarea（iOS 随即收键盘、refocus 又弹起，组字也被打断）。
+  // 输入期间（组字中 / iOS 键盘开着且保留输入框聚焦）延后，
+  // blur / 键盘收起时 flush；消息区局部更新不受影响。
+  const aeForDefer = document.activeElement;
+  if (
+    shouldDeferBackgroundRenderForInput({
+      background: Boolean(opts?.background),
+      force: Boolean(opts?.force),
+      platform: snapshot.platform,
+      keyboardOpen: document.documentElement.classList.contains("ios-kb-open"),
+      composing: imeComposing,
+      focusedPreservedInput:
+        (aeForDefer instanceof HTMLInputElement ||
+          aeForDefer instanceof HTMLTextAreaElement) &&
+        (PRESERVED_INPUT_IDS.has(aeForDefer.id) ||
+          aeForDefer.id.startsWith("group-approval-input-")),
+    })
+  ) {
+    pendingBackgroundRender = true;
+    return;
+  }
+  pendingBackgroundRender = false;
   reportViewingTarget();
   // 点进/切换到正在看的会话立刻清未读（群聊、移动端 cue-auth 单聊 modal、
   // 桌面单聊都在 clearUnreadForActiveSelection 里判定；停在列表时不清）。
@@ -14376,7 +14404,6 @@ function render(): void {
   saveScrollPosition(sameModal);
 
   const focusedInput = document.activeElement;
-  if (!preservedIdsMerged) { preservedIdsMerged = true; for (const id of collectExtensionPreservedInputIds()) PRESERVED_INPUT_IDS.add(id); }
   const preservedInputIds = PRESERVED_INPUT_IDS;
   const accountInputSelection =
     (focusedInput instanceof HTMLInputElement || focusedInput instanceof HTMLTextAreaElement) &&
@@ -14889,7 +14916,7 @@ function bindGroupMessageRegionEvents(
         });
       } finally {
         syncingMsgIds.delete(msgId);
-        rerenderPreservingScroll();
+        rerenderPreservingScroll(true);
       }
     });
   });
@@ -14928,7 +14955,7 @@ function bindGroupMessageRegionEvents(
         if (snapshot) snapshot.notice = String(err);
       } finally {
         groupSending = false;
-        render();
+        render({ background: true });
         restoreScrollPosition();
       }
     });
@@ -16464,7 +16491,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         });
       } finally {
         syncingMsgIds.delete(msgId);
-        rerenderPreservingScroll();
+        rerenderPreservingScroll(true);
       }
     });
   });
@@ -16552,7 +16579,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         if (snapshot) snapshot.notice = String(err);
       } finally {
         groupSending = false;
-        render();
+        render({ background: true });
         restoreScrollPosition();
       }
     });
@@ -17089,7 +17116,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           groupReplyToMsgId[gid] = replyToId;
         }
       }
-      render();
+      render({ background: true });
       restoreScrollPosition();
     }
   };
@@ -20076,7 +20103,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         cueStageError = String(err);
       } finally {
         cueDirectSending = false;
-        rerenderPreservingScroll();
+        rerenderPreservingScroll(true);
       }
     };
 
@@ -23805,8 +23832,10 @@ function paintStreamText(key: string, id: string, content: string): void {
   }
   const body = msgEl?.querySelector<HTMLElement>(".group-msg-text");
   if (!body || searching) {
-    if (imeComposing) pendingRenderAfterComposition = true;
-    else rerenderPreservingScroll();
+    if (imeComposing) {
+      pendingRenderAfterComposition = true;
+      pendingBackgroundRender = true;
+    } else rerenderPreservingScroll(true);
     return;
   }
   body.innerHTML = renderMessageTextWithMentions(
@@ -23859,11 +23888,30 @@ async function bootstrap(): Promise<void> {
     lastCompositionEndMs = Date.now();
     if (pendingRenderAfterComposition) {
       pendingRenderAfterComposition = false;
-      queueMicrotask(() => render());
+      // 后台渲染：键盘还开着时 render 内部会继续延后到 blur/收键盘，
+      // 不许在组字刚结束、用户接着打字时重建 textarea 打断输入。
+      queueMicrotask(() => render({ background: true }));
     }
   };
   document.addEventListener("compositionend", finishComposition, true);
   document.addEventListener("focusout", finishComposition, true);
+  document.addEventListener(
+    "focusout",
+    () => {
+      if (!pendingBackgroundRender) return;
+      // 等焦点落定再 flush；若焦点转到另一个保留输入框且键盘开着，
+      // render 内部会再次延后，不会打断新输入。延时 350ms 是为了
+      // 不抢在用户这一下点按的 click 前面重建 DOM（点发送时先
+      // flush 会把发送按钮节点换掉、click 丢失；发送的前台渲染
+      // 会先清掉 pending，这里随之 no-op）。
+      window.setTimeout(() => {
+        if (pendingBackgroundRender && !imeComposing) {
+          render({ background: true });
+        }
+      }, 350);
+    },
+    true
+  );
 
   await listen<[string, string, string]>("manager-stream-text", ({ payload: [key, id, content] }) => {
     if (!snapshot) return;
@@ -23901,15 +23949,9 @@ async function bootstrap(): Promise<void> {
       }
       return;
     }
-    if (imeComposing) {
-      snapshot = nextSnapshot;
-      syncViewModeFromSnapshot(snapshot);
-      if (snapshot.activeAccount || !snapshot.switchingAccount) {
-        optimisticSwitching = null;
-      }
-      pendingRenderAfterComposition = true;
-      return;
-    }
+    // 组字期间也先走下面的群消息局部更新（只换消息区 innerHTML，
+    // 不碰 textarea，组字不受影响）；旧逻辑组字期整表延后、组字
+    // 一结束全量重建 textarea，正是键盘弹缩打断输入的根因链。
     if (
       modal.kind === "none" &&
       document.activeElement?.id === "group-chat-input" &&
@@ -23950,8 +23992,19 @@ async function bootstrap(): Promise<void> {
         hydrateCachedMediaElements();
         restoreScrollPosition();
         pendingFullRenderAfterBlur = true;
+        pendingBackgroundRender = true;
         return;
       }
+    }
+    if (imeComposing) {
+      snapshot = nextSnapshot;
+      syncViewModeFromSnapshot(snapshot);
+      if (snapshot.activeAccount || !snapshot.switchingAccount) {
+        optimisticSwitching = null;
+      }
+      pendingRenderAfterComposition = true;
+      pendingBackgroundRender = true;
+      return;
     }
     saveScrollPosition();
     snapshot = nextSnapshot;
@@ -23971,21 +24024,21 @@ async function bootstrap(): Promise<void> {
         snapshotRenderTimer = window.setTimeout(() => {
           snapshotRenderTimer = null;
           lastSnapshotRenderMs = performance.now();
-          render();
-          restoreScrollPosition();
+          render({ background: true });
+          if (!pendingBackgroundRender) restoreScrollPosition();
         }, 250 - (nowMs - lastSnapshotRenderMs));
       }
       return;
     }
     lastSnapshotRenderMs = nowMs;
-    render();
-    restoreScrollPosition();
+    render({ background: true });
+    if (!pendingBackgroundRender) restoreScrollPosition();
   });
 
   await listen<DownloadNoticeEvent>("download-event", (event) => {
     downloadToast = event.payload;
     clearDownloadToastTimer();
-    rerenderPreservingScroll();
+    rerenderPreservingScroll(true);
     scheduleDownloadToastDismiss();
   });
 
@@ -24070,10 +24123,10 @@ async function bootstrap(): Promise<void> {
       if (shouldIncrementUnreadForNotification(viewing, p)) {
         if (p.kind === "group" && p.groupId) {
           incrementUnreadForTarget(unreadKeyForGroup(p.groupId));
-          rerenderPreservingScroll();
+          rerenderPreservingScroll(true);
         } else if ((p.kind === "direct" || p.kind === "alert") && p.providerId && p.accountUuid) {
           incrementUnreadForTarget(unreadKeyForAccount(p.providerId, p.accountUuid));
-          rerenderPreservingScroll();
+          rerenderPreservingScroll(true);
         }
       }
     }
@@ -24377,7 +24430,12 @@ async function bootstrap(): Promise<void> {
       // 不再要求 hasEditableFocus：全量渲染重建 DOM 的瞬间焦点会短暂丢失，
       // 若因此撤掉 ios-kb-open，布局会跳动且焦点恢复门控随之失效。
       const keyboardVisible = iosViewportBaseline - vv.height > 150;
+      const wasKeyboardOpen =
+        document.documentElement.classList.contains("ios-kb-open");
       if (keyboardVisible) {
+        // 键盘已开：点按时间戳使命完成，清掉以免收键盘后 flush
+        // 延后渲染时被「刚点过」误判 refocus 把键盘再弹起来。
+        lastInputTapAt.clear();
         document.documentElement.classList.add("ios-kb-open");
         document.documentElement.style.setProperty("--ios-vv-height", `${Math.round(vv.height)}px`);
         document.documentElement.style.setProperty(
@@ -24388,6 +24446,11 @@ async function bootstrap(): Promise<void> {
         document.documentElement.classList.remove("ios-kb-open");
         document.documentElement.style.removeProperty("--ios-vv-height");
         document.documentElement.style.removeProperty("--ios-vv-top");
+        // 下滑收键盘不触发 blur：延后的后台渲染在这里 flush，
+        // 此时键盘已收、点按戳已清，render 不会 refocus 弹键盘。
+        if (wasKeyboardOpen && pendingBackgroundRender && !imeComposing) {
+          queueMicrotask(() => render({ background: true }));
+        }
       }
     };
     const handleRotateOrResize = () => {
@@ -24451,7 +24514,7 @@ async function bootstrap(): Promise<void> {
   }, 30 * 60 * 1000);
   window.addEventListener("focus", () => {
     if (clearUnreadForActiveSelection(snapshot)) {
-      rerenderPreservingScroll();
+      rerenderPreservingScroll(true);
     }
     void catchUpManagerState();
     void maybeAutoCheckForUpdates();
@@ -24506,7 +24569,7 @@ async function bootstrap(): Promise<void> {
     reportViewingTarget(true);
     if (document.visibilityState === "visible") {
       if (clearUnreadForActiveSelection(snapshot)) {
-        rerenderPreservingScroll();
+        rerenderPreservingScroll(true);
       }
       void catchUpManagerState(0);
       void maybeAutoCheckForUpdates();
@@ -24548,7 +24611,7 @@ function startImStatusPolling(targetModal: Extract<ModalMode, { kind: "settings"
         if (modal !== targetModal || modal.kind !== "settings" || modal.tab !== "integrations") return;
         if (JSON.stringify(list) !== JSON.stringify(targetModal.imStatuses ?? [])) {
           targetModal.imStatuses = list;
-          render();
+          render({ background: true });
         }
       })
       .catch(() => {});

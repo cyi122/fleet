@@ -27,8 +27,36 @@ export function shouldBlurRefocusOnInputTap(opts: {
   platform: string;
   keyboardOpen: boolean;
   alreadyFocused: boolean;
+  composing?: boolean;
 }): boolean {
+  // 组字中 blur 会取消组字：哪怕键盘开合检测误报收起，也不许动焦点。
+  if (opts.composing) return false;
   return opts.platform === "ios" && !opts.keyboardOpen && opts.alreadyFocused;
+}
+
+// 后台渲染（成员回复/流式快照/未读/通知等非用户动作触发的全量
+// render）是否必须延后。全量 render 用 root.innerHTML 重建整页，
+// 聚焦中的 textarea 节点被移除时 iOS 立刻收键盘，之后 refocus
+// 又弹起——真机现象「键盘弹了又缩、打断输入」；组字期间重建还
+// 会丢组字状态。焦点门控（mayRestoreInputFocus）只能决定重建后
+// 要不要 refocus，挡不住重建本身，所以输入期间后台全量渲染一律
+// 延后到 blur / 键盘收起再 flush；消息区走局部更新不碰输入框。
+// 用户自己动作触发的渲染（发送、切会话、开弹窗）不延后。
+export function shouldDeferBackgroundRenderForInput(opts: {
+  background: boolean;
+  force?: boolean;
+  platform: string;
+  keyboardOpen: boolean;
+  composing: boolean;
+  focusedPreservedInput: boolean;
+}): boolean {
+  if (opts.force || !opts.focusedPreservedInput) return false;
+  // 组字中任何全量重建都丢组字：不分前后台一律延后（弹窗/导航
+  // 等必须立刻生效的走 force）。键盘开着时只有后台/异步完成渲染
+  // 延后，用户亲手动作照常。
+  if (opts.composing) return true;
+  if (!opts.background) return false;
+  return opts.platform === "ios" && opts.keyboardOpen;
 }
 
 // 首次启动的默认语言：用户存过选择就尊重；系统语言是英文才用英文，

@@ -14,6 +14,7 @@ import {
   mayRestoreInputFocus,
   resolveDefaultLanguage,
   shouldBlurRefocusOnInputTap,
+  shouldDeferBackgroundRenderForInput,
   shouldIncrementUnreadForNotification,
   unreadKeyForViewingTarget,
 } from "../src/focus-gate.ts";
@@ -231,6 +232,81 @@ check("键盘开着/未聚焦/非 iOS 点输入框 -> 不 blur（不打断输入
     shouldBlurRefocusOnInputTap({ platform: "android", keyboardOpen: false, alreadyFocused: true }),
     false
   );
+});
+
+// 键盘弹缩打断输入回归（0.3.10b 真机）：旧链路是组字期快照整表
+// 延后 -> compositionend 全量 render 重建 textarea -> 键盘开着
+// mayRestore=true 对新节点 focus，旧节点移除已收键盘 => 弹/缩。
+// 修法：后台全量渲染在输入期间延后，消息区局部更新不碰输入框。
+check("后台渲染+键盘开着+输入框聚焦 -> 延后（成员回复不重建 textarea）", () => {
+  assert.equal(shouldDeferBackgroundRenderForInput({
+    background: true, platform: "ios", keyboardOpen: true,
+    composing: false, focusedPreservedInput: true,
+  }), true);
+});
+check("后台渲染+组字中 -> 延后（任意平台，不丢组字）", () => {
+  assert.equal(shouldDeferBackgroundRenderForInput({
+    background: true, platform: "ios", keyboardOpen: true,
+    composing: true, focusedPreservedInput: true,
+  }), true);
+  assert.equal(shouldDeferBackgroundRenderForInput({
+    background: true, platform: "macos", keyboardOpen: false,
+    composing: true, focusedPreservedInput: true,
+  }), true);
+});
+check("组字中前台渲染也延后，force（弹窗/导航）不延后", () => {
+  assert.equal(shouldDeferBackgroundRenderForInput({
+    background: false, platform: "ios", keyboardOpen: true,
+    composing: true, focusedPreservedInput: true,
+  }), true);
+  assert.equal(shouldDeferBackgroundRenderForInput({
+    background: false, force: true, platform: "ios", keyboardOpen: true,
+    composing: true, focusedPreservedInput: true,
+  }), false);
+  // 键盘开着但没组字：用户亲手动作照常，后台才延后
+  assert.equal(shouldDeferBackgroundRenderForInput({
+    background: false, platform: "ios", keyboardOpen: true,
+    composing: false, focusedPreservedInput: true,
+  }), false);
+});
+check("main.ts 接线：异步完成渲染标 background（成员回复不重建）", () => {
+  const main = readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
+  assert.match(main, /cueDirectSending = false;\s*\n\s*rerenderPreservingScroll\(true\);/);
+  assert.match(main, /if \(changed\) rerenderPreservingScroll\(true\);/);
+  assert.ok((main.match(/render\(\{ background: true \}\);\s*\n\s*restoreScrollPosition\(\);/g) ?? []).length >= 3);
+});
+check("没在输入（未聚焦/键盘已收）后台渲染不延后且不弹键盘", () => {
+  assert.equal(shouldDeferBackgroundRenderForInput({
+    background: true, platform: "ios", keyboardOpen: false,
+    composing: false, focusedPreservedInput: false,
+  }), false);
+  // 下滑收键盘后元素仍聚焦：flush 时不延后，但点按戳已清，
+  // mayRestore=false -> 不 refocus，键盘不被弹起。
+  assert.equal(shouldDeferBackgroundRenderForInput({
+    background: true, platform: "ios", keyboardOpen: false,
+    composing: false, focusedPreservedInput: true,
+  }), false);
+  assert.equal(mayRestoreInputFocus({
+    platform: "ios", keyboardOpen: false, msSinceInputTap: null,
+  }), false);
+});
+check("组字中点输入框 -> 不 blur+refocus（不取消组字）", () => {
+  assert.equal(shouldBlurRefocusOnInputTap({
+    platform: "ios", keyboardOpen: false, alreadyFocused: true, composing: true,
+  }), false);
+});
+check("main.ts 接线：后台渲染延后、组字期先局部更新、收键盘 flush", () => {
+  const main = readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
+  assert.match(main, /shouldDeferBackgroundRenderForInput\(\{/);
+  assert.match(main, /queueMicrotask\(\(\) => render\(\{ background: true \}\)\)/);
+  assert.match(main, /lastInputTapAt\.clear\(\)/);
+  // 快照处理：群消息局部更新必须排在组字延后之前（组字期消息照常
+  // 局部刷新、不重建 textarea）；旧顺序正是打断输入的根因链。
+  const partialIdx = main.indexOf('document.activeElement?.id === "group-chat-input"');
+  const composingDeferIdx = main.indexOf("pendingRenderAfterComposition = true;", partialIdx);
+  assert.ok(partialIdx > 0 && composingDeferIdx > partialIdx);
+  // 快照全量渲染与未读重渲染都标 background
+  assert.match(main, /render\(\{ background: true \}\);\s*\n\s*if \(!pendingBackgroundRender\) restoreScrollPosition\(\);/);
 });
 
 check("默认语言：日文/中文设备 -> 中文（完成不显示 Done），英文设备 -> 英文", () => {

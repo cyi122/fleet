@@ -984,11 +984,17 @@ impl SessionManager {
         // 两气泡合并成一段时把尾部纯链接拆成独立气泡显示（一行折叠
         // 否则只露第一条）——所有成员通用；clean_text 本身保持完整，
         // 指挥官汇总/派活解析仍用全文，watcher existing 含两段不重复补。
-        let link_split = split_trailing_pure_link_bubble(&clean_text);
-        let display_text = link_split
-          .as_ref()
-          .map(|(head, _)| head.clone())
-          .unwrap_or_else(|| clean_text.clone());
+        // 分段标记优先：成员用 [[气泡]] 分段时本地拆多气泡；
+        // 无标记再走尾部纯链接拆分。
+        let follow_segments: Vec<String> =
+          match crate::reply_capture::split_marker_bubbles(&clean_text) {
+            Some(segs) => segs,
+            None => match split_trailing_pure_link_bubble(&clean_text) {
+              Some((head, link)) => vec![head, link],
+              None => vec![clean_text.clone()],
+            },
+          };
+        let display_text = follow_segments[0].clone();
         self
           .update_group_message_state(
             app,
@@ -1000,14 +1006,14 @@ impl SessionManager {
             true,
           )
           .await;
-        if let Some((_, link)) = link_split {
+        for (seg_idx, link) in follow_segments.into_iter().skip(1).enumerate() {
           let snap = {
             let mut locked = self.inner.lock().await;
             let alias = Self::resolve_member_alias_locked(&locked, member_key)
               .unwrap_or_else(|| member_key.uuid.chars().take(6).collect());
             let mut snap = None;
             if let Some(g) = locked.store.group_chats.iter_mut().find(|g| g.id == group_id) {
-              let follow_id = format!("proto-grp-{msg_id}-link");
+              let follow_id = format!("proto-grp-{msg_id}-seg{seg_idx}");
               if !g.messages.iter().any(|m| m.id == follow_id) {
                 g.messages.push(GroupChatMessage {
                   id: follow_id,

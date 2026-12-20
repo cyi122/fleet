@@ -635,6 +635,49 @@ pub fn split_trailing_pure_link_bubble(text: &str) -> Option<(String, String)> {
   Some((paras[..paras.len() - 1].join("\n\n"), last.to_string()))
 }
 
+/// 多气泡分段标记：成员想分多条发时，在一条回复里用单独一行
+/// [[气泡]] 分隔，舰队本地拆成独立气泡显示——不依赖各站点
+/// 「分两条发」的不可靠行为。标记只认整行（可带空格），代码
+/// 围栏内的同名行不拆；拆不出两段非空内容时返回 None（原文
+/// 照常显示，标记不吞正文）。
+pub const BUBBLE_MARKER: &str = "[[气泡]]";
+pub const BUBBLE_MARKER_PROMPT: &str = "[多气泡] 想把回复分成多条消息发时，不要真的分开发送：在同一条回复里用单独一行 [[气泡]] 分隔每一段，舰队会拆成独立气泡显示。普通回复不要加标记。";
+
+fn is_bubble_marker_line(line: &str) -> bool {
+  matches!(
+    line.trim(),
+    "[[气泡]]" | "[[bubble]]" | "---气泡---" | "<<<气泡>>>" | "【气泡】"
+  )
+}
+
+pub fn split_marker_bubbles(text: &str) -> Option<Vec<String>> {
+  let mut segments: Vec<String> = Vec::new();
+  let mut cur: Vec<&str> = Vec::new();
+  let mut in_fence = false;
+  let mut saw_marker = false;
+  for line in text.lines() {
+    if line.trim_start().starts_with("```") {
+      in_fence = !in_fence;
+    }
+    if !in_fence && is_bubble_marker_line(line) {
+      saw_marker = true;
+      segments.push(cur.join("\n").trim().to_string());
+      cur = Vec::new();
+      continue;
+    }
+    cur.push(line);
+  }
+  if !saw_marker {
+    return None;
+  }
+  segments.push(cur.join("\n").trim().to_string());
+  let segments: Vec<String> = segments.into_iter().filter(|s| !s.is_empty()).collect();
+  if segments.len() < 2 {
+    return None;
+  }
+  Some(segments)
+}
+
 /// 把回拉到的完整文本与流式已抓文本合并：差首字先补头（两个
 /// 方向都算，补完再补对方独有的段落，不许补完又丢弃），互含
 /// 取完整者，否则把缺失段落追加；段落级同样认差首字（第二
@@ -1089,6 +1132,24 @@ mod tests {
     assert_eq!(split_trailing_pure_link_bubble("第一段\n\n第二段说明"), None);
     assert_eq!(split_trailing_pure_link_bubble("https://www.baidu.com"), None);
     assert_eq!(split_trailing_pure_link_bubble(""), None);
+  }
+
+  #[test]
+  fn split_marker_bubbles_local() {
+    assert_eq!(
+      split_marker_bubbles("在\n[[气泡]]\nhttps://www.baidu.com"),
+      Some(vec!["在".to_string(), "https://www.baidu.com".to_string()])
+    );
+    assert_eq!(
+      split_marker_bubbles("一\n---气泡---\n二\n【气泡】\n三"),
+      Some(vec!["一".into(), "二".into(), "三".into()])
+    );
+    // 无标记 / 标记在正文行内 / 围栏内 / 只剩一段：不拆
+    assert_eq!(split_marker_bubbles("第一段\n\n第二段"), None);
+    assert_eq!(split_marker_bubbles("说 [[气泡]] 这个标记\n下一行"), None);
+    assert_eq!(split_marker_bubbles("```\n[[气泡]]\n```\n正文"), None);
+    assert_eq!(split_marker_bubbles("[[气泡]]\n只有一段"), None);
+    assert_eq!(split_marker_bubbles(""), None);
   }
 
   #[test]

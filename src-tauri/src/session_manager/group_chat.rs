@@ -2707,7 +2707,14 @@ impl SessionManager {
         text, Vec::new(), &member_key.provider_id, proxy.as_ref(), &cookie,
       ).await;
       if !clean.trim().is_empty() {
-        cleaned.push((rid, clean.trim().to_string()));
+        match crate::reply_capture::split_marker_bubbles(clean.trim()) {
+          Some(segs) => {
+            for (i, seg) in segs.into_iter().enumerate() {
+              cleaned.push((if i == 0 { rid.clone() } else { None }, seg));
+            }
+          }
+          None => cleaned.push((rid, clean.trim().to_string())),
+        }
       }
     }
     if cleaned.is_empty() {
@@ -4190,6 +4197,11 @@ impl SessionManager {
       if let Some(ref ns) = note_section {
         sys_sections.push(ns.clone());
       }
+      if needs_full_sync {
+        if needs_full_sync {
+      sys_sections.push(crate::reply_capture::BUBBLE_MARKER_PROMPT.to_string());
+    }
+      }
       if let Some(ref ds) = desktop_section {
         sys_sections.push(ds.clone());
       }
@@ -4368,6 +4380,9 @@ impl SessionManager {
       if let Some(ds) = desktop_section {
         sys_sections.push(ds);
       }
+    }
+    if needs_full_sync {
+      sys_sections.push(crate::reply_capture::BUBBLE_MARKER_PROMPT.to_string());
     }
 
     let mut user_sections: Vec<String> = Vec::new();
