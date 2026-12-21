@@ -1858,6 +1858,16 @@ impl SessionManager {
       // step 跨轮累积，设了 max_steps 后会莫名达到上限中止。
       crate::desktop_tools::reset_chat_desktop_session(&format!("group:{group_id}"));
 
+      // 候场阶段结论 watcher：所有模式只挂旁观播报，不跳阶段、
+      // 不取消成员轮询（Review/A2A 顺序流水线照常）。
+      self.spawn_group_stage_watcher(
+        app,
+        group_id.clone(),
+        user_msg_id.clone(),
+        0,
+        dispatch_jobs.iter().map(|job| job.2.clone()).collect(),
+      );
+
       match workflow_mode {
         GroupWorkflowMode::Review if dispatch_jobs.len() >= 2 => {
           let mgr = Arc::clone(self);
@@ -2196,6 +2206,7 @@ impl SessionManager {
     group: &GroupChatRecord,
     user_msg_id: &str,
     round: u8,
+    allow_pending: bool,
   ) -> Result<Vec<(String, String, Result<String, String>)>, String> {
     let mut results = Vec::new();
     for message in &group.messages {
@@ -2205,12 +2216,27 @@ impl SessionManager {
       }) else {
         continue;
       };
-      let text = Self::completed_group_reply_text(group, message)
-        .ok_or_else(|| "本轮仍有成员在执行或待确认，请处理后再汇总".to_string())?;
-      let result = if message.status == GroupReplyStatus::Done {
-        Ok(text)
-      } else {
-        Err(message.error.clone().unwrap_or_else(|| "成员尚未完成".to_string()))
+      let completed = Self::completed_group_reply_text(group, message);
+      let result = match completed {
+        Some(text) if message.status == GroupReplyStatus::Done => Ok(text),
+        Some(_) => Err(message
+          .error
+          .clone()
+          .unwrap_or_else(|| "成员尚未完成".to_string())),
+        None if allow_pending => {
+          // 软截止先汇总：未回工人明确喂给汇总 prompt，不许指挥官
+          // 假装全员到齐；迟到回复填回原气泡，不二次汇总。
+          let label = Self::stage_pending_label(
+            message.status,
+            task.submission_unconfirmed,
+          );
+          Err(format!(
+            "尚未回复（{label}，本轮汇总先行，迟到回复将填回原气泡）"
+          ))
+        }
+        None => {
+          return Err("本轮仍有成员在执行或待确认，请处理后再汇总".to_string());
+        }
       };
       let (slot, label) = task.worker_label.clone().unwrap_or_else(|| {
         (crate::group_orchestrator::slot_label(results.len()), message.sender_name.clone())
@@ -2249,7 +2275,7 @@ impl SessionManager {
         return Err("下一轮已有汇总记录，请从该记录继续".to_string());
       }
       if next_round_tasks.any(|task| task.kind == GroupTaskKind::CommanderWorker) {
-        Self::commander_worker_results(group, &task.user_msg_id, next_round)?;
+        Self::commander_worker_results(group, &task.user_msg_id, next_round, false)?;
       }
       (task.clone(), member.clone(), message.content.clone(), message.hop_depth, Self::snapshot_from_locked(&locked))
     };
@@ -2500,7 +2526,7 @@ impl SessionManager {
           }) {
             return Err("该轮已在重新汇总".to_string());
           }
-          let results = Self::commander_worker_results(group, &task.user_msg_id, hop_depth)?;
+          let results = Self::commander_worker_results(group, &task.user_msg_id, hop_depth, false)?;
           task.instruction = Some(crate::group_orchestrator::build_commander_synthesis_instruction(
             hop_depth, hop_depth, &task.prompt, &results, member_key.provider_id.capabilities().weak_context,
           ));
@@ -3046,6 +3072,27 @@ impl SessionManager {
             ), crate::group_orchestrator::CommanderPlan::Dispatch { .. })
           })
       });
+      // 审批守卫：WaitingApproval 期间流式进度转发不许把状态刷回
+      // Streaming/Sending（横幅按 waiting_approval 扫描，刷回即
+      // 消失、界面只剩「思考中」）。显式清审批（Some(None)）或
+      // 终局状态照常放行。
+      let status = {
+        let cur = &locked.store.group_chats[group_index].messages[message_index];
+        if cur.status == GroupReplyStatus::WaitingApproval
+          && cur.pending_approval.is_some()
+          && matches!(
+            status,
+            GroupReplyStatus::Queued
+              | GroupReplyStatus::Sending
+              | GroupReplyStatus::Streaming
+          )
+          && pending_approval.is_none()
+        {
+          GroupReplyStatus::WaitingApproval
+        } else {
+          status
+        }
+      };
       let m = &mut locked.store.group_chats[group_index].messages[message_index];
       let prev_status = m.status;
       let text_only = !persist && prev_status == GroupReplyStatus::Streaming && status == prev_status
@@ -3079,6 +3126,68 @@ impl SessionManager {
           task.has_dispatch = has_dispatch;
         }
       }
+      // [[气泡]] 中央拆分（所有成员终局路径统一：协议/网页/API/
+      // CLI 不再各写一份）：第一段留主消息，其余 reply_to 独立
+      // 气泡；指挥官计划/汇总不拆（汇总解析用全文）。单段标记
+      // 只剥不拆。确定性 id 与协议路径既有 seg id 一致防重复。
+      let mut split_follow_count = 0usize;
+      if status == GroupReplyStatus::Done && m.role == "assistant" {
+        let is_commander_stage = m.task.as_ref().is_some_and(|task| {
+          matches!(
+            task.kind,
+            GroupTaskKind::CommanderPlan | GroupTaskKind::CommanderSummary
+          )
+        });
+        if !is_commander_stage {
+          if let Some(segments) = crate::reply_capture::split_marker_bubbles(&m.content) {
+            let template = m.clone();
+            m.content = segments[0].clone();
+            changed = true;
+            let follows: Vec<GroupChatMessage> = segments
+              .into_iter()
+              .skip(1)
+              .enumerate()
+              .map(|(seg_idx, seg)| GroupChatMessage {
+                id: format!("proto-grp-{msg_id}-seg{seg_idx}"),
+                role: "assistant".to_string(),
+                sender: template.sender.clone(),
+                sender_name: template.sender_name.clone(),
+                content: seg,
+                created_at_ms: template.created_at_ms + 1 + seg_idx as u64,
+                status: GroupReplyStatus::Done,
+                targets: Vec::new(),
+                error: None,
+                stage_label: None,
+                hop_depth: template.hop_depth,
+                auto_routed_channel: None,
+                media: Vec::new(),
+                pending_approval: None,
+                remote_id: None,
+                note_actions: Vec::new(),
+                reply_to_id: Some(msg_id.to_string()),
+                task: None,
+              })
+              .collect();
+            split_follow_count = follows.len();
+            let messages = &mut locked.store.group_chats[group_index].messages;
+            let mut insert_at = message_index + 1;
+            for follow in follows {
+              if messages.iter().any(|entry| entry.id == follow.id) {
+                continue;
+              }
+              messages.insert(insert_at, follow);
+              insert_at += 1;
+            }
+          } else {
+            let stripped = crate::reply_capture::strip_marker_bubbles(&m.content);
+            if stripped != m.content {
+              m.content = stripped;
+              changed = true;
+            }
+          }
+        }
+      }
+      let m = &mut locked.store.group_chats[group_index].messages[message_index];
       let has_content = !m.content.trim().is_empty() || !m.media.is_empty();
       // 流式时正在看群聊且已有内容 = 已看；Done 晚到不再补横幅。
       self.mark_reply_seen_if_viewing(
@@ -3131,7 +3240,12 @@ impl SessionManager {
         None
       };
       if persist {
-        if let Err(error) = locked.persist_message(msg_id) {
+        let persist_result = if split_follow_count > 0 {
+          locked.persist()
+        } else {
+          locked.persist_message(msg_id)
+        };
+        if let Err(error) = persist_result {
           let message = &mut locked.store.group_chats[group_index].messages[message_index];
           message.status = GroupReplyStatus::Error;
           message.error = Some(error.clone());
@@ -4290,6 +4404,7 @@ impl SessionManager {
             && m.id != msg_id
             && !mentioned_msg_ids.contains(&m.id)
             && !was_delivered(m)
+            && !Self::is_stage_conclusion_message(m)
             && m.status == GroupReplyStatus::Done
             && !m.content.trim().is_empty()
         })

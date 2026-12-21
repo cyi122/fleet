@@ -12,12 +12,16 @@ import {
 } from "../src/direct-mode.ts";
 import {
   mayRestoreInputFocus,
+  nextKeyboardState,
   resolveDefaultLanguage,
   shouldBlurRefocusOnInputTap,
   shouldDeferBackgroundRenderForInput,
+  shouldDeferRenderForInput,
   shouldIncrementUnreadForNotification,
   unreadKeyForViewingTarget,
 } from "../src/focus-gate.ts";
+import { splitBubbles, stripBubbleMarkers } from "../src/bubble-markers.ts";
+import { humanizeToolBlocks, renderMarkdownHtml } from "../src/markdown.ts";
 import { humanReleaseNotes, isCommitLogLine } from "../src/update-notes.ts";
 import { readFileSync } from "node:fs";
 
@@ -264,11 +268,12 @@ check("组字中前台渲染也延后，force（弹窗/导航）不延后", () =
     background: false, force: true, platform: "ios", keyboardOpen: true,
     composing: true, focusedPreservedInput: true,
   }), false);
-  // 键盘开着但没组字：用户亲手动作照常，后台才延后
+  // 反转默认：键盘开着没组字，前台渲染（发送初帧等）也延后，
+  // 只有 force（手势弹窗/导航）放行。
   assert.equal(shouldDeferBackgroundRenderForInput({
     background: false, platform: "ios", keyboardOpen: true,
     composing: false, focusedPreservedInput: true,
-  }), false);
+  }), true);
 });
 check("main.ts 接线：异步完成渲染标 background（成员回复不重建）", () => {
   const main = readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
@@ -276,17 +281,18 @@ check("main.ts 接线：异步完成渲染标 background（成员回复不重建
   assert.match(main, /if \(changed\) rerenderPreservingScroll\(true\);/);
   assert.ok((main.match(/render\(\{ background: true \}\);\s*\n\s*restoreScrollPosition\(\);/g) ?? []).length >= 3);
 });
-check("没在输入（未聚焦/键盘已收）后台渲染不延后且不弹键盘", () => {
+check("没在输入（未聚焦）后台渲染不延后且不弹键盘", () => {
   assert.equal(shouldDeferBackgroundRenderForInput({
     background: true, platform: "ios", keyboardOpen: false,
     composing: false, focusedPreservedInput: false,
   }), false);
-  // 下滑收键盘后元素仍聚焦：flush 时不延后，但点按戳已清，
-  // mayRestore=false -> 不 refocus，键盘不被弹起。
+  // 反转默认：键盘未确认收起（unknown）+仍聚焦 -> 延后；只有
+  // vv 恢复确认 closed 才 flush（见三态测试）。点按戳已清，
+  // mayRestore=false -> flush 时不 refocus，键盘不被弹起。
   assert.equal(shouldDeferBackgroundRenderForInput({
     background: true, platform: "ios", keyboardOpen: false,
     composing: false, focusedPreservedInput: true,
-  }), false);
+  }), true);
   assert.equal(mayRestoreInputFocus({
     platform: "ios", keyboardOpen: false, msSinceInputTap: null,
   }), false);
@@ -298,8 +304,11 @@ check("组字中点输入框 -> 不 blur+refocus（不取消组字）", () => {
 });
 check("main.ts 接线：后台渲染延后、组字期先局部更新、收键盘 flush", () => {
   const main = readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
-  assert.match(main, /shouldDeferBackgroundRenderForInput\(\{/);
-  assert.match(main, /queueMicrotask\(\(\) => render\(\{ background: true \}\)\)/);
+  assert.match(main, /shouldDeferRenderForInput\(\{/);
+  assert.match(main, /scheduleDeferredRenderFlush\(120\)/);
+  assert.match(main, /cancelDeferredRenderFlush\(\);/);
+  assert.match(main, /shouldDeferRenderForInput\(\{/);
+  assert.doesNotMatch(main, /focusedPreservedInput/);
   assert.match(main, /lastInputTapAt\.clear\(\)/);
   // 快照处理：群消息局部更新必须排在组字延后之前（组字期消息照常
   // 局部刷新、不重建 textarea）；旧顺序正是打断输入的根因链。
@@ -408,6 +417,136 @@ check("检查更新说明：提交记录过滤、无更新为空、人话保留�
   const main = readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
   assert.match(main, /humanReleaseNotes\(res\.releaseNotes, hasUpdate\)/);
   assert.doesNotMatch(main, /noteText \|\| t\("当前已是最新版本。"\)/);
+});
+
+// ---- 键盘三态与反转延后 ----
+check("键盘三态：聚焦未收缩=unknown、收缩=open、vv恢复=closed、浮动键盘保持unknown", () => {
+  const base = { hasEditableFocus: true, baselineHeight: 800 };
+  assert.equal(nextKeyboardState({ ...base, prev: "unknown", viewportHeight: 800 }), "unknown");
+  assert.equal(nextKeyboardState({ ...base, prev: "unknown", viewportHeight: 500 }), "open");
+  assert.equal(nextKeyboardState({ ...base, prev: "open", viewportHeight: 798 }), "closed");
+  assert.equal(nextKeyboardState({ ...base, prev: "closed", viewportHeight: 800 }), "closed");
+  assert.equal(nextKeyboardState({ ...base, prev: "open", viewportHeight: 650 }), "open");
+  assert.equal(nextKeyboardState({ prev: "open", hasEditableFocus: false, baselineHeight: 800, viewportHeight: 500 }), "closed");
+  assert.equal(nextKeyboardState({ prev: "unknown", hasEditableFocus: true, baselineHeight: 0, viewportHeight: 500 }), "unknown");
+});
+check("反转延后：iOS聚焦+开/未知一切延后，closed/未聚焦/force放行，非iOS仅组字延后", () => {
+  const d = (o) => shouldDeferRenderForInput({ platform: "ios", keyboardState: "open", composing: false, focusedEditable: true, ...o });
+  assert.equal(d({}), true);
+  assert.equal(d({ keyboardState: "unknown" }), true);
+  assert.equal(d({ keyboardState: "closed" }), false);
+  assert.equal(d({ focusedEditable: false }), false);
+  assert.equal(d({ force: true }), false);
+  assert.equal(d({ platform: "macos" }), false);
+  assert.equal(d({ platform: "macos", composing: true }), true);
+  assert.equal(d({ platform: "android", keyboardState: "unknown" }), false);
+});
+check("main.ts 接线：open-direct-chat 不 force、手势导航 force、横幅局部同步", () => {
+  const main = readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
+  assert.match(main, /forceRender: false/);
+  assert.match(main, /syncGlobalApprovalBannerDom\(nextSnapshot\)/);
+  assert.match(main, /archivedTopics \?\? \[\]\)\.flatMap/);
+  const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+  assert.match(css, /:not\(\.global-approval-banner\):not\(\.download-toast\)/);
+});
+
+// ---- [[气泡]] split/strip ----
+check("splitBubbles：整行标记拆段、变体、围栏内不拆、行内不拆、单段剥标记", () => {
+  assert.deepEqual(splitBubbles("一\n[[气泡]]\n二"), ["一", "二"]);
+  assert.deepEqual(splitBubbles("一\n---气泡---\n二\n【气泡】\n三"), ["一", "二", "三"]);
+  assert.deepEqual(splitBubbles("一\n[[bubble]]\n二\n<<<气泡>>>\n三"), ["一", "二", "三"]);
+  assert.equal(splitBubbles("```\n[[气泡]]\n```\n正文"), null);
+  assert.equal(splitBubbles("~~~\n[[气泡]]\n~~~\n正文"), null);
+  assert.equal(splitBubbles("说 [[气泡]] 这个标记\n下一行"), null);
+  assert.deepEqual(splitBubbles("[[气泡]]\n只有一段"), ["只有一段"]);
+  assert.equal(stripBubbleMarkers("[[气泡]]\n只有一段"), "只有一段");
+  assert.equal(stripBubbleMarkers("一\n[[气泡]]\n二"), "一\n\n二");
+  assert.equal(stripBubbleMarkers("无标记"), "无标记");
+  // 围栏闭合长度不足不算闭合，标记仍在围栏内
+  assert.equal(splitBubbles("````\n```\n[[气泡]]\n````\n正文"), null);
+});
+
+// ---- Markdown 速查样本回归 ----
+const mdOpts = {
+  renderPlain: (text) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;"),
+  copyCodeLabel: "复制代码",
+  toolLabel: (kind, intent) => `[${kind === "desktop" ? "操控电脑" : "操控手机"}${intent ? `：${intent}` : ""}]`,
+};
+const md = (text) => renderMarkdownHtml(text, mdOpts);
+
+check("markdown 标题/段落/hr/链接/图片", () => {
+  const html = md("# 一级\n\n## 二级 ##\n\n正文 **粗** *斜* ~~删~~ `code`\n\n---\n\n[链接](https://example.com) 与 https://example.com/a。\n\n![图注](https://example.com/x.png)");
+  assert.match(html, /<h1 class="md-h md-h1">一级<\/h1>/);
+  assert.match(html, /<h2 class="md-h md-h2">二级<\/h2>/);
+  assert.match(html, /<strong>粗<\/strong>/);
+  assert.match(html, /<em>斜<\/em>/);
+  assert.match(html, /<del>删<\/del>/);
+  assert.match(html, /<code class="md-inline-code">code<\/code>/);
+  assert.match(html, /<hr class="md-hr" \/>/);
+  assert.match(html, /<a class="md-link" href="https:\/\/example\.com"[^>]*>链接<\/a>/);
+  assert.match(html, /<img class="md-img" src="https:\/\/example\.com\/x\.png" alt="图注"/);
+  assert.doesNotMatch(html, /!\[图注\]/);
+});
+check("markdown 嵌套列表/任务列表/ol start", () => {
+  const html = md("- 甲\n  - 乙\n    - 丙\n- 丁\n\n- [ ] 待办\n- [x] 已办\n\n3. 三\n4. 四");
+  assert.match(html, /<ul class="md-list"><li>甲<ul class="md-list"><li>乙<ul class="md-list"><li>丙<\/li><\/ul><\/li><\/ul><\/li><li>丁<\/li><\/ul>/);
+  assert.match(html, /<input type="checkbox" class="md-task-checkbox" disabled \/> 待办/);
+  assert.match(html, /<input type="checkbox" class="md-task-checkbox" disabled checked \/> 已办/);
+  assert.match(html, /<ol class="md-list" start="3"><li>三<\/li><li>四<\/li><\/ol>/);
+});
+check("markdown 引用嵌套列表", () => {
+  const html = md("> 引用\n> - 项一\n> - 项二");
+  assert.match(html, /<blockquote class="md-quote">/);
+  assert.match(html, /<li>项一<\/li>/);
+});
+check("markdown 对齐表格：首尾管道可选、转义管道、对齐生效", () => {
+  const html = md("名称 | 值 | 备注\n:--- | ---: | :---:\na\\|b | 1 | 中\nc | 2 | 右");
+  assert.match(html, /<th style="text-align:left">名称<\/th>/);
+  assert.match(html, /<th style="text-align:right">值<\/th>/);
+  assert.match(html, /<th style="text-align:center">备注<\/th>/);
+  assert.match(html, /<td style="text-align:left">a\|b<\/td>/);
+  const html2 = md("| 甲 | 乙 |\n|---|---|\n| 1 | 2 |");
+  assert.match(html2, /<td>1<\/td><td>2<\/td>/);
+});
+check("markdown 围栏：~~~、嵌套长围栏、信息串首词、未闭合兜底", () => {
+  assert.match(md("~~~js extra\nconst a=1;\n~~~"), /md-code-lang">js</);
+  const nested = md("````md\n```js\ncode\n```\n````\n\n尾");
+  assert.match(nested, /md-code-lang">md</);
+  assert.match(nested, /```js\ncode\n```/);
+  assert.match(nested, /<p class="md-p">尾<\/p>/);
+  const unclosed = md("前\n\n```python\nprint(1)\nprint(2)");
+  assert.match(unclosed, /md-code-lang">python</);
+  assert.match(unclosed, /print\(1\)\nprint\(2\)/);
+  // 无换行帧：开启行后直接文末
+  assert.match(md("```js"), /md-code-block/);
+  // 闭合长度不足不闭合
+  const short = md("````\ncode\n```\nstill code\n````");
+  assert.match(short, /still code/);
+  assert.doesNotMatch(short, /class="md-p"/);
+});
+check("markdown 长代码块不截断", () => {
+  const long = Array.from({ length: 500 }, (_, i) => `line${i}`).join("\n");
+  const html = md("```text\n" + long + "\n```");
+  assert.match(html, /line0/);
+  assert.match(html, /line499/);
+  assert.ok(html.length > long.length);
+});
+check("humanizeToolBlocks：闭合/未闭合/同行 JSON 都人话化且剥气泡标记", () => {
+  const label = mdOpts.toolLabel;
+  assert.equal(
+    humanizeToolBlocks('```fleet-phone\n{"intent":"打开微信"}\n```', label),
+    "[操控手机：打开微信]"
+  );
+  assert.equal(
+    humanizeToolBlocks('```fleet-phone {"intent":"点发送"}', label),
+    "[操控手机：点发送]"
+  );
+  assert.equal(
+    humanizeToolBlocks("一\n[[气泡]]\n二", label),
+    "一\n\n二"
+  );
+  assert.match(md("正文\n[[气泡]]\n第二段"), /正文/);
+  assert.doesNotMatch(md("正文\n[[气泡]]\n第二段"), /\[\[气泡\]\]/);
 });
 
 console.log(`\n${passed} passed`);

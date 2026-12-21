@@ -1278,7 +1278,23 @@ impl SessionManager {
               .await;
             seen_texts.insert(m.id.clone(), raw_text);
             if !clean_text.trim().is_empty() {
-              out.push((m.id, clean_text, m.created_at_ms));
+              // watcher 补回同样拆 [[气泡]]（段 id 带 seg 后缀幂等）。
+              match crate::reply_capture::split_marker_bubbles(clean_text.trim()) {
+                Some(segs) => {
+                  for (i, seg) in segs.into_iter().enumerate() {
+                    out.push((
+                      if i == 0 { m.id.clone() } else { format!("{}-seg{i}", m.id) },
+                      seg,
+                      m.created_at_ms,
+                    ));
+                  }
+                }
+                None => out.push((
+                  m.id,
+                  crate::reply_capture::strip_marker_bubbles(clean_text.trim()),
+                  m.created_at_ms,
+                )),
+              }
             }
           }
           out
@@ -1597,7 +1613,23 @@ impl SessionManager {
               .await;
             seen_texts.insert(m.id.clone(), raw_text);
             if !clean_text.trim().is_empty() {
-              out.push((m.id, clean_text, m.created_at_ms));
+              // watcher 补回同样拆 [[气泡]]（段 id 带 seg 后缀幂等）。
+              match crate::reply_capture::split_marker_bubbles(clean_text.trim()) {
+                Some(segs) => {
+                  for (i, seg) in segs.into_iter().enumerate() {
+                    out.push((
+                      if i == 0 { m.id.clone() } else { format!("{}-seg{i}", m.id) },
+                      seg,
+                      m.created_at_ms,
+                    ));
+                  }
+                }
+                None => out.push((
+                  m.id,
+                  crate::reply_capture::strip_marker_bubbles(clean_text.trim()),
+                  m.created_at_ms,
+                )),
+              }
             }
           }
           out

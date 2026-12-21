@@ -1030,6 +1030,24 @@ impl SessionManager {
     pending_approval: Option<Option<DirectApprovalRequest>>,
     persist: bool,
   ) {
+    // [[气泡]] 中央拆分（单聊所有终局路径统一）：第一段留主
+    // 消息，其余段在主更新落地后作 reply_to 独立气泡插入同一
+    // 话题；单段标记只剥不拆。
+    let (content, bubble_follow_segments) = match (status, content) {
+      (GroupReplyStatus::Done, Some(txt)) => {
+        match crate::reply_capture::split_marker_bubbles(&txt) {
+          Some(mut segments) => {
+            let first = segments.remove(0);
+            (Some(first), segments)
+          }
+          None => (
+            Some(crate::reply_capture::strip_marker_bubbles(&txt)),
+            Vec::new(),
+          ),
+        }
+      }
+      (_, other) => (other, Vec::new()),
+    };
     let (snap, notify_info) = {
       let mut locked = self.inner.lock().await;
       let display_alias = locked
@@ -1100,6 +1118,22 @@ impl SessionManager {
         *owner_thread_url = Some(tu);
       }
       let prev_status = msg.status;
+      // 审批守卫同群聊：WaitingApproval 期间流式进度不许刷回
+      // Streaming（横幅消失、只剩「思考中」）。
+      let status = if prev_status == GroupReplyStatus::WaitingApproval
+        && msg.pending_approval.is_some()
+        && matches!(
+          status,
+          GroupReplyStatus::Queued
+            | GroupReplyStatus::Sending
+            | GroupReplyStatus::Streaming
+        )
+        && pending_approval.is_none()
+      {
+        GroupReplyStatus::WaitingApproval
+      } else {
+        status
+      };
       msg.status = status;
       msg.stage_label = match status {
         GroupReplyStatus::Sending => Some("思考中…".to_string()),
@@ -1256,6 +1290,69 @@ impl SessionManager {
       (Self::snapshot_from_locked(&locked), notify_info)
     };
     self.emit_snapshot(app, &snap);
+    if !bubble_follow_segments.is_empty() {
+      let follow_snap = {
+        let mut locked = self.inner.lock().await;
+        let mut snap = None;
+        if let Some(chat) = locked.store.cue_direct_chats.iter_mut().find(|c| {
+          c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == provider_id
+            && c.account_uuid == account_uuid
+        }) {
+          let in_active = chat.messages.iter().any(|m| m.id == msg_id);
+          let messages: Option<&mut Vec<GroupChatMessage>> = if in_active {
+            Some(&mut chat.messages)
+          } else {
+            chat
+              .archived_topics
+              .iter_mut()
+              .find(|topic| topic.messages.iter().any(|m| m.id == msg_id))
+              .map(|topic| &mut topic.messages)
+          };
+          if let Some(messages) = messages {
+            if let Some(pos) = messages.iter().position(|m| m.id == msg_id) {
+              let template = messages[pos].clone();
+              let mut insert_at = pos + 1;
+              for (seg_idx, seg) in bubble_follow_segments.into_iter().enumerate() {
+                let follow_id = format!("proto-direct-{msg_id}-seg{seg_idx}");
+                if messages.iter().any(|m| m.id == follow_id) {
+                  continue;
+                }
+                messages.insert(
+                  insert_at,
+                  GroupChatMessage {
+                    id: follow_id,
+                    role: "assistant".to_string(),
+                    sender: template.sender.clone(),
+                    sender_name: template.sender_name.clone(),
+                    content: seg,
+                    created_at_ms: template.created_at_ms + 1 + seg_idx as u64,
+                    status: GroupReplyStatus::Done,
+                    targets: Vec::new(),
+                    error: None,
+                    stage_label: None,
+                    hop_depth: template.hop_depth,
+                    auto_routed_channel: None,
+                    media: Vec::new(),
+                    pending_approval: None,
+                    remote_id: None,
+                    note_actions: Vec::new(),
+                    reply_to_id: Some(msg_id.to_string()),
+                    task: None,
+                  },
+                );
+                insert_at += 1;
+              }
+              locked.persist_or_notify(MessageWrites::All);
+              snap = Some(Self::snapshot_from_locked(&locked));
+            }
+          }
+        }
+        snap
+      };
+      if let Some(follow_snap) = follow_snap {
+        self.emit_snapshot(app, &follow_snap);
+      }
+    }
     if let Some((title, body)) = notify_info {
       self
         .notify_ai_reply(

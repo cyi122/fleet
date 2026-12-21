@@ -650,16 +650,50 @@ fn is_bubble_marker_line(line: &str) -> bool {
   )
 }
 
-pub fn split_marker_bubbles(text: &str) -> Option<Vec<String>> {
+fn fence_run(line: &str) -> Option<(u8, usize, &str)> {
+  let trimmed = line.strip_prefix("   ").unwrap_or(line);
+  let trimmed = trimmed.strip_prefix("  ").unwrap_or(trimmed);
+  let trimmed = trimmed.strip_prefix(' ').unwrap_or(trimmed);
+  let bytes = trimmed.as_bytes();
+  if bytes.len() < 3 || (bytes[0] != b'`' && bytes[0] != b'~') {
+    return None;
+  }
+  let ch = bytes[0];
+  let len = bytes.iter().take_while(|b| **b == ch).count();
+  if len < 3 {
+    return None;
+  }
+  let info = trimmed[len..].trim();
+  if ch == b'`' && info.contains('`') {
+    return None;
+  }
+  Some((ch, len, info))
+}
+
+/// 分段扫描（与前端 splitBubbles 同口径）：围栏记录字符/长度，
+/// 闭合须同字符且长度 >= 开启、信息串为空；围栏内标记不拆。
+/// 无标记返回 None；有标记返回全部非空段（可为一段）。
+pub fn bubble_segments(text: &str) -> Option<Vec<String>> {
   let mut segments: Vec<String> = Vec::new();
   let mut cur: Vec<&str> = Vec::new();
-  let mut in_fence = false;
+  let mut fence: Option<(u8, usize)> = None;
   let mut saw_marker = false;
   for line in text.lines() {
-    if line.trim_start().starts_with("```") {
-      in_fence = !in_fence;
+    if let Some((ch, len)) = fence {
+      if let Some((cch, clen, info)) = fence_run(line) {
+        if cch == ch && clen >= len && info.is_empty() {
+          fence = None;
+        }
+      }
+      cur.push(line);
+      continue;
     }
-    if !in_fence && is_bubble_marker_line(line) {
+    if let Some((ch, len, _)) = fence_run(line) {
+      fence = Some((ch, len));
+      cur.push(line);
+      continue;
+    }
+    if is_bubble_marker_line(line) {
       saw_marker = true;
       segments.push(cur.join("\n").trim().to_string());
       cur = Vec::new();
@@ -671,11 +705,23 @@ pub fn split_marker_bubbles(text: &str) -> Option<Vec<String>> {
     return None;
   }
   segments.push(cur.join("\n").trim().to_string());
-  let segments: Vec<String> = segments.into_iter().filter(|s| !s.is_empty()).collect();
+  Some(segments.into_iter().filter(|s| !s.is_empty()).collect())
+}
+
+pub fn split_marker_bubbles(text: &str) -> Option<Vec<String>> {
+  let segments = bubble_segments(text)?;
   if segments.len() < 2 {
     return None;
   }
   Some(segments)
+}
+
+/// 只剥标记不拆段（单段标记也剥，标记永不露出）；无标记原样。
+pub fn strip_marker_bubbles(text: &str) -> String {
+  match bubble_segments(text) {
+    Some(segments) => segments.join("\n\n"),
+    None => text.to_string(),
+  }
 }
 
 /// 把回拉到的完整文本与流式已抓文本合并：差首字先补头（两个
@@ -1149,6 +1195,10 @@ mod tests {
     assert_eq!(split_marker_bubbles("说 [[气泡]] 这个标记\n下一行"), None);
     assert_eq!(split_marker_bubbles("```\n[[气泡]]\n```\n正文"), None);
     assert_eq!(split_marker_bubbles("[[气泡]]\n只有一段"), None);
+    assert_eq!(strip_marker_bubbles("[[气泡]]\n只有一段"), "只有一段");
+    assert_eq!(strip_marker_bubbles("一\n[[气泡]]\n二"), "一\n\n二");
+    assert_eq!(split_marker_bubbles("~~~\n[[气泡]]\n~~~\n正文"), None);
+    assert_eq!(split_marker_bubbles("````\n```\n[[气泡]]\n````\n正文"), None);
     assert_eq!(split_marker_bubbles(""), None);
   }
 

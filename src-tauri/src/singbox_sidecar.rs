@@ -1265,8 +1265,7 @@ async fn send_subscription_get(
   user_agent: &str,
 ) -> Result<reqwest::Response, reqwest::Error> {
   let mut builder = if accept_invalid_certs {
-    reqwest::Client::builder()
-      .danger_accept_invalid_certs(true)
+    crate::platform::new_reqwest_client_builder_accept_invalid_certs()
       .http1_only()
       .no_gzip()
       .no_deflate()

@@ -34,14 +34,54 @@ export function shouldBlurRefocusOnInputTap(opts: {
   return opts.platform === "ios" && !opts.keyboardOpen && opts.alreadyFocused;
 }
 
-// 后台渲染（成员回复/流式快照/未读/通知等非用户动作触发的全量
-// render）是否必须延后。全量 render 用 root.innerHTML 重建整页，
-// 聚焦中的 textarea 节点被移除时 iOS 立刻收键盘，之后 refocus
-// 又弹起——真机现象「键盘弹了又缩、打断输入」；组字期间重建还
-// 会丢组字状态。焦点门控（mayRestoreInputFocus）只能决定重建后
-// 要不要 refocus，挡不住重建本身，所以输入期间后台全量渲染一律
-// 延后到 blur / 键盘收起再 flush；消息区走局部更新不碰输入框。
-// 用户自己动作触发的渲染（发送、切会话、开弹窗）不延后。
+// 键盘状态三态：open=visualViewport 确认收缩；closed=vv 已恢复
+// 到基准（或无可编辑焦点）；unknown=有可编辑焦点但 vv 既未确认
+// 收缩也未确认恢复（浮动键盘/分屏/检测失效都落这里）。聚焦即可
+// 编辑视为开/未知，只有 vv 恢复才允许 flush——单点差值检测失效
+// 时默认延后，不再默认放行重建。
+export type KeyboardState = "open" | "unknown" | "closed";
+
+export function nextKeyboardState(opts: {
+  prev: KeyboardState;
+  hasEditableFocus: boolean;
+  baselineHeight: number;
+  viewportHeight: number;
+}): KeyboardState {
+  if (!opts.hasEditableFocus) return "closed";
+  if (opts.baselineHeight > 0) {
+    const shrink = opts.baselineHeight - opts.viewportHeight;
+    if (shrink > 150) return "open";
+    // 只有曾经确认开过、vv 又恢复到基准附近，才算确认收起；
+    // 从未收缩过（浮动键盘等）保持 unknown，不许误判 closed。
+    if (opts.prev === "open" && shrink <= 4) return "closed";
+    // 已确认收起后 vv 保持恢复即保持 closed；重新点按/focusin 由
+    // 调用方先置 unknown，再由 vv 收缩确认 open。
+    if (opts.prev === "closed" && shrink <= 4) return "closed";
+  }
+  return opts.prev === "open" ? "open" : "unknown";
+}
+
+// 全量渲染是否必须延后（反转默认）：iOS 上有可编辑元素聚焦
+// （不限白名单）且键盘开/未知时，一切渲染延后——前台/后台不
+// 再区分，发送初帧、异步完成、快照到达都一样，因为病根是
+// innerHTML 重建聚焦中的 textarea 本身。force 只留用户手势
+// 当场弹窗/导航（setModal、切 tab/进会话）；异步事件
+// （open-direct-chat 等）不许 force。消息区/横幅走局部更新
+// 不碰输入框，不受延后影响。
+export function shouldDeferRenderForInput(opts: {
+  force?: boolean;
+  platform: string;
+  keyboardState: KeyboardState;
+  composing: boolean;
+  focusedEditable: boolean;
+}): boolean {
+  if (opts.force) return false;
+  if (opts.composing) return true;
+  if (!opts.focusedEditable) return false;
+  return opts.platform === "ios" && opts.keyboardState !== "closed";
+}
+
+// 旧名保留给既有调用/测试语义对照：background 不再影响判定。
 export function shouldDeferBackgroundRenderForInput(opts: {
   background: boolean;
   force?: boolean;
@@ -50,13 +90,13 @@ export function shouldDeferBackgroundRenderForInput(opts: {
   composing: boolean;
   focusedPreservedInput: boolean;
 }): boolean {
-  if (opts.force || !opts.focusedPreservedInput) return false;
-  // 组字中任何全量重建都丢组字：不分前后台一律延后（弹窗/导航
-  // 等必须立刻生效的走 force）。键盘开着时只有后台/异步完成渲染
-  // 延后，用户亲手动作照常。
-  if (opts.composing) return true;
-  if (!opts.background) return false;
-  return opts.platform === "ios" && opts.keyboardOpen;
+  return shouldDeferRenderForInput({
+    force: opts.force,
+    platform: opts.platform,
+    keyboardState: opts.keyboardOpen ? "open" : "unknown",
+    composing: opts.composing,
+    focusedEditable: opts.focusedPreservedInput,
+  });
 }
 
 // 首次启动的默认语言：用户存过选择就尊重；系统语言是英文才用英文，

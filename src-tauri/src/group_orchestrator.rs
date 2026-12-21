@@ -196,6 +196,11 @@ pub fn build_commander_synthesis_instruction(
         };
         parts.push(format!("{header}\n{body}"));
       }
+      Err(err) if err.starts_with("尚未回复") => {
+        parts.push(format!(
+          "{header}\n[{err}。汇总时明确标注该成员未回，不要编造其产出]"
+        ));
+      }
       Err(err) => {
         parts.push(format!("{header}\n[执行失败: {err}]"));
       }

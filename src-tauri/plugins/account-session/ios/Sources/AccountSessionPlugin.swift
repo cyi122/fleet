@@ -299,6 +299,16 @@ public class AccountSessionPlugin: Plugin {
     let setup = { [weak self, weak webview] in
       guard let self = self, let webview = webview else { return }
       self.hostWebView = webview
+      // 键盘自动弹原生侧核查：WKWebViewConfiguration 的
+      // keyboardDisplayRequiresUserAction 是私有属性、默认 true
+      // （键盘只随用户手势），设 false 反而放行程序化 focus 弹
+      // 键盘；Tauri/Wry 未暴露此配置。这里显式钉死 true 作保险
+      // （responds 守卫防未来系统移除属性时 KVC 崩溃），真正的
+      // 根治在前端渲染延后（focus-gate 三态）。
+      let kbSelector = NSSelectorFromString("setKeyboardDisplayRequiresUserAction:")
+      if webview.configuration.responds(to: kbSelector) {
+        webview.configuration.setValue(true, forKey: "keyboardDisplayRequiresUserAction")
+      }
       self.applyHostWebViewLayout(webview, notifyResize: false)
 
       if self.orientationObserver == nil {

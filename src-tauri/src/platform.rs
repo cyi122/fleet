@@ -4129,6 +4129,64 @@ pub fn new_reqwest_client_builder() -> reqwest::ClientBuilder {
   }
 }
 
+/// 跳过证书校验的变体（订阅源自签证书兜底用）。
+/// 安卓上不能在预置 TLS 上再叠 danger_accept_invalid_certs，
+/// 改用 rustls 自定义校验器放行，仍避开原生证书校验路径（安卓闪退根源）。
+pub fn new_reqwest_client_builder_accept_invalid_certs() -> reqwest::ClientBuilder {
+  #[cfg(target_os = "android")]
+  {
+    #[derive(Debug)]
+    struct AcceptAnyCert;
+    impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
+      fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+      ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+      }
+      fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+      ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+      }
+      fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+      ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+      }
+      fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::aws_lc_rs::default_provider()
+          .signature_verification_algorithms
+          .supported_schemes()
+      }
+    }
+    let mut tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+      rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("valid default TLS versions")
+    .dangerous()
+    .with_custom_certificate_verifier(std::sync::Arc::new(AcceptAnyCert))
+    .with_no_client_auth();
+    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    return reqwest::Client::builder().tls_backend_preconfigured(tls);
+  }
+  #[cfg(not(target_os = "android"))]
+  {
+    reqwest::Client::builder().danger_accept_invalid_certs(true)
+  }
+}
+
 fn classify_proxy_probe_status(code: u16) -> Result<(), String> {
   match code {
     407 => Err("代理鉴权失败 (HTTP 407)".to_string()),

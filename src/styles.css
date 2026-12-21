@@ -13487,7 +13487,7 @@ body.wx-col-resizing * {
   filter: blur(68px);
 }
 
-.wx-mobile > *:not(.lg-blobs):not(.inline-modal):not(.wx-top-toast):not(.mobile-bottom-nav) {
+.wx-mobile > *:not(.lg-blobs):not(.inline-modal):not(.wx-top-toast):not(.mobile-bottom-nav):not(.global-approval-banner):not(.download-toast) {
   position: relative;
   z-index: 1;
 }
@@ -14865,3 +14865,17 @@ body.wx-col-resizing * {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+
+/* [[气泡]] 多段：外层气泡透明，每段自成气泡 */
+.group-bubble.has-bubble-segments{background:transparent!important;box-shadow:none!important;padding:0!important;border:none!important}
+.group-bubble.has-bubble-segments .bubble-segment{background:var(--wx-mob-bubble-ai,rgba(127,127,127,.12));border-radius:16px;padding:10px 14px;margin:0 0 6px}
+.group-bubble.has-bubble-segments .bubble-segment:last-child{margin-bottom:0}
+.group-bubble.user.has-bubble-segments .bubble-segment{background:var(--wx-mob-bubble-user,linear-gradient(135deg,#3b82f6,#2563eb));color:var(--wx-mob-bubble-user-text,#fff)}
+/* Markdown 图片：加载失败占位不留标签原文 */
+.md-img{max-width:100%;height:auto;border-radius:10px;display:block;margin:6px 0}
+.md-img-broken{display:flex;align-items:center;gap:6px;min-height:36px;padding:8px 12px;border:1px dashed var(--border-strong,rgba(127,127,127,.4));border-radius:10px;color:var(--text-sub,#888);font-size:12.5px}
+/* 长消息列表渲染跳过屏外行；contain-intrinsic-size 给估高保滚动锚定，
+   正在流式/展开的行不跳过，避免高度跳动拽滚动。 */
+.group-msg{content-visibility:auto;contain-intrinsic-size:auto 72px}
+.group-msg:has(.group-msg-text),.group-msg.user{content-visibility:visible}

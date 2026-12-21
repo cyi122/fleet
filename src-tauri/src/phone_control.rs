@@ -39,7 +39,7 @@ fn load_key(app: &tauri::AppHandle) -> Option<KeyRecord> {
 }
 
 fn client(timeout_secs: u64) -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+    crate::platform::new_reqwest_client_builder()
         .no_proxy()
         .timeout(Duration::from_secs(timeout_secs))
         .build()

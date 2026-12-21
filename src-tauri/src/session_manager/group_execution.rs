@@ -1,5 +1,12 @@
 use super::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StageMemberKind {
+  Api,
+  Protocol,
+  Web,
+}
+
 
 pub(super) fn usage_limit_notice(member_label: &str, kind: &str, detail: &str) -> String {
   let what = match kind {
@@ -224,7 +231,20 @@ impl SessionManager {
           let (clean, _media) = mgr.process_reply_text_and_media(
             text, Vec::new(), &member_key.provider_id, proxy_url.as_ref(), &cookie_header,
           ).await;
-          if !clean.trim().is_empty() { cleaned.push((rid, clean)); }
+          if clean.trim().is_empty() { continue; }
+          // watcher 补回的气泡同样拆 [[气泡]] 标记（与终局/同步
+          // 口径统一），单段标记只剥。
+          match crate::reply_capture::split_marker_bubbles(clean.trim()) {
+            Some(segs) => {
+              for (i, seg) in segs.into_iter().enumerate() {
+                cleaned.push((if i == 0 { rid.clone() } else { None }, seg));
+              }
+            }
+            None => cleaned.push((
+              rid,
+              crate::reply_capture::strip_marker_bubbles(clean.trim()),
+            )),
+          }
         }
         if cleaned.is_empty() { continue; }
         let emitted = {
@@ -331,6 +351,329 @@ impl SessionManager {
     });
   }
 
+
+/// 阶段结论消息判定：sender=None + stage_label 标记。下一轮
+/// prompt 上下文必须过滤它（系统状态播报不是成员回复）。
+pub(super) fn is_stage_conclusion_message(message: &GroupChatMessage) -> bool {
+message.sender.is_none()
+&& message.stage_label.as_deref() == Some("阶段结论")
+}
+
+/// 候场软截止分级（秒）：API 成员快、协议成员居中、网页/CLI
+/// 候场长。原需求单成员 15s/整体 30s 与外部建议 API 10s/网页
+/// 45s 取折中：第一阶按成员类别到期（10/15/30），第二阶 45s
+/// 补报，整体必发不晚于网页成员 30s 到期。软截止不取消轮询：
+/// QUEUE_WAIT_CAP 240s 不动，成员 future 不 timeout。
+pub(super) fn stage_deadline_secs(kind: StageMemberKind) -> u64 {
+match kind {
+StageMemberKind::Api => 10,
+StageMemberKind::Protocol => 15,
+StageMemberKind::Web => 30,
+}
+}
+
+pub(super) fn stage_pending_label(
+status: GroupReplyStatus,
+submission_unconfirmed: bool,
+) -> &'static str {
+if submission_unconfirmed || status == GroupReplyStatus::WaitingApproval {
+"待确认"
+} else {
+match status {
+GroupReplyStatus::Queued => "候场未发送",
+GroupReplyStatus::Sending | GroupReplyStatus::Streaming => "已发送排队",
+_ => "未回",
+}
+}
+}
+
+pub(super) fn build_stage_conclusion_content(
+done_names: &[String],
+failed_names: &[String],
+pending: &[(String, String)],
+total: usize,
+late_names: &[String],
+second_stage: bool,
+) -> String {
+let replied = done_names.len();
+if pending.is_empty() {
+let mut text = format!(
+"\u{3010}全部回复\u{3011}{replied}/{total} 已全部回复：{}。",
+if done_names.is_empty() {
+"无".to_string()
+} else {
+done_names.join("、")
+}
+);
+if!failed_names.is_empty() {
+text.push_str(&format!("未成功：{}。", failed_names.join("、")));
+}
+return text;
+}
+let mut text = String::new();
+if!late_names.is_empty() {
+text.push_str(&format!("补报：{} 已回复。", late_names.join("、")));
+}
+text.push_str(&format!(
+"\u{3010}阶段结论\u{3011}已回复 {replied}/{total}{}。未回：{}。{}软截止不取消等待，迟到回复会填回原气泡并在此补报。",
+if done_names.is_empty() {
+String::new()
+} else {
+format!("（{}）", done_names.join("、"))
+},
+pending
+.iter()
+.map(|(name, label)| format!("{name}（{label}）"))
+.collect::<Vec<_>>()
+.join("、"),
+if second_stage {
+"第二阶：已等待较久仍未回齐。"
+} else {
+""
+}
+));
+if!failed_names.is_empty() {
+text.push_str(&format!("未成功：{}。", failed_names.join("、")));
+}
+text
+}
+
+/// 网页候场阶段结论 watcher（仿 protocol followup watcher 旁观
+/// store，不碰成员 future）：Parallel/Commander/Review/A2A 共用，
+/// 只播报不跳阶段。确定性 id 幂等，sender=None。
+pub(super) fn spawn_group_stage_watcher(
+self: &Arc<Self>,
+app: &AppHandle,
+group_id: String,
+user_msg_id: String,
+round: u8,
+member_msg_ids: Vec<String>,
+) {
+if member_msg_ids.is_empty() {
+return;
+}
+let mgr = Arc::clone(self);
+let app_h = app.clone();
+tauri::async_runtime::spawn(async move {
+// 成员类别在派发时定格（API/协议/网页），决定各自软截止。
+let kinds: HashMap<String, StageMemberKind> = {
+let locked = mgr.inner.lock().await;
+let mut map = HashMap::new();
+if let Some(group) = locked.store.group_chats.iter().find(|g| g.id == group_id) {
+for msg_id in &member_msg_ids {
+if let Some(message) = group.messages.iter().find(|m| &m.id == msg_id) {
+let kind = match message.sender.as_ref() {
+Some(sender) if sender.provider_id.is_external() => {
+match locked
+.store
+.external_agents
+.iter()
+.find(|agent| agent.id == sender.uuid)
+.map(|agent| agent.kind)
+{
+Some(ExternalAgentKind::OpenaiApi) => StageMemberKind::Api,
+_ => StageMemberKind::Web,
+}
+}
+Some(sender)
+if sender.provider_id.capabilities().protocol_kind().is_some() =>
+{
+StageMemberKind::Protocol
+}
+_ => StageMemberKind::Web,
+};
+map.insert(msg_id.clone(), kind);
+}
+}
+}
+map
+};
+let stage_id = format!("stage-{group_id}-{user_msg_id}-r{round}");
+let started = tokio::time::Instant::now();
+let mut stage_shown = false;
+let mut second_stage_sent = false;
+let mut prev_done: HashSet<String> = HashSet::new();
+let mut last_signature = String::new();
+loop {
+tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+let elapsed = started.elapsed().as_secs();
+if elapsed > 600 {
+break;
+}
+// (name, status, unconfirmed, deadline)
+let states: Option<Vec<(String, String, GroupReplyStatus, bool, u64)>> = {
+let locked = mgr.inner.lock().await;
+locked
+.store
+.group_chats
+.iter()
+.find(|g| g.id == group_id)
+.map(|group| {
+member_msg_ids
+.iter()
+.filter_map(|msg_id| {
+group.messages.iter().find(|m| &m.id == msg_id).map(|m| {
+(
+msg_id.clone(),
+m.sender_name.clone(),
+m.status,
+m.task
+.as_ref()
+.is_some_and(|task| task.submission_unconfirmed),
+Self::stage_deadline_secs(
+kinds.get(msg_id).copied().unwrap_or(StageMemberKind::Web),
+),
+)
+})
+})
+.collect()
+})
+};
+let Some(states) = states else { break};
+if states.is_empty() {
+break;
+}
+let total = states.len();
+let mut done_names = Vec::new();
+let mut failed_names = Vec::new();
+let mut pending: Vec<(String, String)> = Vec::new();
+let mut any_pending_past_deadline = false;
+let mut all_past_deadline = true;
+for (_, name, status, unconfirmed, deadline) in &states {
+match status {
+GroupReplyStatus::Done => done_names.push(name.clone()),
+GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth => {
+failed_names.push(name.clone())
+}
+_ => {
+pending.push((
+name.clone(),
+Self::stage_pending_label(*status, *unconfirmed).to_string(),
+));
+if elapsed >= *deadline {
+any_pending_past_deadline = true;
+} else {
+all_past_deadline = false;
+}
+}
+}
+if elapsed < *deadline {
+all_past_deadline = false;
+}
+}
+let terminal = done_names.len() + failed_names.len();
+if pending.is_empty() {
+if stage_shown {
+let content = Self::build_stage_conclusion_content(
+&done_names,
+&failed_names,
+&pending,
+total,
+&[],
+false,
+);
+mgr
+.upsert_stage_conclusion(&app_h, &group_id, &stage_id, &user_msg_id, round, content)
+.await;
+}
+break;
+}
+let stage_due = any_pending_past_deadline
+&& (terminal > 0 || all_past_deadline || total == 1);
+if!stage_due {
+continue;
+}
+let done_set: HashSet<String> = done_names.iter().cloned().collect();
+let late_names: Vec<String> = if stage_shown {
+done_set.difference(&prev_done).cloned().collect()
+} else {
+Vec::new()
+};
+let second_stage = stage_shown &&!second_stage_sent && elapsed >= 45;
+let signature = format!(
+"{}|{}|{}|{}",
+done_names.join(","),
+failed_names.join(","),
+pending
+.iter()
+.map(|(n, l)| format!("{n}:{l}"))
+.collect::<Vec<_>>()
+.join(","),
+second_stage
+);
+if stage_shown && signature == last_signature {
+continue;
+}
+last_signature = signature;
+if second_stage {
+second_stage_sent = true;
+}
+let content = Self::build_stage_conclusion_content(
+&done_names,
+&failed_names,
+&pending,
+total,
+&late_names,
+second_stage,
+);
+prev_done = done_set;
+stage_shown = true;
+mgr
+.upsert_stage_conclusion(&app_h, &group_id, &stage_id, &user_msg_id, round, content)
+.await;
+}
+});
+}
+
+async fn upsert_stage_conclusion(
+&self,
+app: &AppHandle,
+group_id: &str,
+stage_id: &str,
+user_msg_id: &str,
+round: u8,
+content: String,
+) {
+let snap = {
+let mut locked = self.inner.lock().await;
+let Some(group) = locked.store.group_chats.iter_mut().find(|g| g.id == group_id)
+else {
+return;
+};
+if let Some(existing) = group.messages.iter_mut().find(|m| m.id == stage_id) {
+if existing.content == content {
+return;
+}
+existing.content = content;
+} else {
+group.messages.push(GroupChatMessage {
+id: stage_id.to_string(),
+role: "assistant".to_string(),
+sender: None,
+sender_name: "阶段结论".to_string(),
+content,
+created_at_ms: now_ms(),
+status: GroupReplyStatus::Done,
+targets: Vec::new(),
+error: None,
+stage_label: Some("阶段结论".to_string()),
+hop_depth: round,
+auto_routed_channel: None,
+media: Vec::new(),
+pending_approval: None,
+remote_id: None,
+note_actions: Vec::new(),
+reply_to_id: Some(user_msg_id.to_string()),
+task: None,
+});
+}
+locked.persist_or_notify(MessageWrites::All);
+Self::snapshot_from_locked(&locked)
+};
+self.emit_snapshot(app, &snap);
+}
+
+
   /// 指挥官每轮结论摘要同步回单聊：只注入本地单聊记录（确定性 id 幂等），
   /// 不向远程会话发任何消息、不触发回复。单聊下次提问时本地历史会带上它。
   pub(super) async fn inject_group_summary_to_direct(
@@ -416,6 +759,7 @@ impl SessionManager {
       locked.store.group_chats.iter().find(|g| g.id == group_id)
         .map(|g| g.messages.iter()
           .filter(|m| m.id != msg_id && !m.content.trim().is_empty()
+            && !Self::is_stage_conclusion_message(m)
             && matches!(m.status, GroupReplyStatus::Done))
           .map(|m| {
             let speaker = if m.role == "user" { "用户".to_string() } else { m.sender_name.clone() };
@@ -3559,26 +3903,49 @@ impl SessionManager {
 
       if let Some((snapshot, jobs)) = worker_jobs {
         self.emit_snapshot(&app, &snapshot);
-        let worker_futs = jobs.into_iter().map(|(member, msg_id, instruction)| {
-          let manager = &self;
-          let app = &app;
-          let group_id = &group_id;
-          let user_msg_id = &user_msg_id;
-          let prompt = &raw_user_content;
-        async move {
-          manager
-            .run_group_member_turn_with_failover(
-              app, group_id, &member, &msg_id, user_msg_id, prompt,
-              Some(&instruction),
-              None,
-              None,
-              round,
-              None,
-            )
-            .await
-        }
-        });
-        futures_util::future::join_all(worker_futs).await;
+        self.spawn_group_stage_watcher(
+          &app,
+          group_id.clone(),
+          user_msg_id.clone(),
+          round,
+          jobs.iter().map(|(_, msg_id, _)| msg_id.clone()).collect(),
+        );
+        // 工人改 JoinHandle 并行 + 30s 软截止先汇总：timeout 只
+        // 结束等待，JoinHandle drop 即 detach，工人 future 本体
+        // 不取消、继续候场，迟到回复填回原气泡并由阶段 watcher
+        // 补报；本轮汇总只跑一次（summary 消息已建即防二次汇总）。
+        let handles: Vec<_> = jobs
+          .into_iter()
+          .map(|(member, msg_id, instruction)| {
+            let manager = Arc::clone(&self);
+            let app = app.clone();
+            let group_id = group_id.clone();
+            let user_msg_id = user_msg_id.clone();
+            let prompt = raw_user_content.clone();
+            tauri::async_runtime::spawn(async move {
+              manager
+                .run_group_member_turn_with_failover(
+                  &app,
+                  &group_id,
+                  &member,
+                  &msg_id,
+                  &user_msg_id,
+                  &prompt,
+                  Some(&instruction),
+                  None,
+                  None,
+                  round,
+                  None,
+                )
+                .await
+            })
+          })
+          .collect();
+        let _ = tokio::time::timeout(
+          std::time::Duration::from_secs(30),
+          futures_util::future::join_all(handles),
+        )
+        .await;
       }
 
       let (synth_msg_id, synth_inst) = {
@@ -3592,7 +3959,7 @@ impl SessionManager {
           return;
         };
         let group = &locked.store.group_chats[g_idx];
-        let Ok(worker_outcomes) = Self::commander_worker_results(group, &user_msg_id, round)
+        let Ok(worker_outcomes) = Self::commander_worker_results(group, &user_msg_id, round, true)
         else {
           return;
         };
@@ -4192,6 +4559,60 @@ mod protocol_followup_tests {
     assert_eq!(split_trailing_pure_link_bubble("只有一条 https://www.baidu.com"), None);
     assert_eq!(split_trailing_pure_link_bubble("第一段\n\n第二段说明"), None);
     assert_eq!(split_trailing_pure_link_bubble("https://www.baidu.com"), None);
+  }
+
+  #[test]
+  fn stage_watcher_deadlines_labels_and_content() {
+    assert_eq!(SessionManager::stage_deadline_secs(StageMemberKind::Api), 10);
+    assert_eq!(SessionManager::stage_deadline_secs(StageMemberKind::Protocol), 15);
+    assert_eq!(SessionManager::stage_deadline_secs(StageMemberKind::Web), 30);
+    assert_eq!(
+      SessionManager::stage_pending_label(GroupReplyStatus::Queued, false),
+      "候场未发送"
+    );
+    assert_eq!(
+      SessionManager::stage_pending_label(GroupReplyStatus::Streaming, false),
+      "已发送排队"
+    );
+    assert_eq!(
+      SessionManager::stage_pending_label(GroupReplyStatus::Streaming, true),
+      "待确认"
+    );
+    assert_eq!(
+      SessionManager::stage_pending_label(GroupReplyStatus::WaitingApproval, false),
+      "待确认"
+    );
+    let stage = SessionManager::build_stage_conclusion_content(
+      &["甲".to_string()],
+      &[],
+      &[("乙".to_string(), "候场未发送".to_string())],
+      2,
+      &[],
+      false,
+    );
+    assert!(stage.contains("【阶段结论】已回复 1/2（甲）"), "{stage}");
+    assert!(stage.contains("乙（候场未发送）"), "{stage}");
+    assert!(stage.contains("软截止不取消等待"), "{stage}");
+    let late = SessionManager::build_stage_conclusion_content(
+      &["甲".to_string(), "乙".to_string()],
+      &[],
+      &[("丙".to_string(), "已发送排队".to_string())],
+      3,
+      &["乙".to_string()],
+      true,
+    );
+    assert!(late.starts_with("补报：乙 已回复。"), "{late}");
+    assert!(late.contains("第二阶"), "{late}");
+    let all = SessionManager::build_stage_conclusion_content(
+      &["甲".to_string(), "乙".to_string()],
+      &["丙".to_string()],
+      &[],
+      3,
+      &[],
+      false,
+    );
+    assert!(all.contains("【全部回复】2/3"), "{all}");
+    assert!(all.contains("未成功：丙"), "{all}");
   }
 
   #[test]
