@@ -119,6 +119,8 @@
     "allow-download-and-install-update",
     "allow-window-control",
     "allow-open-external-url",
+    "allow-start-voice-input",
+    "allow-open-app-settings",
     "allow-export-sync-bundle",
     "allow-import-sync-bundle",
     "allow-start-lan-sync-share",

@@ -16,11 +16,12 @@ import {
   resolveDefaultLanguage,
   shouldBlurRefocusOnInputTap,
   shouldDeferBackgroundRenderForInput,
+  shouldRecordInputTapForFocusRestore,
   shouldDeferRenderForInput,
   shouldIncrementUnreadForNotification,
   unreadKeyForViewingTarget,
 } from "../src/focus-gate.ts";
-import { splitBubbles, stripBubbleMarkers } from "../src/bubble-markers.ts";
+import { splitBubbles, splitBubblesStreaming, stripBubbleMarkers } from "../src/bubble-markers.ts";
 import { humanizeToolBlocks, renderMarkdownHtml } from "../src/markdown.ts";
 import { humanReleaseNotes, isCommitLogLine } from "../src/update-notes.ts";
 import { readFileSync } from "node:fs";
@@ -217,6 +218,21 @@ check("iOS 刚亲手点输入框 -> 恢复焦点（重建丢焦点瞬间）", ()
 check("非 iOS 保持原行为", () => {
   assert.equal(mayRestoreInputFocus({ platform: "macos", keyboardOpen: false, msSinceInputTap: null }), true);
 });
+check("iOS 三态 closed+刚点过 -> 不恢复（收键盘后群回复渲染不弹回）", () => {
+  assert.equal(mayRestoreInputFocus({ platform: "ios", keyboardOpen: false, msSinceInputTap: 100, keyboardState: "closed" }), false);
+  assert.equal(mayRestoreInputFocus({ platform: "ios", keyboardOpen: true, msSinceInputTap: 100, keyboardState: "closed" }), false);
+});
+check("iOS 三态 open/unknown -> open 恢复、unknown 认点按窗口", () => {
+  assert.equal(mayRestoreInputFocus({ platform: "ios", keyboardOpen: false, msSinceInputTap: null, keyboardState: "open" }), true);
+  assert.equal(mayRestoreInputFocus({ platform: "ios", keyboardOpen: false, msSinceInputTap: 100, keyboardState: "unknown" }), true);
+  assert.equal(mayRestoreInputFocus({ platform: "ios", keyboardOpen: false, msSinceInputTap: null, keyboardState: "unknown" }), false);
+});
+check("键盘已开点输入框不记录点按（移光标不是要键盘）", () => {
+  assert.equal(shouldRecordInputTapForFocusRestore({ platform: "ios", keyboardState: "open" }), false);
+  assert.equal(shouldRecordInputTapForFocusRestore({ platform: "ios", keyboardState: "closed" }), true);
+  assert.equal(shouldRecordInputTapForFocusRestore({ platform: "ios", keyboardState: "unknown" }), true);
+  assert.equal(shouldRecordInputTapForFocusRestore({ platform: "macos", keyboardState: "open" }), true);
+});
 
 check("iOS 点已聚焦但键盘收起的输入框 -> blur+refocus 拉键盘", () => {
   assert.equal(
@@ -236,6 +252,20 @@ check("键盘开着/未聚焦/非 iOS 点输入框 -> 不 blur（不打断输入
   assert.equal(
     shouldBlurRefocusOnInputTap({ platform: "android", keyboardOpen: false, alreadyFocused: true }),
     false
+  );
+});
+check("三态 unknown/open 点已聚焦输入框 -> 不 blur（打开动画中不先缩后弹）", () => {
+  assert.equal(
+    shouldBlurRefocusOnInputTap({ platform: "ios", keyboardOpen: false, alreadyFocused: true, keyboardState: "unknown" }),
+    false
+  );
+  assert.equal(
+    shouldBlurRefocusOnInputTap({ platform: "ios", keyboardOpen: false, alreadyFocused: true, keyboardState: "open" }),
+    false
+  );
+  assert.equal(
+    shouldBlurRefocusOnInputTap({ platform: "ios", keyboardOpen: true, alreadyFocused: true, keyboardState: "closed" }),
+    true
   );
 });
 
@@ -441,13 +471,15 @@ check("反转延后：iOS聚焦+开/未知一切延后，closed/未聚焦/force�
   assert.equal(d({ platform: "macos", composing: true }), true);
   assert.equal(d({ platform: "android", keyboardState: "unknown" }), false);
 });
-check("main.ts 接线：open-direct-chat 不 force、手势导航 force、横幅局部同步", () => {
+check("main.ts 接线：open-direct-chat 不 force；自加审批横幅已清、对话内审批卡保留", () => {
   const main = readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
   assert.match(main, /forceRender: false/);
-  assert.match(main, /syncGlobalApprovalBannerDom\(nextSnapshot\)/);
-  assert.match(main, /archivedTopics \?\? \[\]\)\.flatMap/);
+  assert.doesNotMatch(main, /GlobalApprovalBanner|global-approval/);
+  // 上游协议界面审批卡（单聊/群聊 waiting_approval）不许误伤。
+  assert.match(main, /direct-approval-summary/);
+  assert.match(main, /group-approval-input-/);
   const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
-  assert.match(css, /:not\(\.global-approval-banner\):not\(\.download-toast\)/);
+  assert.doesNotMatch(css, /global-approval/);
 });
 
 // ---- [[气泡]] split/strip ----
@@ -464,6 +496,12 @@ check("splitBubbles：整行标记拆段、变体、围栏内不拆、行内不�
   assert.equal(stripBubbleMarkers("无标记"), "无标记");
   // 围栏闭合长度不足不算闭合，标记仍在围栏内
   assert.equal(splitBubbles("````\n```\n[[气泡]]\n````\n正文"), null);
+  // 流式：标记一出现就拆，尾部空段保留等后续正文进新气泡。
+  assert.deepEqual(splitBubblesStreaming("一\n[[气泡]]\n"), ["一", ""]);
+  assert.deepEqual(splitBubblesStreaming("一\n[[气泡]]\n二"), ["一", "二"]);
+  assert.deepEqual(splitBubblesStreaming("一\n[[气泡]]"), ["一", ""]);
+  assert.equal(splitBubblesStreaming("```\n[[气泡]]\n```"), null);
+  assert.equal(splitBubblesStreaming("没有标记"), null);
 });
 
 // ---- Markdown 速查样本回归 ----
@@ -547,6 +585,23 @@ check("humanizeToolBlocks：闭合/未闭合/同行 JSON 都人话化且剥气�
   );
   assert.match(md("正文\n[[气泡]]\n第二段"), /正文/);
   assert.doesNotMatch(md("正文\n[[气泡]]\n第二段"), /\[\[气泡\]\]/);
+});
+
+check("语音输入：iOS 走原生双权限+用途说明齐全+拒绝引导设置", () => {
+  const plist = readFileSync(new URL("../src-tauri/Info.ios.plist", import.meta.url), "utf8");
+  assert.match(plist, /NSMicrophoneUsageDescription/);
+  assert.match(plist, /NSSpeechRecognitionUsageDescription/);
+  const swift = readFileSync(
+    new URL("../src-tauri/plugins/account-session/ios/Sources/AccountSessionPlugin.swift", import.meta.url),
+    "utf8"
+  );
+  assert.match(swift, /SFSpeechRecognizer\.requestAuthorization/);
+  assert.match(swift, /requestRecordPermission/);
+  assert.match(swift, /openSettingsURLString/);
+  const main = readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
+  assert.match(main, /snapshot\?\.platform === "ios"[\s\S]{0,120}startNativeVoiceInput/);
+  assert.match(main, /"start_voice_input"/);
+  assert.match(main, /"open_app_settings"/);
 });
 
 console.log(`\n${passed} passed`);

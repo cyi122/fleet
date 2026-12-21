@@ -12,10 +12,27 @@ export function mayRestoreInputFocus(opts: {
   platform: string;
   keyboardOpen: boolean;
   msSinceInputTap: number | null;
+  keyboardState?: KeyboardState;
 }): boolean {
   if (opts.platform !== "ios") return true;
-  if (opts.keyboardOpen) return true;
+  // 三态优先于布尔/点按窗口：closed 是 vv 确认用户已收键盘，
+  // 哪怕刚点过输入框（开着时点光标、随即下滑收起）也不许
+  // refocus 把键盘再弹起来——群回复快照渲染正是落在这个窗口。
+  // 点按窗口只在 unknown（键盘打开动画中）救重建丢焦点。
+  if (opts.keyboardState === "open") return true;
+  if (opts.keyboardState === "closed") return false;
+  if (opts.keyboardState === undefined && opts.keyboardOpen) return true;
   return opts.msSinceInputTap !== null && opts.msSinceInputTap >= 0 && opts.msSinceInputTap < 1000;
+}
+
+// 是否记录这次点按供焦点恢复判定：键盘已开时点输入框只是移
+// 光标，不是「要键盘」的意图；记录下来会在用户随即收键盘后
+// 被 mayRestore 的点按窗口误用、回复到达时把键盘弹回来。
+export function shouldRecordInputTapForFocusRestore(opts: {
+  platform: string;
+  keyboardState: KeyboardState;
+}): boolean {
+  return opts.platform !== "ios" || opts.keyboardState !== "open";
 }
 
 // 用户亲手点输入框时是否需要 blur+refocus 才能把键盘拉起来。
@@ -28,10 +45,17 @@ export function shouldBlurRefocusOnInputTap(opts: {
   keyboardOpen: boolean;
   alreadyFocused: boolean;
   composing?: boolean;
+  keyboardState?: KeyboardState;
 }): boolean {
   // 组字中 blur 会取消组字：哪怕键盘开合检测误报收起，也不许动焦点。
   if (opts.composing) return false;
-  return opts.platform === "ios" && !opts.keyboardOpen && opts.alreadyFocused;
+  if (opts.platform !== "ios" || !opts.alreadyFocused) return false;
+  // 三态优先：只有 vv 确认 closed（用户下滑/Done 收起、元素仍
+  // 聚焦）才 blur+refocus 拉键盘。unknown 是打开动画中/未确认，
+  // ios-kb-open 类此时还没挂上，旧判定只看类会误判「键盘没开」
+  // 对已聚焦输入框 blur+refocus，键盘先缩后弹。open 更不许动。
+  if (opts.keyboardState !== undefined) return opts.keyboardState === "closed";
+  return !opts.keyboardOpen;
 }
 
 // 键盘状态三态：open=visualViewport 确认收缩；closed=vv 已恢复

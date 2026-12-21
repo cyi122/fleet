@@ -111,6 +111,8 @@ const APP_COMMANDS: &[&str] = &[
   "download_and_install_update",
   "window_control",
   "open_external_url",
+  "start_voice_input",
+  "open_app_settings",
   "export_sync_bundle",
   "import_sync_bundle",
   "start_lan_sync_share",

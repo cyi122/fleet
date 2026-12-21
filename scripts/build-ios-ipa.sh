@@ -103,6 +103,31 @@ for key in ("LSSupportsOpeningDocumentsInPlace", "UIFileSharingEnabled"):
     if f"        {key}:" not in text:
         anchor = "        LSRequiresIPhoneOS: true\n"
         text = text.replace(anchor, f"{anchor}        {key}: true\n", 1)
+# 本地化声明必须注入 project.yml：src-tauri/Info.ios.plist 不会被
+# tauri ios init / xcodegen 合并（0.3.11 IPA 实证 Info.plist 里
+# DevelopmentRegion=en、无 CFBundleLocalizations，键盘工具栏
+# Done 不变「完成」）。只声明 zh-Hans：包内无 .lproj，UIKit
+# 系统文案（Done 等）按此固定中文，不随设备语言漂移。
+if "        CFBundleDevelopmentRegion:" not in text:
+    anchor = "        LSRequiresIPhoneOS: true\n"
+    text = text.replace(
+        anchor,
+        anchor + "        CFBundleDevelopmentRegion: zh-Hans\n",
+        1,
+    )
+else:
+    text = re.sub(
+        r"(?m)^(        CFBundleDevelopmentRegion:\s*).*$",
+        r"\g<1>zh-Hans",
+        text,
+    )
+if "        CFBundleLocalizations:" not in text:
+    anchor = "        CFBundleDevelopmentRegion: zh-Hans\n"
+    text = text.replace(
+        anchor,
+        anchor + "        CFBundleLocalizations:\n          - zh-Hans\n",
+        1,
+    )
 if "        NSLocalNetworkUsageDescription:" not in text:
     text = text.replace(
         "        LSRequiresIPhoneOS: true\n",
@@ -209,6 +234,17 @@ if [ ! -f "$APP_PATH/Assets.car" ] && [ ! -f "$APP_PATH/AppIcon60x60@2x.png" ]; 
 fi
 if ! plutil -p "$APP_PATH/Info.plist" | grep -q "CFBundleIcons"; then
   echo "构建产物 Info.plist 缺少 CFBundleIcons" >&2
+  exit 1
+fi
+# 本地化断言：声明没进最终 Info.plist 就让构建失败，不再悄悄
+# 发出 Done 英文的包（Info.ios.plist 未合并的教训）。
+DEV_REGION="$(plutil -extract CFBundleDevelopmentRegion raw -o - "$APP_PATH/Info.plist" 2>/dev/null || true)"
+if [ "$DEV_REGION" != "zh-Hans" ]; then
+  echo "构建产物 Info.plist CFBundleDevelopmentRegion=$DEV_REGION，期望 zh-Hans" >&2
+  exit 1
+fi
+if ! plutil -p "$APP_PATH/Info.plist" | grep -q "CFBundleLocalizations"; then
+  echo "构建产物 Info.plist 缺少 CFBundleLocalizations" >&2
   exit 1
 fi
 

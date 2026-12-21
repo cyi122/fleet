@@ -573,6 +573,28 @@ pub fn followup_new_bubbles(
     if text_covered_by(covered_base, &text) {
       continue;
     }
+    // 带 [[气泡]] 标记的回拉全文：本地主消息+follow 气泡已是拆开
+    // 的各段，整段比对必然未覆盖（标记行不在任一段里），旧逻辑把
+    // 全文判为新气泡，watcher 再拆一次追加——整条回复重复两遍。
+    // 按段判覆盖，只补未覆盖段。
+    if let Some(segs) = split_marker_bubbles(&text) {
+      let mut fresh_segs: Vec<String> = Vec::new();
+      for seg in segs {
+        if text_covered_by(covered_base, &seg)
+          || fresh_segs.iter().any(|f| f == &seg)
+        {
+          continue;
+        }
+        fresh_segs.push(seg);
+      }
+      if fresh_segs.is_empty() {
+        continue;
+      }
+      let emit = fresh_segs.join("\n[[气泡]]\n");
+      known.push(emit.clone());
+      out.push((id.clone(), emit));
+      continue;
+    }
     // 累计型完整版以本地已有气泡为原文前缀（长回复单段无段落
     // 分隔时段落级补尾失效）：只补后缀尾部，不整段重发成重复
     // 气泡，也不因整段未覆盖就把尾部判没。短前缀不认，防
@@ -1086,6 +1108,20 @@ mod tests {
     let fresh = followup_new_bubbles(&existing, &pulled);
     assert_eq!(fresh.len(), 1);
     assert_eq!(fresh[0].1, "第二段");
+  }
+
+  #[test]
+  fn marker_full_text_pullback_not_duplicated() {
+    // 本地已拆段（主消息+follow），回拉全文带标记：整段判新会
+    // 再拆追加，整条回复重复两遍。按段覆盖后应无新气泡。
+    let existing = vec!["第一段内容".to_string(), "第二段内容".to_string()];
+    let pulled = bubbles(&[(Some("r1"), "第一段内容\n[[气泡]]\n第二段内容")]);
+    assert!(followup_new_bubbles(&existing, &pulled).is_empty());
+    // 只到第一段时只补第二段。
+    let existing = vec!["第一段内容".to_string()];
+    let fresh = followup_new_bubbles(&existing, &pulled);
+    assert_eq!(fresh.len(), 1);
+    assert_eq!(fresh[0].1, "第二段内容");
   }
 
   #[test]

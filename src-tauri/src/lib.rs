@@ -2799,6 +2799,52 @@ async fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
   updater::open_external_url(&app, &url).await
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VoiceInputResult {
+  status: String,
+  text: String,
+  message: String,
+}
+
+/// 语音输入：iOS 走原生 Speech（请求语音识别+麦克风权限）；
+/// 其它平台回 unavailable，前端回落网页版识别。
+#[tauri::command]
+async fn start_voice_input(app: AppHandle) -> Result<VoiceInputResult, String> {
+  #[cfg(target_os = "ios")]
+  {
+    let res = platform::mobile::start_voice_input(&app).await?;
+    Ok(VoiceInputResult {
+      status: res.status,
+      text: res.text,
+      message: res.message,
+    })
+  }
+  #[cfg(not(target_os = "ios"))]
+  {
+    let _ = app;
+    Ok(VoiceInputResult {
+      status: "unavailable".to_string(),
+      text: String::new(),
+      message: String::new(),
+    })
+  }
+}
+
+/// 打开本应用的系统设置页（语音权限被拒后引导打开）。
+#[tauri::command]
+async fn open_app_settings(app: AppHandle) -> Result<(), String> {
+  #[cfg(target_os = "ios")]
+  {
+    platform::mobile::open_app_settings(&app).await
+  }
+  #[cfg(not(target_os = "ios"))]
+  {
+    let _ = app;
+    Ok(())
+  }
+}
+
 #[tauri::command]
 async fn window_control(
   app: AppHandle,
@@ -3261,6 +3307,8 @@ pub fn run() {
       download_and_install_update,
       window_control,
       open_external_url,
+      start_voice_input,
+      open_app_settings,
       export_sync_bundle,
       import_sync_bundle,
       start_lan_sync_share,

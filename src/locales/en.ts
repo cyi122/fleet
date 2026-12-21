@@ -1469,6 +1469,8 @@ export const english = {
   "当前环境不支持语音识别，可用系统键盘听写（键盘上的麦克风键）": "Speech recognition isn't available here. Use your keyboard's dictation (the microphone key).",
   "正在听，请说话…": "Listening, please speak…",
   "语音识别失败，可用系统键盘听写（键盘上的麦克风键）": "Speech recognition failed. Use your keyboard's dictation (the microphone key).",
+  "语音权限未打开：请在系统设置里为舰队打开麦克风和语音识别，正在为您打开设置…": "Voice permission is off: enable Microphone and Speech Recognition for Fleet in system Settings. Opening Settings…",
+  "没听清，请再说一次": "Didn't catch that, please try again",
   "AI 助手子分类": "AI assistant subcategories",
   "工作区切换": "Switch workspace",
   "AI 助手": "AI assistants",

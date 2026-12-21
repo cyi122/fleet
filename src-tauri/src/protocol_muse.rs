@@ -5215,7 +5215,6 @@ async fn stream_muse_reply(
   let mut hist_len_at_last_pull: usize = usize::MAX;
   let mut hist_media_cands: Vec<MuseMediaCandidate> = Vec::new();
   let mut hist_pulled_once = false;
-  let mut last_approval_poll_at = Instant::now();
 
   while tokio::time::Instant::now() < idle_deadline && tokio::time::Instant::now() < hard_deadline {
     if let Some(res) = drain_muse_queued_sub_lines(
@@ -5238,31 +5237,6 @@ async fn stream_muse_reply(
     if state.had_progress_event {
       idle_deadline = (tokio::time::Instant::now() + Duration::from_secs(75)).min(hard_deadline);
       state.had_progress_event = false;
-    }
-
-    // 审批兜底轮询：活动码没识别出审批时，流静默 8 秒主动查待审批，
-    // 自动审批/弹卡都不依赖打开网页端。
-    if last_approval_poll_at.elapsed() >= Duration::from_secs(8)
-      && state.last_text_at.elapsed() >= Duration::from_secs(8)
-    {
-      last_approval_poll_at = Instant::now();
-      if let Some(approval) = conn.fetch_pending_approval(&ignored_approval_ids).await {
-        if let Some(res) = try_handle_muse_approval(
-          conn,
-          &mut state,
-          &mut ignored_approval_ids,
-          auto_approve,
-          &mut auto_rounds,
-          &mut idle_deadline,
-          hard_deadline,
-          approval,
-        )
-        .await
-        {
-          return res;
-        }
-        continue;
-      }
     }
 
     let now = tokio::time::Instant::now();

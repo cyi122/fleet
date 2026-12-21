@@ -34,11 +34,12 @@ import {
   resolveDefaultLanguage,
   shouldBlurRefocusOnInputTap,
   shouldDeferRenderForInput,
+  shouldRecordInputTapForFocusRestore,
   shouldIncrementUnreadForNotification,
   unreadKeyForViewingTarget,
   type KeyboardState,
 } from "./focus-gate";
-import { splitBubbles, stripBubbleMarkers } from "./bubble-markers";
+import { splitBubbles, splitBubblesStreaming, stripBubbleMarkers } from "./bubble-markers";
 import {
   humanizeToolBlocks as humanizeToolBlocksMd,
   renderMarkdownHtml,
@@ -59,6 +60,12 @@ try {
 // 只认这个，不认 userActivation（任意点按后数秒内都为 true，成员
 // 回复落进窗口会误弹键盘）。
 const lastInputTapAt = new Map<string, number>();
+// iOS 键盘三态（focus-gate.nextKeyboardState 驱动，syncIosViewport
+// 更新）：聚焦即可编辑视为开/未知延后一切渲染，只有 vv 恢复才
+// closed。声明提前到点按处理前：blur+refocus 与点按记录都以
+// 三态为准，不再只看 ios-kb-open 类（打开动画中类还没挂上，
+// 误判会把键盘先缩后弹）。
+let iosKeyboardState: KeyboardState = "closed";
 document.addEventListener(
   "pointerdown",
   (ev) => {
@@ -88,8 +95,15 @@ document.addEventListener(
     ) {
       return;
     }
-    if (el.id) lastInputTapAt.set(el.id, Date.now());
     const platform = document.documentElement.dataset.platform ?? "";
+    // 键盘已开时点输入框只是移光标，不记录点按：否则用户随即
+    // 收键盘、群回复快照渲染落进点按窗口会 refocus 弹回键盘。
+    if (
+      el.id &&
+      shouldRecordInputTapForFocusRestore({ platform, keyboardState: iosKeyboardState })
+    ) {
+      lastInputTapAt.set(el.id, Date.now());
+    }
     const keyboardOpen =
       document.documentElement.classList.contains("ios-kb-open");
     if (
@@ -98,6 +112,7 @@ document.addEventListener(
         keyboardOpen,
         alreadyFocused: document.activeElement === el,
         composing: imeComposing,
+        keyboardState: iosKeyboardState,
       })
     ) {
       // iOS 收起键盘后元素仍是 activeElement，再点没有焦点变化、
@@ -1056,6 +1071,19 @@ function utf8ToBase64(text: string): string {
     binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
   }
   return btoa(binary);
+}
+
+// 菜单内滚动只动菜单容器：scrollIntoView 会连页面一起滚，
+// iOS 上页面滚动又会拽聚焦中的输入框/键盘视口，打字时闪动。
+function scrollMenuItemIntoView(menuEl: HTMLElement, item: HTMLElement | null): void {
+  if (!item) return;
+  const menuRect = menuEl.getBoundingClientRect();
+  const itemRect = item.getBoundingClientRect();
+  if (itemRect.top < menuRect.top) {
+    menuEl.scrollTop -= menuRect.top - itemRect.top;
+  } else if (itemRect.bottom > menuRect.bottom) {
+    menuEl.scrollTop += itemRect.bottom - menuRect.bottom;
+  }
 }
 
 function autoResizeComposerTextarea(el: HTMLTextAreaElement | null): void {
@@ -3382,9 +3410,6 @@ let lastCompositionEndMs = 0;
 let pendingRenderAfterComposition = false;
 // 输入期间被延后的全量渲染：blur / vv 恢复确认收键盘时 flush。
 let pendingBackgroundRender = false;
-// iOS 键盘三态（focus-gate.nextKeyboardState 驱动）：聚焦即可编辑
-// 视为开/未知延后一切渲染，只有 vv 恢复才 closed 允许 flush。
-let iosKeyboardState: KeyboardState = "closed";
 let deferredFlushTimer: number | null = null;
 
 function isEditableElement(el: Element | null): el is HTMLElement {
@@ -3512,7 +3537,56 @@ function friendlyApiError(raw: string): string {
 
 const ICON_MIC = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>`;
 
+let voiceListening = false;
+
+function fillVoiceText(inputId: string, text: string): void {
+  const input = document.querySelector<HTMLTextAreaElement>(`#${inputId}`);
+  if (text && input) {
+    input.value = input.value ? `${input.value}${text}` : text;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.focus();
+  }
+}
+
+// iOS 的 WKWebView 没有网页版 SpeechRecognition，必须走原生
+// Speech 识别（点语音时请求语音识别+麦克风权限）；已拒绝时
+// 系统不再弹框，提示后引导到本应用的系统设置页打开。
+async function startNativeVoiceInput(inputId: string): Promise<void> {
+  if (!voiceListening) showInlineNotice(t("正在听，请说话…"));
+  voiceListening = true;
+  try {
+    const res = await invoke<{ status: string; text: string; message: string }>(
+      "start_voice_input"
+    );
+    if (res.status === "stopped") return;
+    voiceListening = false;
+    if (res.status === "ok" && res.text.trim()) {
+      fillVoiceText(inputId, res.text.trim());
+    } else if (res.status === "denied") {
+      showInlineNotice(
+        t("语音权限未打开：请在系统设置里为舰队打开麦克风和语音识别，正在为您打开设置…")
+      );
+      window.setTimeout(() => {
+        void invoke("open_app_settings").catch(() => {});
+      }, 1200);
+    } else if (res.status === "noSpeech") {
+      showInlineNotice(t("没听清，请再说一次"));
+    } else if (res.status === "unavailable") {
+      showInlineNotice(t("当前环境不支持语音识别，可用系统键盘听写（键盘上的麦克风键）"));
+    } else {
+      showInlineNotice(t("语音识别失败，可用系统键盘听写（键盘上的麦克风键）"));
+    }
+  } catch {
+    voiceListening = false;
+    showInlineNotice(t("语音识别失败，可用系统键盘听写（键盘上的麦克风键）"));
+  }
+}
+
 function startVoiceInput(inputId: string): void {
+  if (snapshot?.platform === "ios") {
+    void startNativeVoiceInput(inputId);
+    return;
+  }
   const w = window as unknown as Record<string, unknown>;
   const Ctor = (w.SpeechRecognition ?? w.webkitSpeechRecognition) as
     | (new () => {
@@ -3596,119 +3670,6 @@ function syncDesktopNoticeAutoDismiss(state: ManagerSnapshot): void {
   }
 }
 
-
-function renderGlobalApprovalBanner(state: ManagerSnapshot): string {
-  type Pending = { scope: string; groupId: string; providerId: string; uuid: string; msgId: string; summary: string; options: { label: string; decision: string; destructive?: boolean }[]; inputMode?: string | null };
-  const pendings: Pending[] = [];
-  for (const chat of state.cueDirectChats ?? []) {
-    // 归档话题里的待审批同样要提醒（旧扫描只看当前话题，横幅漏报）。
-    const allDirectMsgs = [
-      ...chat.messages,
-      ...(chat.archivedTopics ?? []).flatMap((topic) => topic.messages),
-    ];
-    for (const m of allDirectMsgs) {
-      if (m.status === "waiting_approval" && m.pendingApproval) {
-        pendings.push({ scope: "direct", groupId: "", providerId: chat.providerId ?? "cue", uuid: chat.accountUuid, msgId: m.id, summary: m.pendingApproval.summary, options: m.pendingApproval.options, inputMode: m.pendingApproval.inputMode });
-      }
-    }
-  }
-  for (const g of state.groupChats ?? []) {
-    for (const m of g.messages) {
-      if (m.status === "waiting_approval" && m.pendingApproval) {
-        pendings.push({ scope: "group", groupId: g.id, providerId: "", uuid: "", msgId: m.id, summary: m.pendingApproval.summary, options: m.pendingApproval.options, inputMode: m.pendingApproval.inputMode });
-      }
-    }
-  }
-  if (!pendings.length) return "";
-  const ap = pendings[0];
-  const buttons = ap.inputMode
-    ? `<button class="global-approval-btn primary" data-global-approval-open="${escapeHtml(ap.scope)}:${escapeHtml(ap.groupId)}:${escapeHtml(ap.providerId)}:${escapeHtml(ap.uuid)}" type="button">${tHtml("去处理")}</button>`
-    : ap.options.map((opt) => `<button class="global-approval-btn ${opt.destructive ? "danger" : "primary"}" data-global-approve="${escapeHtml(ap.scope)}|${escapeHtml(ap.groupId)}|${escapeHtml(ap.providerId)}|${escapeHtml(ap.uuid)}|${escapeHtml(ap.msgId)}|${escapeHtml(opt.decision)}" type="button">${escapeHtml(opt.label)}</button>`).join("");
-  return `<div class="global-approval-banner" role="alert">
-    <div class="global-approval-text"><strong>${tHtml("需要授权确认")}</strong><span>${escapeHtml(ap.summary)}</span>${pendings.length > 1 ? `<em>${tHtml("还有 {0} 个待确认", String(pendings.length - 1))}</em>` : ""}</div>
-    <div class="global-approval-actions">${buttons}</div>
-  </div>`;
-}
-
-// 审批横幅局部更新：审批到达豁免键盘延后——只动横幅节点，
- // 不碰输入框，打字中也能立刻看到并点。快照到达时调用。
-function syncGlobalApprovalBannerDom(state: ManagerSnapshot): void {
-  const html = renderGlobalApprovalBanner(state);
-  const existing = document.querySelector<HTMLElement>(".global-approval-banner");
-  if (!html) {
-    existing?.remove();
-    return;
-  }
-  if (existing) {
-    if (existing.outerHTML !== html) {
-      const tpl = document.createElement("template");
-      tpl.innerHTML = html.trim();
-      const node = tpl.content.firstElementChild as HTMLElement | null;
-      if (node) {
-        existing.replaceWith(node);
-        bindGlobalApprovalButtons(node);
-      }
-    }
-    return;
-  }
-  const shell =
-    document.querySelector<HTMLElement>(".wx-mobile, .desktop-shell") ??
-    document.querySelector<HTMLElement>("#app");
-  if (!shell) return;
-  const tpl = document.createElement("template");
-  tpl.innerHTML = html.trim();
-  const node = tpl.content.firstElementChild as HTMLElement | null;
-  if (!node) return;
-  const modalEl = shell.querySelector(":scope > .inline-modal");
-  if (modalEl) shell.insertBefore(node, modalEl);
-  else shell.appendChild(node);
-  bindGlobalApprovalButtons(node);
-}
-
-function bindGlobalApprovalButtons(scopeRoot: ParentNode): void {
-  scopeRoot.querySelectorAll<HTMLButtonElement>("[data-global-approve]").forEach((btn) => {
-    if (btn.dataset.approvalBound === "1") return;
-    btn.dataset.approvalBound = "1";
-    btn.addEventListener("click", async () => {
-      const parts = (btn.dataset.globalApprove ?? "").split("|");
-      const [scope, groupId, providerId, uuid, msgId, decision] = parts;
-      if (!msgId || !decision) return;
-      try {
-        snapshot = scope === "group"
-          ? await invoke<ManagerSnapshot>("resolve_group_approval", { groupId, msgId, decision, inputText: null })
-          : await invoke<ManagerSnapshot>("resolve_direct_approval", { providerId, uuid, msgId, decision, inputText: null });
-        rerenderPreservingScroll();
-        if (snapshot) syncGlobalApprovalBannerDom(snapshot);
-      } catch (err) { showInlineNotice(String(err)); }
-    });
-  });
-  scopeRoot.querySelectorAll<HTMLButtonElement>("[data-global-approval-open]").forEach((btn) => {
-    if (btn.dataset.approvalBound === "1") return;
-    btn.dataset.approvalBound = "1";
-    btn.addEventListener("click", async () => {
-      const [scope, groupId, providerId, uuid] = (btn.dataset.globalApprovalOpen ?? "").split(":");
-      if (scope === "group" && groupId) {
-        // 移动端先关全屏 modal 并切回消息 tab 进群，否则群聊被
-        // modal 盖住、「去处理」点了像没反应（协议界面真机反馈）。
-        if (snapshot && isMobilePlatform(snapshot.platform)) {
-          if (modal.kind !== "none") await setModal({ kind: "none" });
-          viewMode = "groups";
-          mobileTab = "messages";
-          mobileGroupListOpen = false;
-          render({ force: true });
-        }
-        await callCommand("set_active_group", { groupId });
-        return;
-      }
-      if (providerId && uuid) {
-        await callCommand("switch_account", { providerId, uuid });
-        if (snapshot && isMobilePlatform(snapshot.platform)) {
-          await setModal({ kind: "cue-auth", providerId: providerId as ProviderId, uuid });
-        }
-      }
-    });
-  });
-}
 
 function renderDesktopNoticeToast(state: ManagerSnapshot): string {
   const rawText = state.notice?.trim();
@@ -11983,7 +11944,7 @@ return (
             );
             const bodyContent =
               displayDirectContent.trim() || mediaHtml
-                ? `${displayDirectContent.trim() ? renderBubbleSegmentsHtml(displayDirectContent, [], msg.status !== "streaming") : ""}${mediaHtml}`
+                ? `${displayDirectContent.trim() ? renderBubbleSegmentsHtml(displayDirectContent, [], msg.status !== "streaming", msg.status === "streaming") : ""}${mediaHtml}`
                 : hasNoteActions
                   ? ""
                   : msg.status === "sending"
@@ -12039,7 +12000,7 @@ return (
                 <div class="group-msg-avatar">${cfg.avatarHtml}</div>
                 <div class="group-msg-main">
                   ${metaParts ? `<div class="group-msg-meta">${metaParts}</div>` : ""}
-                  <div class="group-bubble assistant ${msg.status === "needs_auth" || msg.status === "waiting_approval" ? "needs-auth" : msg.status === "error" ? "has-error" : ""}${bubbleSegmentsOf(displayDirectContent) ? " has-bubble-segments" : ""}">
+                  <div class="group-bubble assistant ${msg.status === "needs_auth" || msg.status === "waiting_approval" ? "needs-auth" : msg.status === "error" ? "has-error" : ""}${bubbleSegmentsOf(displayDirectContent, msg.status === "streaming") ? " has-bubble-segments" : ""}">
                     ${bodyContent}
                     ${approvalHtml}
                     ${noteActionsHtml}
@@ -13245,24 +13206,28 @@ function renderMessageTextWithMentionsUncached(content: string, memberAliases: s
 // 分段，每段一个独立气泡块；单段/无标记退回普通渲染（标记由
 // renderMarkdownHtml 统一剥除，永不露出）。流式/折叠预览只剥
 // 标记不拆（见 paintStreamText 与预览计算）。
-function bubbleSegmentsOf(content: string): string[] | null {
-  const segments = splitBubbles(content);
+function bubbleSegmentsOf(content: string, streaming = false): string[] | null {
+  // 流式中途标记一出现就拆（尾部空段保留），后续正文进新气泡，
+  // 不许先合成一气泡、Done 时才拆。
+  const segments = streaming ? splitBubblesStreaming(content) : splitBubbles(content);
   return segments && segments.length > 1 ? segments : null;
 }
 
 function renderBubbleSegmentsHtml(
   content: string,
   memberAliases: string[],
-  cache = true
+  cache = true,
+  streaming = false
 ): string {
-  const segments = bubbleSegmentsOf(content);
+  const segments = bubbleSegmentsOf(content, streaming);
   if (!segments) {
     return `<div class="group-msg-text md-rendered">${renderMessageTextWithMentions(content, memberAliases, cache)}</div>`;
   }
   return segments
-    .map(
-      (seg) =>
-        `<div class="group-msg-text md-rendered bubble-segment">${renderMessageTextWithMentions(seg, memberAliases, cache)}</div>`
+    .map((seg) =>
+      seg
+        ? `<div class="group-msg-text md-rendered bubble-segment">${renderMessageTextWithMentions(seg, memberAliases, cache)}</div>`
+        : `<div class="group-msg-text md-rendered bubble-segment"><span class="fleet-typing-dots" aria-hidden="true"><i></i><i></i><i></i></span></div>`
     )
     .join("");
 }
@@ -13489,6 +13454,11 @@ function renderGroupMessagesHtml(
             ) {
               return "";
             }
+            // 阶段结论气泡实体已撤（超时指挥官先汇总标注未回、
+            // 迟到补充一轮）：存量气泡一律不渲染。
+            if (!msg.sender && msg.stageLabel === "阶段结论") {
+              return "";
+            }
             const showTimeDivider = shouldShowChatTimeDivider(prevGroupMsgMs, msg.createdAtMs);
             prevGroupMsgMs = msg.createdAtMs;
             const timeDividerHtml = showTimeDivider
@@ -13623,7 +13593,7 @@ function renderGroupMessagesHtml(
             // 也被 displayBody 丢掉——每条收纳消息白付一次全量解析。
             const computeBodyContent = (): string =>
               displayGroupContent.trim() || mediaHtml
-                ? `${displayGroupContent.trim() ? renderBubbleSegmentsHtml(displayGroupContent, memberAliases, msg.status !== "streaming") : ""}${mediaHtml}`
+                ? `${displayGroupContent.trim() ? renderBubbleSegmentsHtml(displayGroupContent, memberAliases, msg.status !== "streaming", msg.status === "streaming") : ""}${mediaHtml}`
                 : hasNoteActions
                   ? ""
                   : msg.status === "queued"
@@ -13775,7 +13745,7 @@ function renderGroupMessagesHtml(
                     ${stagePill}
                     ${statusPill}
                   </div>
-                  <div class="group-bubble assistant ${msg.status === "needs_auth" || msg.status === "waiting_approval" ? "needs-auth" : msg.status === "error" ? "has-error" : ""}${msgExpanded && bubbleSegmentsOf(displayGroupContent) ? " has-bubble-segments" : ""}">
+                  <div class="group-bubble assistant ${msg.status === "needs_auth" || msg.status === "waiting_approval" ? "needs-auth" : msg.status === "error" ? "has-error" : ""}${msgExpanded && bubbleSegmentsOf(displayGroupContent, msg.status === "streaming") ? " has-bubble-segments" : ""}">
                     ${displayBody}
                     ${noteActionsHtml}
                     ${groupApprovalCard}
@@ -14436,7 +14406,6 @@ function render(opts?: { background?: boolean; force?: boolean }): void {
           </div>
           ${renderGroupRightStage(snapshot)}
           ${renderDesktopNoticeToast(snapshot)}
-          ${renderGlobalApprovalBanner(snapshot)}
           ${renderDownloadToast()}
           ${renderModal(snapshot, provider)}
         </div>
@@ -14471,7 +14440,6 @@ function render(opts?: { background?: boolean; force?: boolean }): void {
             </button>
           </nav>
           ${renderDesktopNoticeToast(snapshot)}
-          ${renderGlobalApprovalBanner(snapshot)}
           ${renderDownloadToast()}
           ${renderModal(snapshot, provider)}
         </div>
@@ -14495,7 +14463,6 @@ function render(opts?: { background?: boolean; force?: boolean }): void {
         </div>
         ${renderDesktopControlFloatingBar()}
         ${renderDesktopNoticeToast(snapshot)}
-          ${renderGlobalApprovalBanner(snapshot)}
         ${renderDownloadToast()}
         ${renderModal(snapshot, provider)}
       </div>
@@ -14581,8 +14548,9 @@ function render(opts?: { background?: boolean; force?: boolean }): void {
     const tapAt = lastInputTapAt.get(accountInputSelection.id);
     const mayRestoreFocus = mayRestoreInputFocus({
       platform: snapshot.platform,
-      keyboardOpen: document.documentElement.classList.contains("ios-kb-open"),
+      keyboardOpen: iosKeyboardState === "open",
       msSinceInputTap: tapAt === undefined ? null : Date.now() - tapAt,
+      keyboardState: iosKeyboardState,
     });
     if (mayRestoreFocus) input?.focus({ preventScroll: true });
     if (
@@ -15132,7 +15100,6 @@ function bindGroupMessageRegionEvents(
 
 function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
-  bindGlobalApprovalButtons(document);
   const openSyncModal = async (initialTab?: "lan" | "webdav" | "file") => {
     if (modal.kind !== "none") return;
     let savedRelay = "";
@@ -17164,9 +17131,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           if (idx >= 0) applyCandidate(idx);
         });
       });
-      menuEl
-        .querySelector<HTMLElement>(".group-mention-item.active")
-        ?.scrollIntoView({ block: "nearest" });
+      scrollMenuItemIntoView(
+        menuEl,
+        menuEl.querySelector<HTMLElement>(".group-mention-item.active")
+      );
     };
 
     const sync = () => {
@@ -17452,9 +17420,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           if (idx >= 0) applyMentionCandidate(idx);
         });
       });
-      mentionMenuEl
-        .querySelector<HTMLElement>(".group-mention-item.active")
-        ?.scrollIntoView({ block: "nearest" });
+      scrollMenuItemIntoView(
+        mentionMenuEl,
+        mentionMenuEl.querySelector<HTMLElement>(".group-mention-item.active")
+      );
     };
 
     const syncMentionMenu = () => {
@@ -23829,19 +23798,30 @@ function paintStreamText(key: string, id: string, content: string): void {
     if (atBottom) setChatScrollTopProgrammatically(container, container.scrollHeight, true);
     return;
   }
-  const body = msgEl?.querySelector<HTMLElement>(".group-msg-text");
-  if (!body || searching) {
+  const bubble = msgEl?.querySelector<HTMLElement>(".group-bubble");
+  const bodies = bubble
+    ? Array.from(bubble.querySelectorAll<HTMLElement>(":scope > .group-msg-text"))
+    : [];
+  if (!bubble || bodies.length === 0 || searching) {
     if (imeComposing) {
       pendingRenderAfterComposition = true;
       pendingBackgroundRender = true;
     } else rerenderPreservingScroll(true);
     return;
   }
-  body.innerHTML = renderMessageTextWithMentions(
+  // 全部段 div 一起换：旧逻辑只写第一个 .group-msg-text，全量
+  // 渲染已拆出的后续段残留，全文+尾段重复显示。流式拆分口径：
+  // 标记一出现就拆，后续正文进新气泡。
+  const tpl = document.createElement("template");
+  tpl.innerHTML = renderBubbleSegmentsHtml(
     content,
     group ? computeGroupMemberAliasesForRender(snapshot, group) : [],
-    false
+    false,
+    true
   );
+  bubble.classList.toggle("has-bubble-segments", tpl.content.children.length > 1);
+  bodies[0].before(tpl.content);
+  for (const el of bodies) el.remove();
   if (atBottom) setChatScrollTopProgrammatically(container, container.scrollHeight, true);
 }
 
@@ -24023,7 +24003,6 @@ async function bootstrap(): Promise<void> {
       }).then((snap) => {
         snapshot = snap;
         rerenderPreservingScroll(true);
-        syncGlobalApprovalBannerDom(snap);
       }).catch((err) => showInlineNotice(String(err)));
     } else if (btn.dataset.copyDirectMsgId) {
       const chat = (snapshot.cueDirectChats ?? []).find(
@@ -24068,8 +24047,6 @@ async function bootstrap(): Promise<void> {
   await listen<ManagerSnapshot>("manager-state-changed", (event) => {
     const prevSnapshot = snapshot;
     const nextSnapshot = event.payload;
-    // 审批到达豁免键盘延后：横幅局部更新不碰输入框。
-    syncGlobalApprovalBannerDom(nextSnapshot);
     if (imeComposing) {
       const ae = document.activeElement;
       if (!ae || (ae.tagName !== "INPUT" && ae.tagName !== "TEXTAREA")) {
@@ -24679,6 +24656,11 @@ async function bootstrap(): Promise<void> {
           `${Math.max(0, Math.round(vv.offsetTop))}px`
         );
       } else {
+        // 转入 closed = 用户已收键盘（或焦点已离开）：清点按记录，
+        // 之后群回复快照渲染不许凭点按窗口 refocus 把键盘弹回。
+        if (prevKeyboardState !== "closed" && iosKeyboardState === "closed") {
+          lastInputTapAt.clear();
+        }
         document.documentElement.classList.remove("ios-kb-open");
         document.documentElement.style.removeProperty("--ios-vv-height");
         document.documentElement.style.removeProperty("--ios-vv-top");

@@ -1858,15 +1858,8 @@ impl SessionManager {
       // step 跨轮累积，设了 max_steps 后会莫名达到上限中止。
       crate::desktop_tools::reset_chat_desktop_session(&format!("group:{group_id}"));
 
-      // 候场阶段结论 watcher：所有模式只挂旁观播报，不跳阶段、
-      // 不取消成员轮询（Review/A2A 顺序流水线照常）。
-      self.spawn_group_stage_watcher(
-        app,
-        group_id.clone(),
-        user_msg_id.clone(),
-        0,
-        dispatch_jobs.iter().map(|job| job.2.clone()).collect(),
-      );
+      // 阶段结论气泡实体已撤：超时由指挥官先汇总标注未回、
+      // 迟到补充一轮（见 commander pipeline），单人直答无此物。
 
       match workflow_mode {
         GroupWorkflowMode::Review if dispatch_jobs.len() >= 2 => {
@@ -2176,7 +2169,7 @@ impl SessionManager {
     Ok(())
   }
 
-  fn completed_group_reply_text(group: &GroupChatRecord, message: &GroupChatMessage) -> Option<String> {
+  pub(super) fn completed_group_reply_text(group: &GroupChatRecord, message: &GroupChatMessage) -> Option<String> {
     let mut replies = vec![message];
     let mut seen = HashSet::from([message.id.as_str()]);
     let mut next = 0;
@@ -2224,14 +2217,14 @@ impl SessionManager {
           .clone()
           .unwrap_or_else(|| "成员尚未完成".to_string())),
         None if allow_pending => {
-          // 软截止先汇总：未回工人明确喂给汇总 prompt，不许指挥官
-          // 假装全员到齐；迟到回复填回原气泡，不二次汇总。
+          // 10s 先汇总已回：未回工人明确喂给汇总 prompt，不许指挥官
+          // 假装全员到齐；全部答完后补充总结一次。
           let label = Self::stage_pending_label(
             message.status,
             task.submission_unconfirmed,
           );
           Err(format!(
-            "尚未回复（{label}，本轮汇总先行，迟到回复将填回原气泡）"
+            "尚未回复（{label}，10 秒内未回，本轮先汇总已回成员并标注未回；全部答完后补充总结一次）"
           ))
         }
         None => {

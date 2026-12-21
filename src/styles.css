@@ -13487,7 +13487,7 @@ body.wx-col-resizing * {
   filter: blur(68px);
 }
 
-.wx-mobile > *:not(.lg-blobs):not(.inline-modal):not(.wx-top-toast):not(.mobile-bottom-nav):not(.global-approval-banner):not(.download-toast) {
+.wx-mobile > *:not(.lg-blobs):not(.inline-modal):not(.wx-top-toast):not(.mobile-bottom-nav):not(.download-toast) {
   position: relative;
   z-index: 1;
 }
@@ -14826,13 +14826,6 @@ body.wx-col-resizing * {
   padding: 0 11px;
 }
 
-.global-approval-banner{position:fixed;left:12px;right:12px;bottom:calc(env(safe-area-inset-bottom,0px) + 92px);z-index:1300;display:flex;gap:12px;align-items:center;justify-content:space-between;padding:12px 14px;border-radius:16px;background:rgba(255,149,0,.96);color:#fff;box-shadow:0 10px 30px rgba(0,0,0,.28)}
-.global-approval-text{display:flex;flex-direction:column;gap:2px;min-width:0}
-.global-approval-text span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.global-approval-actions{display:flex;gap:8px;flex:0 0 auto}
-.global-approval-btn{border:0;border-radius:999px;padding:8px 14px;font-weight:600;background:rgba(255,255,255,.92);color:#1c1c1e}
-.global-approval-btn.danger{background:rgba(255,59,48,.95);color:#fff}
-@media (min-width:900px){.global-approval-banner{left:auto;right:20px;bottom:20px;max-width:520px}}
 
 /* 输入框占位/附件重叠修正（2026-12-20 真机反馈）：
    .wx-mobile .composer-input-box 的 display:flex+align-items:center

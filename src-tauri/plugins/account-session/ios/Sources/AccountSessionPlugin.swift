@@ -1,6 +1,8 @@
 import AuthenticationServices
+import AVFoundation
 import Foundation
 import Network
+import Speech
 import Tauri
 import UIKit
 import WebKit
@@ -182,6 +184,13 @@ private struct ScanQrCodeResult: Encodable {
   let cancelled: Bool
 }
 
+private struct VoiceInputResult: Encodable {
+  // ok | denied | unavailable | noSpeech | error
+  let status: String
+  let text: String
+  let message: String
+}
+
 @_cdecl("init_plugin_account_session")
 public func initPlugin() -> Plugin {
   return AccountSessionPlugin()
@@ -193,6 +202,16 @@ public class AccountSessionPlugin: Plugin {
   private var hostWebViewConstraints: [NSLayoutConstraint] = []
   private var orientationObserver: NSObjectProtocol?
   private var activeObserver: NSObjectProtocol?
+  // 语音输入（原生 Speech）：WKWebView 没有网页版 SpeechRecognition，
+  // 必须走原生 SFSpeechRecognizer + AVAudioEngine，并先请求
+  // 语音识别与麦克风两项权限（用途说明见 Info.ios.plist）。
+  private var voiceEngine: AVAudioEngine?
+  private var voiceRequest: SFSpeechAudioBufferRecognitionRequest?
+  private var voiceTask: SFSpeechRecognitionTask?
+  private var voiceInvoke: Invoke?
+  private var voiceText = ""
+  private var voiceSilenceTimer: Timer?
+  private var voiceCapTimer: Timer?
 
   deinit {
     if let observer = orientationObserver {
@@ -1225,6 +1244,178 @@ public class AccountSessionPlugin: Plugin {
       }
       presenter.present(vc, animated: true)
     }
+  }
+
+  // MARK: - 语音输入
+
+  @objc public func startVoiceInput(_ invoke: Invoke) {
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self else {
+        invoke.resolve(VoiceInputResult(status: "error", text: "", message: "plugin deallocated"))
+        return
+      }
+      // 正在听时再点一次 = 停止并回填已识别文字。
+      if self.voiceInvoke != nil {
+        self.finishVoiceInput(status: "ok")
+        invoke.resolve(VoiceInputResult(status: "stopped", text: "", message: ""))
+        return
+      }
+      self.requestVoicePermissions { [weak self] deniedMessage in
+        guard let self = self else { return }
+        if let deniedMessage = deniedMessage {
+          invoke.resolve(VoiceInputResult(status: "denied", text: "", message: deniedMessage))
+          return
+        }
+        self.beginVoiceRecognition(invoke)
+      }
+    }
+  }
+
+  @objc public func openAppSettings(_ invoke: Invoke) {
+    DispatchQueue.main.async {
+      if let url = URL(string: UIApplication.openSettingsURLString) {
+        UIApplication.shared.open(url, options: [:]) { _ in invoke.resolve() }
+      } else {
+        invoke.resolve()
+      }
+    }
+  }
+
+  /// 依次请求语音识别、麦克风权限；任一已拒绝/受限直接回 denied
+  /// （系统不会再弹框，前端引导去设置打开）。completion 参数为
+  /// nil 表示两项都已授权，否则为被拒权限的人话说明。
+  private func requestVoicePermissions(completion: @escaping (String?) -> Void) {
+    let speechDenied = AccountSessionLanguage.text("语音识别权限未打开", "Speech recognition permission is off")
+    let micDenied = AccountSessionLanguage.text("麦克风权限未打开", "Microphone permission is off")
+    let requestMic: () -> Void = {
+      switch AVAudioSession.sharedInstance().recordPermission {
+      case .granted:
+        completion(nil)
+      case .denied:
+        completion(micDenied)
+      case .undetermined:
+        AVAudioSession.sharedInstance().requestRecordPermission { granted in
+          DispatchQueue.main.async { completion(granted ? nil : micDenied) }
+        }
+      @unknown default:
+        completion(micDenied)
+      }
+    }
+    switch SFSpeechRecognizer.authorizationStatus() {
+    case .authorized:
+      requestMic()
+    case .denied, .restricted:
+      completion(speechDenied)
+    case .notDetermined:
+      SFSpeechRecognizer.requestAuthorization { status in
+        DispatchQueue.main.async {
+          if status == .authorized {
+            requestMic()
+          } else {
+            completion(speechDenied)
+          }
+        }
+      }
+    @unknown default:
+      completion(speechDenied)
+    }
+  }
+
+  private func beginVoiceRecognition(_ invoke: Invoke) {
+    let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "zh-CN")) ?? SFSpeechRecognizer()
+    guard let recognizer = recognizer, recognizer.isAvailable else {
+      invoke.resolve(VoiceInputResult(
+        status: "unavailable", text: "",
+        message: AccountSessionLanguage.text("语音识别服务暂不可用", "Speech recognition is unavailable")
+      ))
+      return
+    }
+    let session = AVAudioSession.sharedInstance()
+    do {
+      try session.setCategory(.record, mode: .measurement, options: .duckOthers)
+      try session.setActive(true, options: .notifyOthersOnDeactivation)
+    } catch {
+      invoke.resolve(VoiceInputResult(status: "error", text: "", message: error.localizedDescription))
+      return
+    }
+    let request = SFSpeechAudioBufferRecognitionRequest()
+    request.shouldReportPartialResults = true
+    if #available(iOS 16.0, *) {
+      request.addsPunctuation = true
+    }
+    let engine = AVAudioEngine()
+    let inputNode = engine.inputNode
+    let format = inputNode.outputFormat(forBus: 0)
+    inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+      request.append(buffer)
+    }
+    voiceInvoke = invoke
+    voiceText = ""
+    voiceEngine = engine
+    voiceRequest = request
+    voiceTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
+      DispatchQueue.main.async {
+        guard let self = self, self.voiceInvoke != nil else { return }
+        if let result = result {
+          let text = result.bestTranscription.formattedString
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+          if !text.isEmpty {
+            self.voiceText = text
+            self.resetVoiceSilenceTimer()
+          }
+          if result.isFinal {
+            self.finishVoiceInput(status: "ok")
+            return
+          }
+        }
+        if error != nil {
+          // 停顿结束时系统常以错误收尾：已有文字就当成功回填。
+          self.finishVoiceInput(status: self.voiceText.isEmpty ? "noSpeech" : "ok")
+        }
+      }
+    }
+    engine.prepare()
+    do {
+      try engine.start()
+    } catch {
+      finishVoiceInput(status: "error", message: error.localizedDescription)
+      return
+    }
+    // 8 秒没说话判没听清；说话后停顿 2.5 秒自动结束；最长 30 秒。
+    voiceSilenceTimer = Timer.scheduledTimer(withTimeInterval: 8.0, repeats: false) { [weak self] _ in
+      self?.finishVoiceInput(status: "noSpeech")
+    }
+    voiceCapTimer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: false) { [weak self] _ in
+      self?.finishVoiceInput(status: "ok")
+    }
+  }
+
+  private func resetVoiceSilenceTimer() {
+    voiceSilenceTimer?.invalidate()
+    voiceSilenceTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: false) { [weak self] _ in
+      self?.finishVoiceInput(status: "ok")
+    }
+  }
+
+  private func finishVoiceInput(status: String, message: String = "") {
+    guard let invoke = voiceInvoke else { return }
+    voiceInvoke = nil
+    voiceSilenceTimer?.invalidate()
+    voiceSilenceTimer = nil
+    voiceCapTimer?.invalidate()
+    voiceCapTimer = nil
+    voiceEngine?.stop()
+    voiceEngine?.inputNode.removeTap(onBus: 0)
+    voiceEngine = nil
+    voiceRequest?.endAudio()
+    voiceRequest = nil
+    voiceTask?.cancel()
+    voiceTask = nil
+    try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    let text = voiceText
+    voiceText = ""
+    let finalStatus = (status == "ok" && text.isEmpty) ? "noSpeech" : status
+    invoke.resolve(VoiceInputResult(status: finalStatus, text: text, message: message))
   }
 
   private func resolvePresenterViewController() -> UIViewController? {

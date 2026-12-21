@@ -69,3 +69,39 @@ const segments = splitBubbles(text);
 if (!segments) return text;
 return segments.join("\n\n");
 }
+
+// 流式拆分：标记行一完整出现就拆，后续内容进新气泡，不许先合
+// 成一气泡、Done 时才拆。标记后尚无正文时保留尾部空段（渲染层
+// 显示输入中占位），正文一到直接填进该段。围栏内标记不拆；
+// 无标记返回 null；首/中间空段丢弃，只保留尾部空段。
+export function splitBubblesStreaming(text: string): string[] | null {
+  if (!text.includes("气泡") && !text.includes("bubble")) return null;
+  const segments: string[][] = [[]];
+  let fence: { ch: string; len: number } | null = null;
+  let sawMarker = false;
+  for (const line of text.replace(/\r\n/g, "\n").split("\n")) {
+    const run = fenceRun(line);
+    if (fence) {
+      if (run && run.ch === fence.ch && run.len >= fence.len && !run.info) {
+        fence = null;
+      }
+      segments[segments.length - 1].push(line);
+      continue;
+    }
+    if (run) {
+      fence = { ch: run.ch, len: run.len };
+      segments[segments.length - 1].push(line);
+      continue;
+    }
+    if (isBubbleMarkerLine(line)) {
+      sawMarker = true;
+      segments.push([]);
+      continue;
+    }
+    segments[segments.length - 1].push(line);
+  }
+  if (!sawMarker) return null;
+  const trimmed = segments.map((seg) => seg.join("\n").trim());
+  const out = trimmed.filter((seg, i) => seg.length > 0 || i === trimmed.length - 1);
+  return out.length ? out : [""];
+}

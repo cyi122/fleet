@@ -586,6 +586,39 @@ pub async fn scan_qr_code(app: &AppHandle) -> Result<MobileScanQrResponse, Strin
     .map_err(|e| e.to_string())
 }
 
+#[cfg(target_os = "ios")]
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileVoiceInputResponse {
+  /// ok | denied | unavailable | noSpeech | error | stopped
+  pub status: String,
+  pub text: String,
+  pub message: String,
+}
+
+/// 原生语音输入：请求语音识别+麦克风权限后识别一句话。
+/// WKWebView 没有网页版 SpeechRecognition，iOS 必须走原生。
+#[cfg(target_os = "ios")]
+pub async fn start_voice_input(app: &AppHandle) -> Result<MobileVoiceInputResponse, String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  bridge
+    .0
+    .run_mobile_plugin_async("startVoiceInput", serde_json::json!({}))
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "ios")]
+pub async fn open_app_settings(app: &AppHandle) -> Result<(), String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  bridge
+    .0
+    .run_mobile_plugin_async::<serde_json::Value>("openAppSettings", serde_json::json!({}))
+    .await
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
 #[cfg(target_os = "android")]
 pub async fn save_download(
   app: &AppHandle,
