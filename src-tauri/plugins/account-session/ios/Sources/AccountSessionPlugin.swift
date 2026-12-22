@@ -1558,6 +1558,13 @@ final class HiddenAccountSessions: NSObject, WKNavigationDelegate {
     config.websiteDataStore = dataStore
     config.allowsInlineMediaPlayback = true
     config.preferences.javaScriptCanOpenWindowsAutomatically = true
+    // 隐藏会话的发送 JS 会 composer.focus()：不钉死此项，
+    // 程序化 focus 会让 iOS 在主界面弹键盘（群聊派活后
+    // 47s 自动弹、60s 一闪，两个网页成员串行各一次）。
+    let kbSelector = NSSelectorFromString("setKeyboardDisplayRequiresUserAction:")
+    if config.responds(to: kbSelector) {
+      config.setValue(true, forKey: "keyboardDisplayRequiresUserAction")
+    }
     if #available(iOS 14.0, *) {
       config.defaultWebpagePreferences.allowsContentJavaScript = true
     } else {

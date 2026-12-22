@@ -14868,7 +14868,6 @@ body.wx-col-resizing * {
 /* Markdown 图片：加载失败占位不留标签原文 */
 .md-img{max-width:100%;height:auto;border-radius:10px;display:block;margin:6px 0}
 .md-img-broken{display:flex;align-items:center;gap:6px;min-height:36px;padding:8px 12px;border:1px dashed var(--border-strong,rgba(127,127,127,.4));border-radius:10px;color:var(--text-sub,#888);font-size:12.5px}
-/* 长消息列表渲染跳过屏外行；contain-intrinsic-size 给估高保滚动锚定，
-   正在流式/展开的行不跳过，避免高度跳动拽滚动。 */
-.group-msg{content-visibility:auto;contain-intrinsic-size:auto 72px}
-.group-msg:has(.group-msg-text),.group-msg.user{content-visibility:visible}
+/* 群消息行不做 content-visibility 跳过：豁免条件（有正文/用户行）
+   把折叠预览/候场行留在 auto，72px 估高与真实高度不符会在
+   发送/回复渲染时留空白行并拽滚动锚定。流式性能靠局部绘制。 */

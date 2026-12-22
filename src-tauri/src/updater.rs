@@ -7,13 +7,13 @@ use tauri::Emitter;
 use url::Url;
 
 const LATEST_MANIFEST_URL: &str =
-  "https://github.com/cyi122/fleet/releases/latest/download/latest.json";
+  "https://github.com/cyi122/jiandui/releases/latest/download/latest.json";
 const RELEASES_ATOM_URL: &str =
-  "https://github.com/cyi122/fleet/releases.atom";
+  "https://github.com/cyi122/jiandui/releases.atom";
 const RELEASES_PAGE_URL: &str =
-  "https://github.com/cyi122/fleet/releases";
+  "https://github.com/cyi122/jiandui/releases";
 const LATEST_RELEASE_PAGE_URL: &str =
-  "https://github.com/cyi122/fleet/releases/latest";
+  "https://github.com/cyi122/jiandui/releases/latest";
 
 static UPDATE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 

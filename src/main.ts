@@ -35,6 +35,7 @@ import {
   shouldBlurRefocusOnInputTap,
   shouldDeferRenderForInput,
   shouldRecordInputTapForFocusRestore,
+  shouldReleaseInputFocusOnKeyboardClose,
   shouldIncrementUnreadForNotification,
   unreadKeyForViewingTarget,
   type KeyboardState,
@@ -2627,7 +2628,7 @@ async function openExternalUrlWithFallback(url: string): Promise<void> {
 // 手写曾在 0.3.1/0.3.2 两版漏改，启动误报「0.3.1 已发布（当前 0.3.0）」。
 const APP_VERSION = __APP_VERSION__;
 const UPDATE_RELEASES_URL =
-  "https://github.com/cyi122/fleet/releases";
+  "https://github.com/cyi122/jiandui/releases";
 let updateCheckDone = false;
 
 function compareVersions(a: string, b: string): number {
@@ -8363,7 +8364,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   <button id="settings-api-guide-btn" class="settings-nav-link" type="button" title="${tHtml("本应用免费，API Key 自己申请")}">
                     <span>${tHtml("免费 API 申请")}</span>
                   </button>
-                  <button id="settings-github-btn" class="settings-nav-link" type="button" title="github.com/cyi122/fleet">
+                  <button id="settings-github-btn" class="settings-nav-link" type="button" title="github.com/cyi122/jiandui">
                     <span>${tHtml("GitHub 项目主页")}</span>
                   </button>
                   <button id="settings-update-btn" class="settings-nav-link" type="button">
@@ -11419,7 +11420,7 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
           <button id="github-home-btn" class="me-cell" type="button">
             <span class="me-cell-main">
               <span class="me-cell-label">${tHtml("GitHub 项目主页")}</span>
-              <span class="me-cell-sub">cyi122/fleet</span>
+              <span class="me-cell-sub">cyi122/jiandui</span>
             </span>
             <span class="me-cell-arrow">›</span>
           </button>
@@ -16031,10 +16032,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   });
 
   document.querySelector("#settings-github-btn")?.addEventListener("click", () => {
-    void openExternalUrlWithFallback("https://github.com/cyi122/fleet");
+    void openExternalUrlWithFallback("https://github.com/cyi122/jiandui");
   });
   document.querySelector("#github-home-btn")?.addEventListener("click", () => {
-    void openExternalUrlWithFallback("https://github.com/cyi122/fleet");
+    void openExternalUrlWithFallback("https://github.com/cyi122/jiandui");
   });
   document.querySelector("#settings-api-guide-btn")?.addEventListener("click", () => {
     void setModal({ kind: "api-guide" });
@@ -17036,12 +17037,19 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     if (groupInputNow) {
       groupInputNow.value = "";
       autoResizeComposerTextarea(groupInputNow);
+      // 键盘已收起还留着焦点：网页成员隐藏页 focus churn 时
+      // first responder 回归会把键盘重新呈现，发送时先释放。
+      if (state.platform === "ios" && iosKeyboardState === "closed") {
+        groupInputNow.blur();
+      }
     }
     updateCharCount("group-char-count", "");
     document.querySelector(".group-quote-bar")?.remove();
     document.querySelector(".composer-attach-tray")?.remove();
     render();
-    restoreScrollPosition();
+    // 渲染被键盘延后时不许在旧 DOM 上恢复滚动：会提前消费
+    // force-bottom 标记并跳滚，叠出发送后上部空白。
+    if (!pendingBackgroundRender) restoreScrollPosition();
     let ok = false;
     try {
       ok = await callCommand("send_group_message", {
@@ -17067,7 +17075,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         }
       }
       render({ background: true });
-      restoreScrollPosition();
+      if (!pendingBackgroundRender) restoreScrollPosition();
     }
   };
 
@@ -24660,6 +24668,25 @@ async function bootstrap(): Promise<void> {
         // 之后群回复快照渲染不许凭点按窗口 refocus 把键盘弹回。
         if (prevKeyboardState !== "closed" && iosKeyboardState === "closed") {
           lastInputTapAt.clear();
+        }
+        // Done/下滑收键盘后 textarea 仍是 first responder：成员
+        // 回复渲染/布局变化会让 WKWebView 重新呈现键盘（47s
+        // 自动弹、60s 一闪），iOS 为露出输入框滚走的页面偏移
+        // 也不复位（发送后上部空白、页眉下移）。确认收起即
+        // blur 释放焦点并把页面滚动复位；下次点按原生聚焦。
+        if (
+          shouldReleaseInputFocusOnKeyboardClose({
+            platform: snapshot?.platform ?? "",
+            prev: prevKeyboardState,
+            next: iosKeyboardState,
+            hasEditableFocus,
+            composing: imeComposing,
+          })
+        ) {
+          (document.activeElement as HTMLElement | null)?.blur();
+        }
+        if (iosKeyboardState === "closed" && window.scrollY !== 0) {
+          window.scrollTo(0, 0);
         }
         document.documentElement.classList.remove("ios-kb-open");
         document.documentElement.style.removeProperty("--ios-vv-height");

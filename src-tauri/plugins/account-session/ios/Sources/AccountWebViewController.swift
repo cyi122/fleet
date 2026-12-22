@@ -754,6 +754,12 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     config.websiteDataStore = dataStore
     config.allowsInlineMediaPlayback = true
     config.preferences.javaScriptCanOpenWindowsAutomatically = true
+    // 程序化 focus 不许弹键盘（发送 JS 的 composer.focus()
+    // 同隐藏会话）；用户亲手点输入框照常弹。
+    let kbSelector = NSSelectorFromString("setKeyboardDisplayRequiresUserAction:")
+    if config.responds(to: kbSelector) {
+      config.setValue(true, forKey: "keyboardDisplayRequiresUserAction")
+    }
     if #available(iOS 14.0, *) {
       config.defaultWebpagePreferences.allowsContentJavaScript = true
     } else {

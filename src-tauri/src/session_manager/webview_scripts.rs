@@ -3545,6 +3545,7 @@ pub(super) fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, pro
       }
     };
     syncInputValue();
+    try { composer.blur(); } catch (_) {}
 
     const isUsableSendBtn = (b) => {
       if (!b || b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
@@ -3639,6 +3640,8 @@ pub(super) fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, pro
             cancelable: true,
           }));
         });
+        // 同 tick 释放焦点，不留 first responder 给 iOS 重呈现键盘。
+        try { composer.blur(); } catch (_) {}
       } catch (_) {}
     };
 
@@ -3682,6 +3685,7 @@ pub(super) fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, pro
           }
         }
         sendBtn.click();
+        try { composer.blur(); } catch (_) {}
         return true;
       } catch (_) {
         return false;
@@ -3712,11 +3716,15 @@ pub(super) fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, pro
         if (attempt > 0 && looksSent()) {
           submitDone = true;
           jobRec.submitConfirmedAt = Date.now();
+          // 发送确认即释放成员页面输入框焦点：隐藏 WKWebView
+          // 里 composer 保持 first responder 会让 iOS 在主界面
+          // 重新呈现键盘（派活后自动弹/一闪）。
+          try { composer.blur(); } catch (_) {}
           return;
         }
         // If hydration wiped the fill before anything was sent, refill.
         if (attempt > 0 && composerText().length === 0 && !looksSent()) {
-          try { composer.focus(); syncInputValue(); } catch (_) {}
+          try { composer.focus(); syncInputValue(); composer.blur(); } catch (_) {}
         }
         const phase = attempt % 4;
         if (adapter.preferEnterSubmit && phase === 0) {
@@ -3736,6 +3744,7 @@ pub(super) fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, pro
           return;
         }
         submitDone = true;
+        try { composer.blur(); } catch (_) {}
       } catch (_) {}
     };
 

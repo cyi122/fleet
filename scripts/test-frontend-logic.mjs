@@ -17,6 +17,7 @@ import {
   shouldBlurRefocusOnInputTap,
   shouldDeferBackgroundRenderForInput,
   shouldRecordInputTapForFocusRestore,
+  shouldReleaseInputFocusOnKeyboardClose,
   shouldDeferRenderForInput,
   shouldIncrementUnreadForNotification,
   unreadKeyForViewingTarget,
@@ -470,6 +471,20 @@ check("反转延后：iOS聚焦+开/未知一切延后，closed/未聚焦/force�
   assert.equal(d({ platform: "macos" }), false);
   assert.equal(d({ platform: "macos", composing: true }), true);
   assert.equal(d({ platform: "android", keyboardState: "unknown" }), false);
+});
+check("收键盘释放焦点：仅 iOS open→closed+聚焦+非组字，防回复渲染重弹键盘/上部空白", () => {
+  const r = (o) => shouldReleaseInputFocusOnKeyboardClose({ platform: "ios", prev: "open", next: "closed", hasEditableFocus: true, composing: false, ...o });
+  assert.equal(r({}), true);
+  assert.equal(r({ prev: "unknown" }), false);
+  assert.equal(r({ next: "unknown" }), false);
+  assert.equal(r({ hasEditableFocus: false }), false);
+  assert.equal(r({ composing: true }), false);
+  assert.equal(r({ platform: "android" }), false);
+  const main = readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
+  assert.match(main, /shouldReleaseInputFocusOnKeyboardClose/);
+  assert.match(main, /iosKeyboardState === "closed" && window\.scrollY !== 0/);
+  const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+  assert.doesNotMatch(css, /\.group-msg\{content-visibility/);
 });
 check("main.ts 接线：open-direct-chat 不 force；自加审批横幅已清、对话内审批卡保留", () => {
   const main = readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");

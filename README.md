@@ -14,25 +14,13 @@
 
 **简体中文** | [English](README.en.md)
 
-[![Release](https://img.shields.io/github/v/release/cyi122/fleet?style=flat-square&label=Release)](https://github.com/cyi122/fleet/releases)
+[![Release](https://img.shields.io/github/v/release/cyi122/jiandui?style=flat-square&label=Release)](https://github.com/cyi122/jiandui/releases)
 [![Platforms](https://img.shields.io/badge/Platforms-iOS%20%7C%20Android%20%7C%20Windows-2ea44f?style=flat-square)](#下载与安装)
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue?style=flat-square)](LICENSE)
 
 [支持服务](#支持服务与核心特性) · [使用说明](#核心功能使用说明) · [界面预览](#界面预览) · [下载与安装](#下载与安装) · [本地开发](#本地开发)
 
 基于 Tauri 2 构建的 AI 助手多账号隔离、多智能体群聊编排应用，支持 **iOS / Android / Windows**，安装后应用名称为 **舰队**。把 Muse、ChatGPT、豆包、千问、DeepSeek、Gemini 等主流大模型拉进同一个群，一起干活。
-
-## v0.3.10 最新版
-- 键盘／Done：进会话不再自动弹键盘，点输入框才弹；键盘上方的 Done／完成按钮不再挡事，收起键盘更顺手。
-- 多气泡：成员连发多条消息时逐条拆开显示，不再挤成一团或互相覆盖。
-- 横幅与红点：新消息横幅提醒更准；未读红点看过就消，没看的不漏。
-- 长消息：长回复的显示和滚动更稳，不再卡住、跳动或看不全。
-- 检查更新：更新说明只说人话，不再把提交记录贴出来；已经是最新版时不再误报有新版。
-- 不内置 Key：应用不内置任何 API Key。API 成员请填自己的 Key，网页成员登录即可。下载见 [Releases](https://github.com/cyi122/fleet/releases/tag/v0.3.10)（iOS `.ipa` 需自签 / Android `.apk` / Windows `setup.exe` / macOS `.dmg`）。
-
-## v0.3.8
-- 修复首字问题；协议网页切换。
-- 已知问题：存在卡顿；刷新按钮缺失。
 
 ## v0.3.2 修复版
 
@@ -104,7 +92,7 @@
   - **支持按账号勾选同步/导出** 与独立 **「包含账号代理与代理池配置」** 开关（默认关闭，跨设备推荐关闭），可一并增量合并 **代理池与全局笔记本**。
   - **局域网直传扫码**：自动过滤代理 TUN / 虚拟网卡并识别真实物理局域网 IP，使用 `AES-256-GCM` 端到端加密，3 分钟或最多 3 次拉取后自动关闭；iOS / Android 支持原生相机扫码一键拉取合并。
   - **可选 Cloudflare 零知识加密中转通道（默认关闭）**：跨网或开启代理不便局域网直连时可手动开启（默认地址是上游作者的中转 `https://sync.ldjx7.qzz.io`，不是本项目服务器；介意请自建 [`relay-worker/`](relay-worker) 后改填自己的地址）；本地生成一次性 256-bit 密钥且仅含于二维码/同步串中，服务端仅暂存密文、3 分钟或拉取后立即销毁。
-  - **自建实时同步服务 & WebDAV 无感同步**：支持部署自己的 **Docker 同步镜像**（`ghcr.io/ldjx7/diehao-sync-server:latest`，[`sync-server/`](sync-server)）或 **Cloudflare Workers 一键部署**（[`sync-server-cf/`](sync-server-cf)，[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/cyi122/fleet/tree/main/sync-server-cf)），实现 WebSocket 毫秒级实时收发群聊/单聊/笔记与端到端加密媒体互通；也保留 **WebDAV**（坚果云/Nextcloud/AList/NAS）加密自动同步、3 秒变更自动推送、切回前台自动恢复及 `maam-cloud-cfg://` 配置二维码一键绑定。
+  - **自建实时同步服务 & WebDAV 无感同步**：支持部署自己的 **Docker 同步镜像**（`ghcr.io/ldjx7/diehao-sync-server:latest`，[`sync-server/`](sync-server)）或 **Cloudflare Workers 一键部署**（[`sync-server-cf/`](sync-server-cf)，[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/cyi122/jiandui/tree/main/sync-server-cf)），实现 WebSocket 毫秒级实时收发群聊/单聊/笔记与端到端加密媒体互通；也保留 **WebDAV**（坚果云/Nextcloud/AList/NAS）加密自动同步、3 秒变更自动推送、切回前台自动恢复及 `maam-cloud-cfg://` 配置二维码一键绑定。
   - **`.maam` 加密备份文件**：支持导出与导入账号配置、代理、时区、群聊及隔离容器 Cookie 登录态；落盘采用只增不删的增量合并，保留本地已有数据。
 - **工具权限自动审批 & 登录态校验恢复（全端）**：
   - 自动识别协议直连及保活网页中的安全读写授权请求并拦截删除/注销/退出/支付等高危操作；自动检测掉线/异常受限页并提供一键 **清理重登**。
@@ -258,7 +246,7 @@
 4. **自建实时同步服务 & WebDAV（端到端加密无感同步）**：
    - 切换至 **「云端自动同步」** 标签页选择 **「自建同步服务」**（推荐，支持 WebSocket 毫秒级实时推拉与图片/视频/文件密文传输）或 **「WebDAV」**，输入至少 4 位端到端加密口令即可同步；支持生成 `maam-cloud-cfg://` 配置二维码跨设备一键绑定。
    - 自建部署（零知识，服务端仅存 AES-256-GCM 密文）：
-     - **Cloudflare Workers 一键部署**：[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/cyi122/fleet/tree/main/sync-server-cf)（部署后可在控制台环境变量调整 `ALLOW_REGISTER` / `INVITE_CODE` 并绑定自定义域名）。
+     - **Cloudflare Workers 一键部署**：[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/cyi122/jiandui/tree/main/sync-server-cf)（部署后可在控制台环境变量调整 `ALLOW_REGISTER` / `INVITE_CODE` 并绑定自定义域名）。
      - **Docker 一键启动**：镜像 `ghcr.io/ldjx7/diehao-sync-server:latest`，在 [`sync-server/`](sync-server) 目录运行 `docker compose up -d`。
 5. **`.maam` 加密备份文件**：
    - 切换至 **「加密备份文件」** 标签页，设置口令即可导出/导入 `.maam` 加密包，落盘按只增不删原则合并，保留接收端已有数据（支持包含代理、代理池与全局笔记本）。
@@ -289,11 +277,11 @@
 
 ## 下载与安装
 
-前往 [GitHub Releases](https://github.com/cyi122/fleet/releases) 下载对应平台安装包：
+前往 [GitHub Releases](https://github.com/cyi122/jiandui/releases) 下载对应平台安装包：
 
 | 平台 | 下载文件 | 架构 / 系统要求 |
 | --- | --- | --- |
-| macOS | `fleet-macos-universal.dmg` | 可按下方「本地开发」自行构建（macOS 14.0+） |
+| macOS | 暂未提供 Release 包 | 可按下方「本地开发」自行构建（macOS 14.0+） |
 | Windows | `fleet-windows-x64-setup.exe` | x64（Windows 10 / 11） |
 | Android | `fleet-android-universal-release.apk` | 通用 ABI（Android 7.0+） |
 | iOS | `fleet-ios-unsigned.ipa` | arm64 未签名安装包（iOS 16.0+，需自签） |
@@ -368,7 +356,7 @@ cd sync-server-cf && npx wrangler deploy
 - **网页成员登录态**：Cookie 保存在各账号隔离的 WebView 数据中，只发给对应官方站点。
 - **加密备份与同步**：备份文件与多端同步用 AES-256-GCM 加密，口令只在你手里；口令越长越安全，丢了无法找回。导出备份前请确认口令已妥善保管；API Key 可能不在备份内，请另行留存。
 - **操控手机（可选）**：默认关闭、仅本机局域网配对、手动触发，成员不会自动操控你的手机。
-- 发现安全问题请到 [Issues](https://github.com/cyi122/fleet/issues) 反馈。
+- 发现安全问题请到 [Issues](https://github.com/cyi122/jiandui/issues) 反馈。
 
 ## 参考与致谢
 

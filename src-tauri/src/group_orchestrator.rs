@@ -198,7 +198,7 @@ pub fn build_commander_synthesis_instruction(
       }
       Err(err) if err.starts_with("尚未回复") => {
         parts.push(format!(
-          "{header}\n[{err}。汇总时明确标注该成员未回，不要编造其产出]"
+          "{header}\n[{err}。汇总时按上述时点标注，不要编造其产出]"
         ));
       }
       Err(err) => {

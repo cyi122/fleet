@@ -85,6 +85,28 @@ export function nextKeyboardState(opts: {
   return opts.prev === "open" ? "open" : "unknown";
 }
 
+// 键盘确认收起（open→closed）时是否释放可编辑焦点：iOS 点
+// Done/下滑收键盘后 textarea 仍是 first responder，之后成员
+// 回复渲染/布局变化会让 WKWebView 把键盘重新呈现（47s 自动
+// 弹、60s 一闪），页面滚动偏移也不复位（发送后上部空白）。
+// 收键盘即 blur，下次点按原生聚焦；unknown/open 不动（用户
+// 还在输入/打开动画中），组字中不动。
+export function shouldReleaseInputFocusOnKeyboardClose(opts: {
+  platform: string;
+  prev: KeyboardState;
+  next: KeyboardState;
+  hasEditableFocus: boolean;
+  composing: boolean;
+}): boolean {
+  return (
+    opts.platform === "ios" &&
+    opts.prev === "open" &&
+    opts.next === "closed" &&
+    opts.hasEditableFocus &&
+    !opts.composing
+  );
+}
+
 // 全量渲染是否必须延后（反转默认）：iOS 上有可编辑元素聚焦
 // （不限白名单）且键盘开/未知时，一切渲染延后——前台/后台不
 // 再区分，发送初帧、异步完成、快照到达都一样，因为病根是

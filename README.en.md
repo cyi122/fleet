@@ -5,7 +5,7 @@
 
 [简体中文](README.md) | **English**
 
-[![Release](https://img.shields.io/github/v/release/cyi122/fleet?style=flat-square&label=Release)](https://github.com/cyi122/fleet/releases)
+[![Release](https://img.shields.io/github/v/release/cyi122/jiandui?style=flat-square&label=Release)](https://github.com/cyi122/jiandui/releases)
 [![Platforms](https://img.shields.io/badge/Platforms-iOS%20%7C%20Android%20%7C%20Windows-2ea44f?style=flat-square)](#download--installation)
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue?style=flat-square)](LICENSE)
 
@@ -13,14 +13,6 @@
 
 
 A cross-platform (iOS / Android / Windows; macOS builds from source) multi-account isolation and multi-agent group orchestration app built with Tauri 2. Installed app name: **舰队 (Fleet)**. Bring Muse, ChatGPT, Doubao, Qwen, DeepSeek, Gemini and more into one group chat. Free and open source, no membership, and no built-in API keys or quota — you add your own keys. Fork of [@ldjx7](https://github.com/ldjx7)'s [multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager), Apache-2.0, attribution retained.
-
-## What's New in v0.3.10 (latest)
-- Keyboard / Done: opening a chat no longer pops the keyboard up; it appears when you tap the input, and the Done button above the keyboard no longer gets in the way.
-- Multiple bubbles: consecutive messages from a member show as separate bubbles instead of crowding or overwriting each other.
-- Banner & unread dots: new-message banners are more accurate; unread dots clear once read and stay until you do.
-- Long messages: long replies display and scroll more steadily, without freezing, jumping or truncation.
-- Update check: human-readable notes only, no commit log; no false new-version prompt when already current.
-- No built-in keys: the app ships with no API keys. Bring your own key for API members; web members just sign in. Downloads: [Releases](https://github.com/cyi122/fleet/releases/tag/v0.3.10) (iOS `.ipa` self-sign / Android `.apk` / Windows `setup.exe` / macOS `.dmg`).
 
 ## What's New in v0.3.2
 
@@ -48,7 +40,7 @@ A cross-platform (iOS / Android / Windows; macOS builds from source) multi-accou
 - **Web-member sessions**: cookies live in per-account isolated WebView data and are sent only to the corresponding official site.
 - **Encrypted backup & sync**: AES-256-GCM with your passphrase; longer is safer, and it cannot be recovered if lost. API keys may not be included in backups — keep your own copy.
 - **Phone control (optional)**: off by default, local-network pairing, manually triggered; members never control your phone automatically.
-- Report security issues via [Issues](https://github.com/cyi122/fleet/issues).
+- Report security issues via [Issues](https://github.com/cyi122/jiandui/issues).
 
 ## Supported Services & Key Features
 
@@ -99,7 +91,7 @@ A cross-platform (iOS / Android / Windows; macOS builds from source) multi-accou
   - Select specific accounts to sync/export and toggle **Include account proxy and pool settings** (off by default); syncs accounts, login cookies, groups, **proxy pools**, and **Global Notebook** notes.
   - **LAN QR Direct Sync**: Auto-filters TUN/virtual adapters to detect the physical LAN IP with `AES-256-GCM` encryption (auto-expires after 3 minutes or 3 pulls; iOS/Android native camera QR scan).
   - **Optional Cloudflare Encrypted Relay (Off by Default)**: Enable cross-network relay; the prefilled `https://sync.ldjx7.qzz.io` is the upstream author's relay, not this project's server — self-host [`relay-worker/`](relay-worker) and use your own address if that matters; one-time 256-bit key stays strictly in the QR/URI `#fragment`.
-  - **Self-Hosted Realtime Sync & WebDAV**: Deploy your own zero-knowledge sync backend via **Docker** (`ghcr.io/ldjx7/diehao-sync-server:latest`, [`sync-server/`](sync-server)) or **Cloudflare Workers** ([`sync-server-cf/`](sync-server-cf), [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/cyi122/fleet/tree/main/sync-server-cf)) for millisecond WebSocket realtime sync of groups, direct chats, notes, and encrypted media; **WebDAV** auto-sync, 3-second post-change push, foreground recovery pull, and `maam-cloud-cfg://` quick-bind QR codes are also supported.
+  - **Self-Hosted Realtime Sync & WebDAV**: Deploy your own zero-knowledge sync backend via **Docker** (`ghcr.io/ldjx7/diehao-sync-server:latest`, [`sync-server/`](sync-server)) or **Cloudflare Workers** ([`sync-server-cf/`](sync-server-cf), [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/cyi122/jiandui/tree/main/sync-server-cf)) for millisecond WebSocket realtime sync of groups, direct chats, notes, and encrypted media; **WebDAV** auto-sync, 3-second post-change push, foreground recovery pull, and `maam-cloud-cfg://` quick-bind QR codes are also supported.
   - **`.maam` Encrypted Backup Files**: Non-destructive incremental merge export/import.
 - **Keep-Alive Controls, Quota Polling & Cross-Platform Dynamic Proxy Pools (with Embedded Mobile sing-box)**:
   - Customize **Max keep-alive WebViews (`2–24`)**, **Idle background reclaim timeout**, **Background keep-alive / quota polling interval (`0–120` min)**, and **Keep only the active account alive per proxy**.
@@ -190,7 +182,7 @@ Normally just sign in inside the app. If a service blocks embedded login, paste 
 
 ### 8. Multi-Device Encrypted Sync (Desktop ↔ iOS / Android)
 
-1. Choose **LAN QR Sync** (default, physical LAN auto-detected, `AES-256-GCM`), **Cloudflare Zero-Knowledge Relay** (off by default; 256-bit key never leaves QR `#fragment`), **Cloud Auto-Sync** (**Self-Hosted Realtime Sync** via `ghcr.io/ldjx7/diehao-sync-server:latest` or Cloudflare Workers [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/cyi122/fleet/tree/main/sync-server-cf), plus **WebDAV** and `maam-cloud-cfg://` quick-bind QR), or **`.maam` Encrypted Backup Files**.
+1. Choose **LAN QR Sync** (default, physical LAN auto-detected, `AES-256-GCM`), **Cloudflare Zero-Knowledge Relay** (off by default; 256-bit key never leaves QR `#fragment`), **Cloud Auto-Sync** (**Self-Hosted Realtime Sync** via `ghcr.io/ldjx7/diehao-sync-server:latest` or Cloudflare Workers [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/cyi122/jiandui/tree/main/sync-server-cf), plus **WebDAV** and `maam-cloud-cfg://` quick-bind QR), or **`.maam` Encrypted Backup Files**.
 2. Optionally toggle **Include proxy & proxy pool settings**; syncs accounts, cookies, groups, proxy pools, and notes incrementally.
 
 ### 9. Chrome / Edge Browser Companion Extension (Desktop)
@@ -251,7 +243,7 @@ Manage both directions under Desktop **Brain → MCP Tools**:
 
 ## Download & Installation
 
-Download installers from [GitHub Releases](https://github.com/cyi122/fleet/releases):
+Download installers from [GitHub Releases](https://github.com/cyi122/jiandui/releases):
 
 | Platform | File | Requirements |
 | --- | --- | --- |

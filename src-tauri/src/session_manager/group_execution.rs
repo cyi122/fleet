@@ -377,8 +377,10 @@ all_terminal || elapsed_secs >= 10
 }
 
 /// 补充总结 watcher（最终版）：首报时未回的工人全部答完（终局）
-/// 且首报已完成时，指挥官补充总结一次——只此一次，不逐个补、
-/// 无时间窗口。单人直答无此物（只挂指挥官派活轮次）。
+/// 即建补充气泡并排队指挥官补充一次——不等首报生成完（成员
+/// 锁保证补充轮次排在首报之后串行，气泡先出现不让用户干等
+/// 到首报完成才知道会补充）。只此一次，不逐个补、无时间
+/// 窗口。单人直答无此物（只挂指挥官派活轮次）。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_commander_late_supplement_watcher(
 self: &Arc<Self>,
@@ -427,7 +429,7 @@ GroupReplyStatus::Done
 )
 })
 });
-let late = if synth_done && all_terminal {
+let late = if all_terminal {
 pending_worker_ids
 .iter()
 .filter_map(|id| {
@@ -451,11 +453,8 @@ Vec::new()
 (synth_done, synth_failed, all_terminal, late)
 })
 };
-let Some((synth_done, synth_failed, all_terminal, late)) = state else { break };
-if synth_failed && !synth_done {
-break;
-}
-if !synth_done || !all_terminal || late.is_empty() {
+let Some((_synth_done, _synth_failed, all_terminal, late)) = state else { break };
+if !all_terminal || late.is_empty() {
 continue;
 }
 let supplement_id = format!("commander-supplement-{synth_msg_id}");
@@ -516,6 +515,20 @@ true
 }
 };
 if created {
+// 气泡先建（全员答完即出现），生成等首报终局再跑：API
+// 指挥官无成员锁，并行会与首报串话且看不到上一轮结论。
+loop {
+let synth_terminal = {
+let locked = mgr.inner.lock().await;
+locked.store.group_chats.iter().find(|g| g.id == group_id).is_none_or(|group| {
+group.messages.iter().find(|m| m.id == synth_msg_id).is_none_or(|m| {
+matches!(m.status, GroupReplyStatus::Done | GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth)
+})
+})
+};
+if synth_terminal { break; }
+tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+}
 let _ = mgr
 .run_group_member_turn_with_failover(
 &app_h,
