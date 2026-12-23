@@ -1171,7 +1171,7 @@ class AccountWebActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         AccountSessionLanguage.init(this)
-        enableEdgeToEdge()
+        runCatching { enableEdgeToEdge() }
         super.onCreate(savedInstanceState)
         AccountSessionCoordinator.attachActivity(this)
         buildNativeHierarchy()
@@ -1213,7 +1213,8 @@ class AccountWebActivity : AppCompatActivity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
-        super.onSaveInstanceState(Bundle())
+        super.onSaveInstanceState(outState)
+        outState.remove("android:viewHierarchyState")
     }
 
     override fun onResume() {
@@ -1553,9 +1554,19 @@ class AccountWebActivity : AppCompatActivity() {
         ViewCompat.requestApplyInsets(root)
     }
 
+    private fun supportsMultiProfile(): Boolean =
+        WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
+
+    // Parking a detached WebView across activities is unsafe on
+    // Android 15+ (SDK 35+): the renderer gets reclaimed and the
+    // parked page crashes the app on reuse. Only park below 35.
+    private fun supportsPageParking(): Boolean =
+        supportsMultiProfile() && Build.VERSION.SDK_INT < 35
+
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
     fun bindSessionSpec(spec: AndroidAccountSessionSpec) {
-        releaseSessionViews(keepPage = true)
+        val canPark = supportsPageParking()
+        releaseSessionViews(keepPage = canPark)
         if (!spec.proxyUrl.isNullOrBlank()) RecentAccountPages.discardAll()
 
         currentSpec = spec
@@ -1573,7 +1584,7 @@ class AccountWebActivity : AppCompatActivity() {
         headerTitleView.text = AccountSessionLanguage.text("正在核验会话…", "Verifying session…")
         loadingView.visibility = View.VISIBLE
 
-        if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+        if (!supportsMultiProfile()) {
             AccountSessionCoordinator.emitSessionFailed(
                 spec.switchSeq,
                 spec.viewInstanceId,
@@ -1587,15 +1598,24 @@ class AccountWebActivity : AppCompatActivity() {
             return
         }
 
-        val cached = RecentAccountPages.take(this, spec)
+        val cached = if (canPark) RecentAccountPages.take(this, spec) else null
         var wv: WebView? = cached
         try {
-            val created = wv ?: WebView(MutableContextWrapper(applicationContext))
+            val created = wv ?: if (canPark) {
+                WebView(MutableContextWrapper(applicationContext))
+            } else {
+                WebView(this)
+            }
             wv = created
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                runCatching {
+                    created.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                }
+            }
             if (cached == null) WebViewCompat.setProfile(created, spec.uuid)
             val actualProfile = WebViewCompat.getProfile(created).name
             if (actualProfile != spec.uuid) {
-                created.destroy()
+                runCatching { created.destroy() }
                 AccountSessionCoordinator.emitSessionFailed(
                     spec.switchSeq,
                     spec.viewInstanceId,
@@ -1609,7 +1629,7 @@ class AccountWebActivity : AppCompatActivity() {
                 return
             }
 
-            (created.context as MutableContextWrapper).baseContext = this
+            (created.context as? MutableContextWrapper)?.baseContext = this
             created.visibility = View.INVISIBLE
             created.isFocusable = false
             created.isFocusableInTouchMode = false
@@ -1630,7 +1650,7 @@ class AccountWebActivity : AppCompatActivity() {
                     mainLoadFailed = false
                     committedAuthority = null
                     spec.timezoneInitScript?.takeIf { it.isNotBlank() }?.let { tzScript ->
-                        view.evaluateJavascript(tzScript, null)
+                        runCatching { view.evaluateJavascript(tzScript, null) }
                     }
                 }
 
@@ -1693,7 +1713,7 @@ class AccountWebActivity : AppCompatActivity() {
                 override fun onPageFinished(view: WebView, url: String?) {
                     if (!ownsMainView(view, spec)) return
                     spec.desktopBridgeScript?.takeIf { it.isNotBlank() }?.let { bridgeJs ->
-                        view.evaluateJavascript(bridgeJs, null)
+                        runCatching { view.evaluateJavascript(bridgeJs, null) }
                     }
                     val runnable = identityProbeRunnable
                     if (runnable != null && mainInputEnabled &&
@@ -1707,6 +1727,9 @@ class AccountWebActivity : AppCompatActivity() {
 
                 override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
                     if (view === mainWebView && currentSpec === spec) {
+                        runCatching { mainWebContainer.removeView(view) }
+                        runCatching { view.destroy() }
+                        mainWebView = null
                         AccountSessionCoordinator.emitSessionFailed(
                             spec.switchSeq,
                             spec.viewInstanceId,
@@ -1715,7 +1738,7 @@ class AccountWebActivity : AppCompatActivity() {
                                 "Account page was reclaimed by the system. Please reopen.",
                             ),
                         )
-                        closeAndFinishFromManager()
+                        closeAndFinishFromManager(keepPage = false)
                     }
                     return true
                 }
@@ -1817,14 +1840,16 @@ class AccountWebActivity : AppCompatActivity() {
                     created.loadUrl(spec.entryUrl)
                 } else {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        created.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                        runCatching {
+                            created.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                        }
                     }
-                    created.onResume()
+                    runCatching { created.onResume() }
                     spec.timezoneInitScript?.takeIf { it.isNotBlank() }?.let { tzScript ->
-                        created.evaluateJavascript(tzScript, null)
+                        runCatching { created.evaluateJavascript(tzScript, null) }
                     }
                     spec.desktopBridgeScript?.takeIf { it.isNotBlank() }?.let { bridgeJs ->
-                        created.evaluateJavascript(bridgeJs, null)
+                        runCatching { created.evaluateJavascript(bridgeJs, null) }
                     }
                     committedAuthority = Uri.parse(restoredUrl).encodedAuthority
                     AccountSessionCoordinator.emitPageCommitVisible(spec, restoredUrl)
@@ -1918,14 +1943,19 @@ class AccountWebActivity : AppCompatActivity() {
         resultMsg: Message,
     ): Boolean {
         val popup = WebView(this)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching {
+                popup.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+            }
+        }
         try {
             WebViewCompat.setProfile(popup, spec.uuid)
             if (WebViewCompat.getProfile(popup).name != spec.uuid) {
-                popup.destroy()
+                runCatching { popup.destroy() }
                 return false
             }
         } catch (ignored: Throwable) {
-            popup.destroy()
+            runCatching { popup.destroy() }
             return false
         }
 
@@ -1966,7 +1996,7 @@ class AccountWebActivity : AppCompatActivity() {
                     return
                 }
                 spec.timezoneInitScript?.takeIf { it.isNotBlank() }?.let { tzScript ->
-                    view.evaluateJavascript(tzScript, null)
+                    runCatching { view.evaluateJavascript(tzScript, null) }
                 }
             }
 
@@ -2099,58 +2129,62 @@ class AccountWebActivity : AppCompatActivity() {
                     return
                 }
                 val popup = popupWebView
-                popup?.evaluateJavascript(probeScript) { raw ->
-                    if (identityProbeRunnable !== this || popup !== popupWebView ||
-                        !AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) return@evaluateJavascript
-                    parseProbeOutput(raw)?.let { parsed ->
-                        if (parsed.typed.isNotEmpty()) {
-                            capturedIdentityHint = parsed.typed
+                runCatching {
+                    popup?.evaluateJavascript(probeScript) { raw ->
+                        if (identityProbeRunnable !== this || popup !== popupWebView ||
+                            !AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) return@evaluateJavascript
+                        parseProbeOutput(raw)?.let { parsed ->
+                            if (parsed.typed.isNotEmpty()) {
+                                capturedIdentityHint = parsed.typed
+                            }
                         }
                     }
                 }
-                mainWebView?.evaluateJavascript(probeScript) { raw ->
-                    if (identityProbeRunnable !== this ||
-                        !AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) return@evaluateJavascript
-                    val parsed = parseProbeOutput(raw)
-                    if (parsed != null) {
-                        if (parsed.typed.isNotEmpty()) {
-                            capturedIdentityHint = parsed.typed
-                        }
-                        if (parsed.auth) {
-                            if (!directToggleAuthConfirmed) {
-                                directToggleAuthConfirmed = true
-                                refreshDirectBtnVisibility()
+                runCatching {
+                    mainWebView?.evaluateJavascript(probeScript) { raw ->
+                        if (identityProbeRunnable !== this ||
+                            !AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) return@evaluateJavascript
+                        val parsed = parseProbeOutput(raw)
+                        if (parsed != null) {
+                            if (parsed.typed.isNotEmpty()) {
+                                capturedIdentityHint = parsed.typed
                             }
-                            consecutiveLoggedOut = 0
-                            probeAwaitingConfirm = false
-                            loggedOutReported = false
-                            val resolved = parsed.email.ifEmpty { capturedIdentityHint.orEmpty() }
-                            AccountSessionCoordinator.emitIdentityDetected(
-                                spec,
-                                resolved,
-                                parsed.avatar.ifEmpty { null },
-                                parsed.quotaText.ifEmpty { null },
-                                parsed.quotaPct,
-                                parsed.quotaDetailJson.ifEmpty { null },
-                            )
-                        } else if (parsed.loggedOut) {
-                            consecutiveLoggedOut += 1
-                            if (consecutiveLoggedOut == 1) {
-                                probeAwaitingConfirm = true
-                                uiHandler.removeCallbacks(this)
-                                uiHandler.postDelayed(this, 350L)
-                            } else if (consecutiveLoggedOut >= 2 && !loggedOutReported) {
+                            if (parsed.auth) {
+                                if (!directToggleAuthConfirmed) {
+                                    directToggleAuthConfirmed = true
+                                    refreshDirectBtnVisibility()
+                                }
+                                consecutiveLoggedOut = 0
                                 probeAwaitingConfirm = false
-                                loggedOutReported = true
-                                directToggleAuthConfirmed = false
-                                refreshDirectBtnVisibility()
-                                AccountSessionCoordinator.emitSessionLoggedOut(spec)
+                                loggedOutReported = false
+                                val resolved = parsed.email.ifEmpty { capturedIdentityHint.orEmpty() }
+                                AccountSessionCoordinator.emitIdentityDetected(
+                                    spec,
+                                    resolved,
+                                    parsed.avatar.ifEmpty { null },
+                                    parsed.quotaText.ifEmpty { null },
+                                    parsed.quotaPct,
+                                    parsed.quotaDetailJson.ifEmpty { null },
+                                )
+                            } else if (parsed.loggedOut) {
+                                consecutiveLoggedOut += 1
+                                if (consecutiveLoggedOut == 1) {
+                                    probeAwaitingConfirm = true
+                                    uiHandler.removeCallbacks(this)
+                                    uiHandler.postDelayed(this, 350L)
+                                } else if (consecutiveLoggedOut >= 2 && !loggedOutReported) {
+                                    probeAwaitingConfirm = false
+                                    loggedOutReported = true
+                                    directToggleAuthConfirmed = false
+                                    refreshDirectBtnVisibility()
+                                    AccountSessionCoordinator.emitSessionLoggedOut(spec)
+                                } else {
+                                    probeAwaitingConfirm = false
+                                }
                             } else {
+                                consecutiveLoggedOut = 0
                                 probeAwaitingConfirm = false
                             }
-                        } else {
-                            consecutiveLoggedOut = 0
-                            probeAwaitingConfirm = false
                         }
                     }
                 }
@@ -2232,15 +2266,15 @@ class AccountWebActivity : AppCompatActivity() {
         popupOverlayRoot.visibility = View.GONE
         popupDomainLabel.text = ""
         popupWebContainer.removeAllViews()
-        popup?.setDownloadListener(null)
-        popup?.removeJavascriptInterface(ANDROID_DOWNLOAD_BRIDGE_NAME)
-        popup?.destroy()
+        runCatching { popup?.setDownloadListener(null) }
+        runCatching { popup?.removeJavascriptInterface(ANDROID_DOWNLOAD_BRIDGE_NAME) }
+        runCatching { popup?.destroy() }
     }
 
     private fun releaseSessionViews(keepPage: Boolean = false) {
         val spec = currentSpec
         val view = mainWebView
-        val retain = keepPage && spec?.proxyUrl.isNullOrBlank() && mainInputEnabled &&
+        val retain = keepPage && supportsPageParking() && spec?.proxyUrl.isNullOrBlank() && mainInputEnabled &&
             popupWebView == null && committedAuthority != null &&
             view?.url?.let(Uri::parse)?.encodedAuthority == committedAuthority
         activeSessionGeneration.incrementAndGet()
@@ -2257,17 +2291,22 @@ class AccountWebActivity : AppCompatActivity() {
         destroyPopupWebView()
         mainWebContainer.removeAllViews()
         if (view == null) return
-        view.setDownloadListener(null)
-        view.removeJavascriptInterface(ANDROID_DOWNLOAD_BRIDGE_NAME)
-        view.removeJavascriptInterface("__diehaoDesktop")
+        runCatching { view.setDownloadListener(null) }
+        runCatching { view.removeJavascriptInterface(ANDROID_DOWNLOAD_BRIDGE_NAME) }
+        runCatching { view.removeJavascriptInterface("__diehaoDesktop") }
         if (retain && spec != null) {
+            runCatching { view.stopLoading() }
             view.visibility = View.INVISIBLE
             view.clearFocus()
             view.setOnTouchListener(null)
             view.webChromeClient = null
             RecentAccountPages.park(view, spec)
         } else {
-            view.destroy()
+            runCatching { view.stopLoading() }
+            runCatching { view.onPause() }
+            runCatching { view.webChromeClient = null }
+            runCatching { view.webViewClient = WebViewClient() }
+            runCatching { view.destroy() }
         }
     }
 
@@ -2761,7 +2800,7 @@ class AccountWebActivity : AppCompatActivity() {
               })();
             })();
         """.trimIndent()
-        view.evaluateJavascript(js, null)
+        runCatching { view.evaluateJavascript(js, null) }
     }
 
     private inner class AndroidBlobDownloadBridge {
@@ -2914,7 +2953,7 @@ class AccountWebActivity : AppCompatActivity() {
 
     fun evaluateMainWebViewJs(script: String) {
         val wv = mainWebView ?: return
-        wv.evaluateJavascript(script, null)
+        runCatching { wv.evaluateJavascript(script, null) }
     }
 
     private fun isDesktopActionReadOnly(tool: String, args: JSONObject?): Boolean {

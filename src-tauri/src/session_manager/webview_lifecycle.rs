@@ -720,6 +720,8 @@ impl SessionManager {
         },
         AwaitWarmLoading {
           view_instance_id: u64,
+          load_gen: Arc<AtomicU64>,
+          entry_url: Url,
         },
         CreateCold {
           account: AccountRecord,
@@ -859,7 +861,7 @@ impl SessionManager {
           )) = warm_state
           {
             #[cfg(not(target_os = "macos"))]
-            let _ = (staged_painted, &load_gen, &last_url);
+            let _ = staged_painted;
             #[cfg(target_os = "macos")]
             let needs_stage_paint = paint_ready && !staged_painted;
             #[cfg(not(target_os = "macos"))]
@@ -927,8 +929,17 @@ impl SessionManager {
                 }
               }
             } else {
+              let fallback_url = Url::parse(&spec.info.entry_url)
+                .unwrap_or_else(|_| Url::parse("about:blank").expect("valid blank url"));
+              let entry_url = last_url.unwrap_or(fallback_url);
               if let Some(entry) = locked.warm_pool.get_mut(&key) {
-                entry.last_used_ms = now_ms();
+                let now = now_ms();
+                entry.last_used_ms = now;
+                if entry.proxy_timeout_deadline_ms > 0 {
+                  entry.proxy_timeout_deadline_ms = entry
+                    .proxy_timeout_deadline_ms
+                    .max(now.saturating_add(Self::INITIAL_PROXY_LOAD_TIMEOUT_MS));
+                }
               }
               locked.active_slot = Some(ActiveSessionSlot {
                 account_key: key.clone(),
@@ -940,6 +951,8 @@ impl SessionManager {
               Self::apply_desktop_layout_locked(app, &locked);
               DesktopSwitchPlan::AwaitWarmLoading {
                 view_instance_id: vid,
+                load_gen,
+                entry_url,
               }
             }
           } else {
@@ -996,8 +1009,18 @@ impl SessionManager {
           });
           Ok(loading_snap)
         }
-        DesktopSwitchPlan::AwaitWarmLoading { view_instance_id } => {
-          let _ = view_instance_id;
+        DesktopSwitchPlan::AwaitWarmLoading {
+          view_instance_id,
+          load_gen,
+          entry_url,
+        } => {
+          self.spawn_fg_early_paint_probe(
+            app.clone(),
+            key,
+            view_instance_id,
+            entry_url,
+            load_gen,
+          );
           Ok(self.get_snapshot().await)
         }
         DesktopSwitchPlan::CreateCold {
@@ -1778,7 +1801,9 @@ impl SessionManager {
       }
       match payload.event() {
         tauri::webview::PageLoadEvent::Started => {
-          load_gen_for_load.fetch_add(1, Ordering::SeqCst);
+          if handle_page_load {
+            load_gen_for_load.fetch_add(1, Ordering::SeqCst);
+          }
         }
         tauri::webview::PageLoadEvent::Finished => {
           if !handle_page_load {
@@ -1950,6 +1975,89 @@ impl SessionManager {
   }
 
   #[cfg(desktop)]
+  const INITIAL_PROXY_LOAD_TIMEOUT_MS: u64 = 30_000;
+
+  #[cfg(desktop)]
+  fn spawn_fg_early_paint_probe(
+    self: &Arc<Self>,
+    app: AppHandle,
+    key: AccountKey,
+    view_instance_id: u64,
+    entry_url: Url,
+    load_gen: Arc<AtomicU64>,
+  ) {
+    let mgr = Arc::clone(self);
+    tauri::async_runtime::spawn(async move {
+      for wait_ms in [2500_u64, 2000_u64, 2500_u64, 3000_u64, 4000_u64, 5000_u64] {
+        tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+        let probe_target = {
+          let locked = mgr.inner.lock().await;
+          let is_fg_waiting = locked.active_slot.as_ref().is_some_and(|s| {
+            s.account_key == key && s.view_instance_id == view_instance_id && !s.committed
+          });
+          if !is_fg_waiting {
+            None
+          } else {
+            locked.warm_pool.get(&key).and_then(|entry| {
+              if entry.view_instance_id != view_instance_id
+                || !entry.alive_flag.load(Ordering::SeqCst)
+                || entry.navigation_reached
+                || entry.paint_ready
+              {
+                None
+              } else {
+                Some((entry.webview_label.clone(), Arc::clone(&entry.alive_flag)))
+              }
+            })
+          }
+        };
+        let Some((wv_label, alive_flag)) = probe_target else {
+          return;
+        };
+        if !alive_flag.load(Ordering::SeqCst) {
+          return;
+        }
+        let Some(wv) = app.get_webview(&wv_label) else {
+          return;
+        };
+        if Self::eval_paint_ready(&wv).await {
+          if !alive_flag.load(Ordering::SeqCst) {
+            return;
+          }
+          let already_reached = {
+            let locked = mgr.inner.lock().await;
+            locked.warm_pool.get(&key).is_none_or(|entry| {
+              entry.view_instance_id != view_instance_id
+                || entry.navigation_reached
+                || entry.paint_ready
+            })
+          };
+          if already_reached {
+            return;
+          }
+          let target_url = wv
+            .url()
+            .ok()
+            .filter(|u| u.scheme() == "https")
+            .unwrap_or_else(|| entry_url.clone());
+          let expected_gen = load_gen.fetch_add(1, Ordering::SeqCst) + 1;
+          mgr
+            .wait_paint_and_finalize_desktop(
+              &app,
+              key,
+              view_instance_id,
+              target_url,
+              expected_gen,
+              false,
+            )
+            .await;
+          return;
+        }
+      }
+    });
+  }
+
+  #[cfg(desktop)]
   pub(super) async fn navigate_desktop_account(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -1958,7 +2066,6 @@ impl SessionManager {
     view_instance_id: u64,
     load_gen: &Arc<AtomicU64>,
   ) -> Result<(), String> {
-    let _ = load_gen;
     let (proxy_url, timezone, uuid, profile_dir, entry_url_str) = {
       let mut locked = self.inner.lock().await;
       if !Self::is_view_instance_valid(&locked, key, view_instance_id) {
@@ -2067,21 +2174,98 @@ impl SessionManager {
         return Ok(());
       }
     }
-    webview.navigate(entry_url).map_err(|err| format!("导航到服务入口失败: {err}"))?;
+    webview
+      .navigate(entry_url.clone())
+      .map_err(|err| format!("导航到服务入口失败: {err}"))?;
+
+    self.spawn_fg_early_paint_probe(
+      app.clone(),
+      key.clone(),
+      view_instance_id,
+      entry_url.clone(),
+      Arc::clone(load_gen),
+    );
 
     if uses_proxy {
+      let deadline_ms = now_ms().saturating_add(Self::INITIAL_PROXY_LOAD_TIMEOUT_MS);
+      {
+        let mut locked = self.inner.lock().await;
+        if let Some(entry) = locked.warm_pool.get_mut(key) {
+          if entry.view_instance_id == view_instance_id {
+            entry.proxy_timeout_deadline_ms = entry.proxy_timeout_deadline_ms.max(deadline_ms);
+          }
+        }
+      }
       let mgr = Arc::clone(self);
       let app = app.clone();
       let key = key.clone();
+      let entry_url_timeout = entry_url;
+      let load_gen_timeout = Arc::clone(load_gen);
       tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-        mgr.fail_initial_proxy_load(
-          &app,
-          key,
-          view_instance_id,
-          "页面加载超时，请检查该账号的代理地址和连接",
-        )
-        .await;
+        loop {
+          let state = {
+            let locked = mgr.inner.lock().await;
+            let Some(entry) = locked.warm_pool.get(&key) else {
+              return;
+            };
+            if entry.view_instance_id != view_instance_id
+              || !entry.alive_flag.load(Ordering::SeqCst)
+              || entry.paint_ready
+              || entry.navigation_reached
+            {
+              return;
+            }
+            (
+              entry.proxy_timeout_deadline_ms,
+              entry.webview_label.clone(),
+              Arc::clone(&entry.alive_flag),
+            )
+          };
+          let (deadline, wv_label, alive_flag) = state;
+          let now = now_ms();
+          if deadline > now {
+            let sleep_ms = (deadline - now)
+              .min(Self::INITIAL_PROXY_LOAD_TIMEOUT_MS)
+              .max(50);
+            tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
+            continue;
+          }
+          if alive_flag.load(Ordering::SeqCst) {
+            if let Some(wv) = app.get_webview(&wv_label) {
+              if Self::eval_paint_ready(&wv).await {
+                if !alive_flag.load(Ordering::SeqCst) {
+                  return;
+                }
+                let target_url = wv
+                  .url()
+                  .ok()
+                  .filter(|u| u.scheme() == "https")
+                  .unwrap_or_else(|| entry_url_timeout.clone());
+                let expected_gen = load_gen_timeout.fetch_add(1, Ordering::SeqCst) + 1;
+                mgr
+                  .wait_paint_and_finalize_desktop(
+                    &app,
+                    key,
+                    view_instance_id,
+                    target_url,
+                    expected_gen,
+                    false,
+                  )
+                  .await;
+                return;
+              }
+            }
+          }
+          mgr
+            .fail_initial_proxy_load(
+              &app,
+              key,
+              view_instance_id,
+              "页面加载超时，请检查该账号的代理地址和连接",
+            )
+            .await;
+          return;
+        }
       });
     }
     Ok(())
@@ -2174,6 +2358,7 @@ impl SessionManager {
           watcher_running: false,
           probe_notify: Arc::new(tokio::sync::Notify::new()),
           last_used_ms: now_ms(),
+          proxy_timeout_deadline_ms: 0,
           alive_flag: Arc::clone(&alive_flag),
         },
       );
@@ -2279,20 +2464,25 @@ impl SessionManager {
       let Some(spec) = resolve_provider(&key.provider_id) else {
         return;
       };
-      if classify_top_level_url(&spec, &loaded_url, false) != NavigationDecision::AllowHttps {
+      if !matches!(
+        classify_top_level_url(&spec, &loaded_url, false),
+        NavigationDecision::AllowHttps | NavigationDecision::ExternalGoogleOAuth
+      ) {
         return;
       }
       locked.warm_pool.get_mut(&key).and_then(|e| {
-        if e.view_instance_id == view_instance_id
-          && e.load_gen.load(Ordering::SeqCst) == expected_load_gen
-        {
+        if e.view_instance_id == view_instance_id {
           e.navigation_reached = true;
-          Some((
-            e.webview_label.clone(),
-            e.paint_ready,
-            Arc::clone(&e.alive_flag),
-            Arc::clone(&e.load_gen),
-          ))
+          if e.load_gen.load(Ordering::SeqCst) == expected_load_gen {
+            Some((
+              e.webview_label.clone(),
+              e.paint_ready,
+              Arc::clone(&e.alive_flag),
+              Arc::clone(&e.load_gen),
+            ))
+          } else {
+            None
+          }
         } else {
           None
         }
@@ -2613,7 +2803,9 @@ impl SessionManager {
           captured_identity_hint: None,
           watcher_running: false,
           probe_notify: Arc::new(tokio::sync::Notify::new()),
-          last_used_ms: 0,
+          // 群预热即视为刚用过：0 会让它在闲置回收排序里最先被淘汰。
+          last_used_ms: now_ms(),
+          proxy_timeout_deadline_ms: 0,
           alive_flag: Arc::clone(&alive_flag),
         },
       );
@@ -4249,7 +4441,9 @@ impl SessionManager {
             has_confirmed_auth = false;
             next_delay_ms = Some(if tick_count < 6 { 950 } else { 6500 });
           } else {
-            next_delay_ms = Some(300);
+            // 登出确认第二探：300ms 太急，页面跳转/重定向中途的
+            // 瞬时登出态会被误确认；放宽到 1500ms 再探一次。
+            next_delay_ms = Some(1500);
           }
         } else if !probe.page_error.is_empty() {
           consecutive_auth_ticks = 0;
@@ -4504,6 +4698,12 @@ impl SessionManager {
     }
 
     if store_changed {
+      // 真正从已登录变登出才 bump auth 时间戳（同步合并靠它判
+      // 新旧）；已是 LoggedOut 仅清 quota 等字段时不 bump，
+      // 免每轮探针把登出态刷成"最新"盖掉别端的新登录。
+      if target.auth_state != AuthState::LoggedOut {
+        target.auth_updated_at_ms = now_ms();
+      }
       target.auth_state = AuthState::LoggedOut;
       if revert_placeholder {
         target.alias = "待登录账号".to_string();

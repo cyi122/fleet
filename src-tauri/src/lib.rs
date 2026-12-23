@@ -932,6 +932,19 @@ async fn set_modal_active(
   mgr.set_modal_active(&app, active).await
 }
 
+/// 前端在用户手势/切回 manager 时请求把键盘焦点还给 manager
+/// WebView。仅 manager 可调；桌面走 platform 三重守卫（Windows
+/// 前台/激活/已聚焦检查），移动端 no-op，绝不程序化拉键盘。
+#[tauri::command]
+async fn focus_manager_webview(webview: tauri::Webview) -> Result<(), String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以请求焦点".to_string());
+  }
+  #[cfg(desktop)]
+  platform::focus_desktop_webview(&webview);
+  Ok(())
+}
+
 #[tauri::command]
 async fn set_ui_zoom(
   app: AppHandle,
@@ -3240,6 +3253,7 @@ pub fn run() {
       pick_download_directory,
       switch_account,
       set_modal_active,
+      focus_manager_webview,
       set_ui_zoom,
       set_desktop_drawer_open,
       set_desktop_left_pane_width,

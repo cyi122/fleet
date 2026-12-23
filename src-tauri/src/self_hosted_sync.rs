@@ -742,6 +742,30 @@ impl SelfHostedRealtimeRuntime {
 
     tauri::async_runtime::spawn(async move {
       let mut backoff_secs = 2u64;
+      // emit 去重：状态三元组没变就不刷快照，避免重连循环里反复 emit。
+      let mut last_emitted: Option<(bool, bool, Option<String>)> = None;
+      // welcome 拉取去重：已拉过的 snapshotRevision 不重复拉，正在拉的
+      // 同一 rev 不并发重复拉（失败不标记，下次 welcome 可重试）。
+      let last_pulled_snap_rev = Arc::new(AtomicU64::new(0));
+      let pulling_snap_rev = Arc::new(AtomicU64::new(0));
+      let emit_if_changed = |rt: &SelfHostedRealtimeRuntime,
+                             mgr: &Arc<SessionManager>,
+                             app: &AppHandle,
+                             last_emitted: &mut Option<(bool, bool, Option<String>)>| {
+        let st = rt.status();
+        let key = (st.connected, st.connecting, st.last_error.clone());
+        let should_emit = last_emitted.as_ref() != Some(&key);
+        if should_emit {
+          *last_emitted = Some(key);
+        }
+        let mgr_ref = Arc::clone(mgr);
+        let app_ref = app.clone();
+        async move {
+          if should_emit {
+            mgr_ref.emit_current_snapshot(&app_ref).await;
+          }
+        }
+      };
       loop {
         if rt.generation.load(Ordering::SeqCst) != next_gen {
           break;
@@ -761,7 +785,7 @@ impl SelfHostedRealtimeRuntime {
               st.connected = false;
               st.last_error = Some(format!("构造 WS 请求失败: {err}"));
             });
-            mgr.emit_current_snapshot(&app).await;
+            emit_if_changed(&rt, &mgr, &app, &mut last_emitted).await;
             break;
           }
         };
@@ -791,7 +815,7 @@ impl SelfHostedRealtimeRuntime {
                 format!("连接实时同步通道失败: {err}")
               });
             });
-            mgr.emit_current_snapshot(&app).await;
+            emit_if_changed(&rt, &mgr, &app, &mut last_emitted).await;
             if unauthorized {
               break;
             }
@@ -799,18 +823,20 @@ impl SelfHostedRealtimeRuntime {
               _ = stop_rx.changed() => break,
               _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
             }
-            backoff_secs = (backoff_secs * 2).min(30);
+            backoff_secs = (backoff_secs * 2).min(60);
             continue;
           }
         };
 
-        backoff_secs = 2;
+        // 不在连上瞬间重置退避：秒断的连接若每次重置，重连风暴压不下去。
+        // 会话存活 >=30s 才算稳定、断开时才重置（见下方）。
+        let connected_at = std::time::Instant::now();
         rt.update_status(next_gen, |st| {
           st.connecting = false;
           st.connected = true;
           st.last_error = None;
         });
-        mgr.emit_current_snapshot(&app).await;
+        emit_if_changed(&rt, &mgr, &app, &mut last_emitted).await;
         {
           let mgr_hb = Arc::clone(&mgr);
           let app_hb = app.clone();
@@ -870,11 +896,25 @@ impl SelfHostedRealtimeRuntime {
                         if srv_seq > cur_cursor {
                           let _ = mgr.self_hosted_sync_pull_events_internal(&app).await;
                         }
-                        if snap_rev > 0 {
+                        if snap_rev > last_pulled_snap_rev.load(Ordering::SeqCst)
+                          && pulling_snap_rev.load(Ordering::SeqCst) < snap_rev
+                        {
+                          pulling_snap_rev.store(snap_rev, Ordering::SeqCst);
                           let mgr_pull = Arc::clone(&mgr);
                           let app_pull = app.clone();
+                          let pulled_ref = Arc::clone(&last_pulled_snap_rev);
+                          let pulling_ref = Arc::clone(&pulling_snap_rev);
                           tauri::async_runtime::spawn(async move {
-                            mgr_pull.run_cloud_auto_pull(&app_pull, false).await;
+                            let ok = mgr_pull.run_cloud_auto_pull(&app_pull, false).await;
+                            if ok {
+                              pulled_ref.fetch_max(snap_rev, Ordering::SeqCst);
+                            }
+                            let _ = pulling_ref.compare_exchange(
+                              snap_rev,
+                              0,
+                              Ordering::SeqCst,
+                              Ordering::SeqCst,
+                            );
                           });
                         }
                       }
@@ -921,12 +961,18 @@ impl SelfHostedRealtimeRuntime {
           st.connected = false;
           st.connecting = true;
         });
-        mgr.emit_current_snapshot(&app).await;
+        emit_if_changed(&rt, &mgr, &app, &mut last_emitted).await;
+        let session_dur = connected_at.elapsed();
+        if session_dur >= Duration::from_secs(30) {
+          backoff_secs = 2;
+        }
         tokio::select! {
           _ = stop_rx.changed() => break,
           _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
         }
-        backoff_secs = (backoff_secs * 2).min(30);
+        if session_dur < Duration::from_secs(30) {
+          backoff_secs = (backoff_secs * 2).min(60);
+        }
       }
     });
   }

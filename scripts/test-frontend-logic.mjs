@@ -16,7 +16,6 @@ import {
   resolveDefaultLanguage,
   shouldBlurRefocusOnInputTap,
   shouldDeferBackgroundRenderForInput,
-  shouldRecordInputTapForFocusRestore,
   shouldReleaseInputFocusOnKeyboardClose,
   shouldDeferRenderForInput,
   shouldIncrementUnreadForNotification,
@@ -206,33 +205,56 @@ check("记录损坏（非法值）回退默认不卡", () => {
   assert.equal(resolveUsesNativeDirectStage(muse({ directModePref: "garbage" }), true, true), true);
 });
 
-check("iOS 键盘收起+没点输入框 -> 不恢复焦点（成员回复不弹键盘）", () => {
-  assert.equal(mayRestoreInputFocus({ platform: "ios", keyboardOpen: false, msSinceInputTap: null }), false);
-  assert.equal(mayRestoreInputFocus({ platform: "ios", keyboardOpen: false, msSinceInputTap: 3000 }), false);
+check("iOS 渲染永不自动恢复焦点：全三态/点按窗口/键盘开着一律 false（键盘只认手动点）", () => {
+  for (const keyboardState of ["open", "unknown", "closed", undefined]) {
+    for (const msSinceInputTap of [null, 0, 100, 999, 3000]) {
+      for (const keyboardOpen of [true, false]) {
+        assert.equal(
+          mayRestoreInputFocus({ platform: "ios", keyboardOpen, msSinceInputTap, keyboardState }),
+          false
+        );
+      }
+    }
+  }
 });
-check("iOS 键盘开着 -> 恢复焦点（输入中不丢）", () => {
-  assert.equal(mayRestoreInputFocus({ platform: "ios", keyboardOpen: true, msSinceInputTap: null }), true);
-});
-check("iOS 刚亲手点输入框 -> 恢复焦点（重建丢焦点瞬间）", () => {
-  assert.equal(mayRestoreInputFocus({ platform: "ios", keyboardOpen: false, msSinceInputTap: 100 }), true);
-});
-check("非 iOS 保持原行为", () => {
+check("非 iOS 保持原行为（桌面/Android 渲染恢复焦点）", () => {
   assert.equal(mayRestoreInputFocus({ platform: "macos", keyboardOpen: false, msSinceInputTap: null }), true);
+  assert.equal(mayRestoreInputFocus({ platform: "android", keyboardOpen: false, msSinceInputTap: null }), true);
+  assert.equal(mayRestoreInputFocus({ platform: "windows", keyboardOpen: false, msSinceInputTap: null }), true);
 });
-check("iOS 三态 closed+刚点过 -> 不恢复（收键盘后群回复渲染不弹回）", () => {
-  assert.equal(mayRestoreInputFocus({ platform: "ios", keyboardOpen: false, msSinceInputTap: 100, keyboardState: "closed" }), false);
-  assert.equal(mayRestoreInputFocus({ platform: "ios", keyboardOpen: true, msSinceInputTap: 100, keyboardState: "closed" }), false);
+// 回归（0.3.11c 真机：多成员同时回复键盘残留弹一次立马收回）：
+// 模拟同时回复的渲染序列——发送后收键盘动画中（open 粘性）、
+// 流式快照、汇总快照、flush 全量渲染、force 导航渲染，每一步
+// 断言不调用 focus 恢复。旧门控在 open/unknown+点按窗口会 true。
+check("同时回复渲染序列：iOS 任一阶段都不恢复焦点", () => {
+  const sequence = [
+    { keyboardState: "open", msSinceInputTap: 100 },    // 刚点发送、键盘收起动画中
+    { keyboardState: "unknown", msSinceInputTap: 300 }, // 成员1流式快照
+    { keyboardState: "unknown", msSinceInputTap: 800 }, // 成员2同时回复
+    { keyboardState: "closed", msSinceInputTap: null }, // vv 恢复确认收起
+    { keyboardState: "open", msSinceInputTap: null },   // 状态误判 open（基准污染）
+    { keyboardState: "unknown", msSinceInputTap: 0 },   // 汇总/补充气泡快照
+  ];
+  let focusCalls = 0;
+  for (const step of sequence) {
+    if (mayRestoreInputFocus({ platform: "ios", keyboardOpen: step.keyboardState === "open", ...step })) {
+      focusCalls += 1;
+    }
+  }
+  assert.equal(focusCalls, 0);
 });
-check("iOS 三态 open/unknown -> open 恢复、unknown 认点按窗口", () => {
-  assert.equal(mayRestoreInputFocus({ platform: "ios", keyboardOpen: false, msSinceInputTap: null, keyboardState: "open" }), true);
-  assert.equal(mayRestoreInputFocus({ platform: "ios", keyboardOpen: false, msSinceInputTap: 100, keyboardState: "unknown" }), true);
-  assert.equal(mayRestoreInputFocus({ platform: "ios", keyboardOpen: false, msSinceInputTap: null, keyboardState: "unknown" }), false);
-});
-check("键盘已开点输入框不记录点按（移光标不是要键盘）", () => {
-  assert.equal(shouldRecordInputTapForFocusRestore({ platform: "ios", keyboardState: "open" }), false);
-  assert.equal(shouldRecordInputTapForFocusRestore({ platform: "ios", keyboardState: "closed" }), true);
-  assert.equal(shouldRecordInputTapForFocusRestore({ platform: "ios", keyboardState: "unknown" }), true);
-  assert.equal(shouldRecordInputTapForFocusRestore({ platform: "macos", keyboardState: "open" }), true);
+check("源码守卫：点按窗口已删、后端群派活 refocus 仅桌面（iOS 不程序化 set_focus）", () => {
+  const main = readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
+  assert.doesNotMatch(main, /lastInputTapAt/);
+  assert.doesNotMatch(main, /shouldRecordInputTapForFocusRestore/);
+  const rust = readFileSync(
+    new URL("../src-tauri/src/session_manager/group_execution.rs", import.meta.url),
+    "utf8"
+  );
+  const idx = rust.indexOf("should_refocus_manager");
+  assert.ok(idx > 0);
+  // set_focus 必须被 #[cfg(desktop)] 块包住：其前 600 字符内有 cfg(desktop)
+  assert.match(rust.slice(Math.max(0, idx - 600), idx), /#\[cfg\(desktop\)\]/);
 });
 
 check("iOS 点已聚焦但键盘收起的输入框 -> blur+refocus 拉键盘", () => {
@@ -318,8 +340,8 @@ check("没在输入（未聚焦）后台渲染不延后且不弹键盘", () => {
     composing: false, focusedPreservedInput: false,
   }), false);
   // 反转默认：键盘未确认收起（unknown）+仍聚焦 -> 延后；只有
-  // vv 恢复确认 closed 才 flush（见三态测试）。点按戳已清，
-  // mayRestore=false -> flush 时不 refocus，键盘不被弹起。
+  // vv 恢复确认 closed 才 flush（见三态测试）。iOS mayRestore
+  // 恒 false -> flush 时不 refocus，键盘不被弹起。
   assert.equal(shouldDeferBackgroundRenderForInput({
     background: true, platform: "ios", keyboardOpen: false,
     composing: false, focusedPreservedInput: true,
@@ -340,7 +362,7 @@ check("main.ts 接线：后台渲染延后、组字期先局部更新、收键�
   assert.match(main, /cancelDeferredRenderFlush\(\);/);
   assert.match(main, /shouldDeferRenderForInput\(\{/);
   assert.doesNotMatch(main, /focusedPreservedInput/);
-  assert.match(main, /lastInputTapAt\.clear\(\)/);
+  assert.doesNotMatch(main, /lastInputTapAt/);
   // 快照处理：群消息局部更新必须排在组字延后之前（组字期消息照常
   // 局部刷新、不重建 textarea）；旧顺序正是打断输入的根因链。
   const partialIdx = main.indexOf('document.activeElement?.id === "group-chat-input"');
@@ -617,6 +639,18 @@ check("语音输入：iOS 走原生双权限+用途说明齐全+拒绝引导设�
   assert.match(main, /snapshot\?\.platform === "ios"[\s\S]{0,120}startNativeVoiceInput/);
   assert.match(main, /"start_voice_input"/);
   assert.match(main, /"open_app_settings"/);
+});
+
+check("群聊派活并行发送：移动端网页成员每人一个许可，不独占信号量", () => {
+  const rust = readFileSync(
+    new URL("../src-tauri/src/session_manager/group_execution.rs", import.meta.url),
+    "utf8"
+  );
+  // 独占全部许可 = 串行派活，回归禁止
+  assert.doesNotMatch(rust, /acquire_many_owned/);
+  const mobile = rust.slice(rust.indexOf("execute_mobile_webview_member_turn("));
+  assert.match(rust, /group_worker_semaphore\)\s*\n\s*\.acquire_owned\(\)/);
+  assert.ok(mobile.length > 0);
 });
 
 console.log(`\n${passed} passed`);

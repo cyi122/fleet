@@ -5,9 +5,11 @@ import android.app.Activity
 import android.content.MutableContextWrapper
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.ViewGroup
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
@@ -21,8 +23,10 @@ import androidx.webkit.WebViewFeature
  * (ChatGPT/Qwen/...). Same MULTI_PROFILE profile as the foreground
  * session, attached to the activity window at an offscreen position so
  * timers/rAF/SSE keep running while the app is foregrounded, but never
- * visible or touchable. Rust serializes turns; backgrounding still
- * suspends rendering, same limit as foreground web members.
+ * visible or touchable. Per-account views, so group dispatch sends to
+ * members in parallel (Rust caps concurrency; same account stays
+ * serialized); backgrounding still suspends rendering, same limit as
+ * foreground web members.
  */
 internal object HiddenAccountSessions {
     private val views = linkedMapOf<String, WebView>()
@@ -65,10 +69,15 @@ internal object HiddenAccountSessions {
         }
 
         val wv = WebView(MutableContextWrapper(activity.applicationContext))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching {
+                wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+            }
+        }
         try {
             WebViewCompat.setProfile(wv, uuid)
             if (WebViewCompat.getProfile(wv).name != uuid) {
-                wv.destroy()
+                runCatching { wv.destroy() }
                 completion(
                     AccountSessionLanguage.text(
                         "Android WebView Profile 核对不匹配，已阻止加载",
@@ -78,11 +87,11 @@ internal object HiddenAccountSessions {
                 return
             }
         } catch (t: Throwable) {
-            wv.destroy()
+            runCatching { wv.destroy() }
             completion(t.message ?: "hidden session profile error")
             return
         }
-        (wv.context as MutableContextWrapper).baseContext = activity
+        (wv.context as? MutableContextWrapper)?.baseContext = activity
         wv.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
@@ -104,7 +113,7 @@ internal object HiddenAccountSessions {
                 if (!initScript.isNullOrBlank() &&
                     !WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
                 ) {
-                    view.evaluateJavascript(initScript, null)
+                    runCatching { view.evaluateJavascript(initScript, null) }
                 }
             }
 
@@ -118,6 +127,23 @@ internal object HiddenAccountSessions {
                 error: WebResourceError,
             ) {
                 if (request.isForMainFrame) finishLoad(uuid, null)
+            }
+
+            override fun onRenderProcessGone(
+                view: WebView,
+                detail: RenderProcessGoneDetail,
+            ): Boolean {
+                if (views[uuid] === view) views.remove(uuid)
+                finishLoad(
+                    uuid,
+                    AccountSessionLanguage.text(
+                        "隐藏会话页面已被系统回收，请重新打开",
+                        "Hidden session page was reclaimed by the system. Please reopen.",
+                    ),
+                )
+                runCatching { (view.parent as? ViewGroup)?.removeView(view) }
+                runCatching { view.destroy() }
+                return true
             }
         }
         wv.isFocusable = false
@@ -142,9 +168,9 @@ internal object HiddenAccountSessions {
             uuid,
             AccountSessionLanguage.text("隐藏会话已关闭", "Hidden session closed"),
         )
-        wv.stopLoading()
-        (wv.parent as? ViewGroup)?.removeView(wv)
-        wv.destroy()
+        runCatching { wv.stopLoading() }
+        runCatching { (wv.parent as? ViewGroup)?.removeView(wv) }
+        runCatching { wv.destroy() }
     }
 
     private fun scheduleWatchdog(uuid: String) {

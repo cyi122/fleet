@@ -207,6 +207,7 @@ struct WarmDesktopEntry {
   watcher_running: bool,
   probe_notify: Arc<tokio::sync::Notify>,
   last_used_ms: u64,
+  proxy_timeout_deadline_ms: u64,
   alive_flag: Arc<AtomicBool>,
 }
 
@@ -687,6 +688,11 @@ fn is_dangerous_protocol_approval(approval: &DirectApprovalRequest) -> bool {
     "card_fill",
     "credit card",
     "credential",
+    "credential_selection_required",
+    "vault_preapproval",
+    "stripe_link_checkout_approval",
+    "payment_checkout",
+    "fill_envelope",
     "oauth_revoke",
     "account_delete",
     "rm -rf",
@@ -1232,9 +1238,23 @@ impl SessionManager {
     let mgr = Arc::clone(self);
     tauri::async_runtime::spawn(async move {
       let mut triggered_waiting: HashSet<(String, String)> = HashSet::new();
+      // 空闲退避：连续无事轮次计数 + 上轮热目标集签名（目标集
+      // 变化重置退避，新进目标的待批准不被旧长间隔拖住）。
+      let mut idle_empty_polls: u32 = 0;
+      let mut last_target_sig: Vec<AccountKey> = Vec::new();
+      // 冷扫：上次冷扫时刻 + 冷账号失败退避（次数, 下次可扫时刻）
+      // + 游标轮转起点（每批 ≤6，避免账号多时永远扫前几个）。
+      let mut last_cold_muse_sweep: Option<std::time::Instant> = None;
+      let mut cold_backoff: HashMap<AccountKey, (u32, std::time::Instant)> = HashMap::new();
+      let mut cold_cursor: usize = 0;
       loop {
         if !mgr.auto_approve.load(Ordering::SeqCst) {
           triggered_waiting.clear();
+          idle_empty_polls = 0;
+          last_target_sig.clear();
+          last_cold_muse_sweep = None;
+          cold_backoff.clear();
+          cold_cursor = 0;
           tokio::time::sleep(std::time::Duration::from_secs(4)).await;
           continue;
         }
@@ -1242,7 +1262,14 @@ impl SessionManager {
           triggered_waiting.clear();
         }
         let now = now_ms();
-        let (targets, pending_group_approvals, pending_direct_approvals) = {
+        let (
+          targets,
+          cold_targets_set,
+          pending_group_approvals,
+          pending_direct_approvals,
+          target_sig,
+          has_hot_activity,
+        ) = {
           let locked = mgr.inner.lock().await;
           let mut seen = HashSet::new();
           let mut out: Vec<(AccountKey, Option<Url>)> = Vec::new();
@@ -1278,7 +1305,15 @@ impl SessionManager {
             #[cfg(desktop)]
             let webview_open = true;
             if webview_open {
-              push_muse_target(&slot.account_key, true);
+              // 活跃账号不再要求有 webview：协议轮询只需 Cookie，
+              // 轻量/未开页的活跃账号同样可能有待批准。
+              push_muse_target(&slot.account_key, false);
+            }
+          }
+          #[cfg(desktop)]
+          for (k, entry) in &locked.warm_pool {
+            if entry.alive_flag.load(Ordering::SeqCst) {
+              push_muse_target(k, false);
             }
           }
           #[cfg(desktop)]
@@ -1338,8 +1373,103 @@ impl SessionManager {
               }
             }
           }
-          (out, group_ap, direct_ap)
+          drop(push_muse_target);
+          // 热目标集签名（冷扫目标加入前计算，冷扫轮转不触发
+          // 空闲退避重置）。
+          let mut target_sig: Vec<AccountKey> = out.iter().map(|(k, _)| k.clone()).collect();
+          target_sig.sort_by(|a, b| {
+            a.provider_id
+              .as_str()
+              .cmp(b.provider_id.as_str())
+              .then_with(|| a.uuid.cmp(&b.uuid))
+          });
+          // 冷扫：热集之外的已认证 Muse 账号也定期扫一遍
+          // （账号在别处产生了待批准、本地无活动时靠它兜底）。
+          // 间隔 60s；桌面失焦/移动端 180s。每批 ≤6 游标轮转，
+          // 冷失败账号按 60/180/600/1800s 退避跳过。
+          let mut cold_targets_set: HashSet<AccountKey> = HashSet::new();
+          let cold_interval =
+            if cfg!(mobile) || (cfg!(desktop) && !mgr.main_window_focused.load(Ordering::SeqCst)) {
+              std::time::Duration::from_secs(180)
+            } else {
+              std::time::Duration::from_secs(60)
+            };
+          let cold_due = last_cold_muse_sweep
+            .map(|ts| ts.elapsed() >= cold_interval)
+            .unwrap_or(true);
+          if cold_due {
+            last_cold_muse_sweep = Some(std::time::Instant::now());
+            let now_inst = std::time::Instant::now();
+            let mut eligible_cold: Vec<(AccountKey, Option<Url>)> = Vec::new();
+            for acc in &locked.store.accounts {
+              if acc.provider_id.is_muse() && acc.auth_state == AuthState::Authenticated {
+                let k = AccountKey {
+                  provider_id: acc.provider_id.clone(),
+                  uuid: acc.uuid.clone(),
+                };
+                if seen.contains(&k) {
+                  continue;
+                }
+                if cold_backoff
+                  .get(&k)
+                  .is_some_and(|(_, retry_at)| *retry_at > now_inst)
+                {
+                  continue;
+                }
+                if let Ok(proxy) = Self::resolve_account_effective_proxy(&locked.store, acc) {
+                  eligible_cold.push((k, proxy));
+                }
+              }
+            }
+            const MAX_COLD_SWEEP_BATCH: usize = 6;
+            let total_cold = eligible_cold.len();
+            if total_cold > 0 {
+              let start = cold_cursor % total_cold;
+              let take_n = total_cold.min(MAX_COLD_SWEEP_BATCH);
+              for i in 0..take_n {
+                let (k, proxy) = eligible_cold[(start + i) % total_cold].clone();
+                if seen.insert(k.clone()) {
+                  cold_targets_set.insert(k.clone());
+                  out.push((k, proxy));
+                }
+              }
+              cold_cursor = (start + take_n) % total_cold;
+            }
+          }
+          // 热活动：有待批准、近 2 分钟 Muse 活动、协议直聊在途
+          // （in_flight_protocol_muse）、桌面群成员在途——任一成立
+          // 都保持 3s 快轮询，不进空闲退避。
+          #[cfg(desktop)]
+          let has_in_flight_group_muse = locked
+            .in_flight_group_members
+            .keys()
+            .any(|k| k.provider_id.is_muse());
+          #[cfg(not(desktop))]
+          let has_in_flight_group_muse = false;
+          let has_hot_activity = !group_ap.is_empty()
+            || !direct_ap.is_empty()
+            || locked
+              .in_flight_protocol_muse
+              .keys()
+              .any(|k| k.provider_id.is_muse())
+            || locked
+              .recent_muse_activity_ms
+              .values()
+              .any(|ts| now.saturating_sub(*ts) <= 120_000)
+            || has_in_flight_group_muse;
+          (
+            out,
+            cold_targets_set,
+            group_ap,
+            direct_ap,
+            target_sig,
+            has_hot_activity,
+          )
         };
+        if target_sig != last_target_sig {
+          idle_empty_polls = 0;
+          last_target_sig = target_sig;
+        }
 
         for (gid, mid, decision) in pending_group_approvals {
           let mgr_g = Arc::clone(&mgr);
@@ -1360,26 +1490,134 @@ impl SessionManager {
           });
         }
 
-        if targets.is_empty() {
-          tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-          continue;
-        }
+        // Cookie 先串行预读（60s 缓存；发送路径仍直读，见
+        // direct_chat），只并行 poll 本身——Cookie 读取涉及
+        // webview/原生导出，并行读易互相干扰。空 Cookie 记失败
+        // （冷账号据此退避，热账号下轮再试）。
+        let mut poll_jobs: Vec<(AccountKey, Option<Url>, String, bool)> = Vec::new();
+        // (key, is_cold, resolved, has_more, failed)
+        let mut poll_results: Vec<(AccountKey, bool, usize, bool, bool)> = Vec::new();
         for (key, proxy_url) in targets {
+          let is_cold = cold_targets_set.contains(&key);
           let cookie_header = mgr
-            .read_protocol_cookie_header_for_key(&app, &key)
+            .read_protocol_cookie_header_cached_for_key(&app, &key, 60_000)
             .await
             .unwrap_or_default();
           if cookie_header.trim().is_empty() {
+            poll_results.push((key, is_cold, 0, false, true));
             continue;
           }
-          let _ = crate::protocol_muse::poll_and_decide_pending_approvals(
-            proxy_url.as_ref(),
-            &cookie_header,
-            pick_muse_auto_approve_decision,
-          )
-          .await;
+          poll_jobs.push((key, proxy_url, cookie_header, is_cold));
         }
-        tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+        // 并行 poll：信号量限 4 账号并发；热目标超时 38s
+        // （整轮 deadline 28s + 连接余量），冷目标 15s。
+        let sem = Arc::new(tokio::sync::Semaphore::new(4));
+        let mut handles = Vec::with_capacity(poll_jobs.len());
+        for (key, proxy_url, cookie_header, is_cold) in poll_jobs {
+          let Ok(permit) = sem.clone().acquire_owned().await else {
+            break;
+          };
+          let timeout_secs = if is_cold { 15 } else { 38 };
+          let mgr_item = Arc::clone(&mgr);
+          handles.push(tauri::async_runtime::spawn(async move {
+            let _permit = permit;
+            match tokio::time::timeout(
+              std::time::Duration::from_secs(timeout_secs),
+              crate::protocol_muse::poll_and_decide_pending_approvals(
+                proxy_url.as_ref(),
+                &cookie_header,
+                pick_muse_auto_approve_decision,
+              ),
+            )
+            .await
+            {
+              Ok(Ok((count, has_more))) => (key, is_cold, count, has_more, false),
+              Ok(Err(_)) => {
+                // 轮询出错多半 Cookie 已轮换/失效，invalidate
+                // 后下轮直读。
+                mgr_item.invalidate_windows_protocol_cookie_cache(&base_account_key(&key));
+                (key, is_cold, 0usize, false, true)
+              }
+              Err(_) => (key, is_cold, 0usize, false, true),
+            }
+          }));
+        }
+        for handle in handles {
+          if let Ok(result) = handle.await {
+            poll_results.push(result);
+          }
+        }
+        let mut any_resolved = false;
+        let mut any_has_more = false;
+        let mut active_approval_keys: Vec<AccountKey> = Vec::new();
+        for (key, is_cold, count, has_more, failed) in poll_results {
+          let base_k = base_account_key(&key);
+          if failed {
+            if is_cold {
+              let next_fails = cold_backoff
+                .get(&base_k)
+                .map(|(f, _)| f.saturating_add(1))
+                .unwrap_or(1);
+              let backoff_secs = match next_fails {
+                1 => 60,
+                2 => 180,
+                3 => 600,
+                _ => 1800,
+              };
+              cold_backoff.insert(
+                base_k,
+                (
+                  next_fails,
+                  std::time::Instant::now() + std::time::Duration::from_secs(backoff_secs),
+                ),
+              );
+            }
+          } else {
+            cold_backoff.remove(&base_k);
+            if count > 0 || has_more {
+              if count > 0 {
+                any_resolved = true;
+              }
+              if has_more {
+                any_has_more = true;
+              }
+              active_approval_keys.push(base_k);
+            }
+          }
+        }
+        // 有解决/还有更多 → 刷新 recent 活动，该账号保热 5min
+        // （recent_muse_activity_ms 的热集窗口），续扫不掉出热集。
+        if !active_approval_keys.is_empty() {
+          let ts = now_ms();
+          let mut locked = mgr.inner.lock().await;
+          for k in active_approval_keys {
+            locked.recent_muse_activity_ms.insert(k, ts);
+          }
+          locked
+            .recent_muse_activity_ms
+            .retain(|_, t| ts.saturating_sub(*t) <= 300_000);
+        }
+        if any_has_more {
+          idle_empty_polls = 0;
+          tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        } else if any_resolved || has_hot_activity {
+          idle_empty_polls = 0;
+          tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        } else {
+          // 空闲退避 5/10/15s；桌面主窗失焦直接 30s（用户不在看，
+          // 待批准晚半分钟处理无感，省空转轮询与 Cookie 读取）。
+          idle_empty_polls = idle_empty_polls.saturating_add(1);
+          if cfg!(desktop) && !mgr.main_window_focused.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+          } else {
+            let delay_secs = match idle_empty_polls {
+              1 => 5,
+              2 => 10,
+              _ => 15,
+            };
+            tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
+          }
+        }
       }
     });
   }
@@ -2578,7 +2816,9 @@ impl SessionManager {
     let mgr_sh_dirty = Arc::clone(self);
     let app_sh_dirty = app.clone();
     tauri::async_runtime::spawn(async move {
-      let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(3));
+      let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(5));
+      // 睡眠/挂起后错过的 tick 不连发补跑，顺延到下一周期。
+      interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
       interval.tick().await;
       loop {
         interval.tick().await;
@@ -3262,6 +3502,11 @@ impl SessionManager {
           if locked.modal_active {
             if let Some(mgr_wv) = app.get_webview("manager") {
               platform::raise_desktop_webview_to_front(&mgr_wv);
+              // Windows 走三重守卫 MoveFocus 防 modal 开关时焦点
+              // 抖动；macOS 保持原 set_focus。
+              #[cfg(windows)]
+              platform::focus_desktop_webview(&mgr_wv);
+              #[cfg(not(windows))]
               let _ = mgr_wv.set_focus();
             }
           }

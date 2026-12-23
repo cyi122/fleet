@@ -34,7 +34,6 @@ import {
   resolveDefaultLanguage,
   shouldBlurRefocusOnInputTap,
   shouldDeferRenderForInput,
-  shouldRecordInputTapForFocusRestore,
   shouldReleaseInputFocusOnKeyboardClose,
   shouldIncrementUnreadForNotification,
   unreadKeyForViewingTarget,
@@ -57,10 +56,8 @@ try {
   if (resolvedLanguage !== getLanguage()) setLanguage(resolvedLanguage);
 } catch {}
 
-// 用户亲手点按可编辑输入框的时刻（id -> 时间戳）。全量渲染恢复焦点
-// 只认这个，不认 userActivation（任意点按后数秒内都为 true，成员
-// 回复落进窗口会误弹键盘）。
-const lastInputTapAt = new Map<string, number>();
+// iOS 键盘只认手动点输入框：全量渲染永不自动恢复焦点
+// （focus-gate.mayRestoreInputFocus），不再记录点按窗口。
 // iOS 键盘三态（focus-gate.nextKeyboardState 驱动，syncIosViewport
 // 更新）：聚焦即可编辑视为开/未知延后一切渲染，只有 vv 恢复才
 // closed。声明提前到点按处理前：blur+refocus 与点按记录都以
@@ -97,14 +94,6 @@ document.addEventListener(
       return;
     }
     const platform = document.documentElement.dataset.platform ?? "";
-    // 键盘已开时点输入框只是移光标，不记录点按：否则用户随即
-    // 收键盘、群回复快照渲染落进点按窗口会 refocus 弹回键盘。
-    if (
-      el.id &&
-      shouldRecordInputTapForFocusRestore({ platform, keyboardState: iosKeyboardState })
-    ) {
-      lastInputTapAt.set(el.id, Date.now());
-    }
     const keyboardOpen =
       document.documentElement.classList.contains("ios-kb-open");
     if (
@@ -6658,6 +6647,12 @@ function bindChatMessageScrollTracking(): void {
   });
 
   document.querySelectorAll<HTMLImageElement>(".group-messages img.group-media-img").forEach((img) => {
+    // bound 守卫（上游 v0.9.9-11）：局部更新会反复对同一 DOM
+    // 节点调用本函数，无守卫时 load 监听层层叠加、每次加载
+    // 重复 reconcile 滚动。已绑定的节点直接跳过（水合后设 src
+    // 仍由先绑的监听接住 load）。
+    if (img.dataset.loadBound === "1") return;
+    img.dataset.loadBound = "1";
     const recordDimAndReconcile = () => {
       if (img.naturalWidth > 0 && img.naturalHeight > 0) {
         const size = computeMediaImgDisplaySize(img.naturalWidth, img.naturalHeight);
@@ -6679,6 +6674,9 @@ function bindChatMessageScrollTracking(): void {
   });
 
   document.querySelectorAll<HTMLVideoElement>(".group-messages video.group-media-video").forEach((video) => {
+    // metaBound 守卫：同 img loadBound，防 loadedmetadata 监听叠加。
+    if (video.dataset.metaBound === "1") return;
+    video.dataset.metaBound = "1";
     const onVideoMeta = () => reconcileChatScrollAfterMediaLoad(video);
     if (video.readyState >= 1) {
       onVideoMeta();
@@ -7084,6 +7082,16 @@ async function setModal(
       }
     }
   }
+  // 弹窗切换即重建 DOM，旧组字目标已不存在：重置 IME 标记与
+  // 延后渲染 pending（上游 v0.9.9-11）。compositionend 丢失时
+  // imeComposing 卡 true 会让后续一切非 force render 永久延后、
+  // 界面假死；弹窗是确定的重建点，在此清掉不误伤新组字
+  // （新组字的 compositionstart 在 render 之后才发生）。
+  imeComposing = false;
+  pendingRenderAfterComposition = false;
+  pendingBackgroundRender = false;
+  pendingFullRenderAfterBlur = false;
+  cancelDeferredRenderFlush();
   // force 只留用户手势当场弹窗；异步事件（open-direct-chat）传
   // forceRender:false，打字中延后到 flush，不重建 textarea。
   render({ force: opts?.forceRender !== false });
@@ -7102,7 +7110,12 @@ async function setModal(
   } else if (next.kind === "group-knowledge") {
     document.querySelector<HTMLTextAreaElement>("#modal-group-context-input")?.focus();
   } else if (next.kind === "settings") {
-    document.querySelector<HTMLInputElement>("#modal-shortcut-input")?.focus();
+    // Windows 不自动聚焦快捷键框（上游 v0.9.9-11）：打开设置即
+    // 聚焦会让后续按键被当作快捷键录入/与全局快捷键冲突，用户
+    // 点进框里再录。其它桌面平台保持原自动聚焦。
+    if (snapshot?.platform !== "windows") {
+      document.querySelector<HTMLInputElement>("#modal-shortcut-input")?.focus();
+    }
   } else if (next.kind === "remove" || next.kind === "delete-group") {
     document.querySelector<HTMLButtonElement>("#modal-confirm-btn")?.focus();
   }
@@ -14542,15 +14555,12 @@ function render(opts?: { background?: boolean; force?: boolean }): void {
       | HTMLInputElement
       | HTMLTextAreaElement
       | null;
-    // 不抢焦点：iOS 上用户下滑收起键盘后元素仍是 activeElement，后台
-    // 流式/状态渲染若 refocus 会把键盘重新弹起（成员回复自动拉起
-    // 输入法）。仅键盘确实开着（ios-kb-open）或用户刚亲手点了这个
-    // 输入框才恢复；userActivation 任意点按后数秒内都为 true，不能用。
-    const tapAt = lastInputTapAt.get(accountInputSelection.id);
+    // 不抢焦点：iOS 渲染永不自动恢复焦点，键盘只认手动点输入框
+    // （成员回复/流式/汇总期间一律不 refocus，见 focus-gate）。
     const mayRestoreFocus = mayRestoreInputFocus({
       platform: snapshot.platform,
       keyboardOpen: iosKeyboardState === "open",
-      msSinceInputTap: tapAt === undefined ? null : Date.now() - tapAt,
+      msSinceInputTap: null,
       keyboardState: iosKeyboardState,
     });
     if (mayRestoreFocus) input?.focus({ preventScroll: true });
@@ -17606,11 +17616,15 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     };
     await setModal(openingModal);
     if (!isMobilePlatform(state.platform)) {
+      // bridge/IM 状态只在 integrations tab 展示：异步返回时用户
+      // 可能已在其它 tab 输入，全量 render 会重建输入框打断编辑。
+      // 状态照常存入 modal，切到 integrations 时自然显示最新值；
+      // 仅当前就在 integrations tab 才 render（上游 v0.9.9-11）。
       invoke<BrowserBridgeStatus>("get_browser_bridge_status")
         .then((st) => {
           if (modal === openingModal && modal.kind === "settings") {
             modal.bridgeStatus = st;
-            render();
+            if (modal.tab === "integrations") render();
           }
         })
         .catch(() => {});
@@ -17618,7 +17632,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         .then((list) => {
           if (modal === openingModal && modal.kind === "settings") {
             modal.imStatuses = list;
-            render();
+            if (modal.tab === "integrations") render();
           }
         })
         .catch(() => {});
@@ -23975,6 +23989,58 @@ async function bootstrap(): Promise<void> {
   };
   document.addEventListener("compositionend", finishComposition, true);
   document.addEventListener("focusout", finishComposition, true);
+  // IME 自救（上游 v0.9.9-11）：compositionend 丢失（切窗/弹窗
+  // 重建/输入法异常）时 imeComposing 卡 true，后续 render 全被
+  // 延后。capture 阶段看 keydown：事件本身明确不在组字
+  // （!isComposing、keyCode 非 229、key 非 Process）即证明组字
+  // 已结束，调 finishComposition 清标记并 flush 延后渲染。
+  // 组字中的 keydown 三条件任一命中，不误清。
+  document.addEventListener(
+    "keydown",
+    (ev) => {
+      if (!imeComposing) return;
+      if (!ev.isComposing && ev.keyCode !== 229 && ev.key !== "Process") {
+        finishComposition();
+      }
+    },
+    true
+  );
+  // 桌面输入焦点救援（上游 v0.9.9-11）：多 webview 下 manager
+  // webview 可能丢原生焦点——点输入框有 pointerdown、DOM 也
+  // focus 了，但键盘输入进不来（document.hasFocus() 为 false）。
+  // 点可编辑元素时先 invoke 让 Rust 把原生焦点还给 manager
+  // webview，再 editable.focus。200ms 节流防连点重复 invoke；
+  // 移动端（isMobilePlatform，含 iOS）一律排除，绝不影响 iOS
+  // 键盘只认手动点按的既有结构；snapshot 未就绪时不猜平台、
+  // 直接跳过。document 已有焦点时原生焦点正常，不 invoke
+  // 免得抢焦点/闪烁。
+  let lastDesktopFocusRescueMs = 0;
+  document.addEventListener(
+    "pointerdown",
+    (ev) => {
+      if (ev.button !== 0) return;
+      if (!snapshot || isMobilePlatform(snapshot.platform)) return;
+      if (document.hasFocus()) return;
+      const target = ev.target as HTMLElement | null;
+      const editable = target?.closest<HTMLElement>(
+        "input, textarea, select, [contenteditable]"
+      );
+      if (!editable || !isEditableElement(editable)) return;
+      const now = Date.now();
+      if (now - lastDesktopFocusRescueMs < 200) return;
+      lastDesktopFocusRescueMs = now;
+      void invoke("focus_manager_webview")
+        .catch(() => {})
+        .then(() => {
+          // invoke 期间 DOM 可能已被 render 重建/用户已点走：
+          // 节点不在文档里就不聚焦，避免把焦点拽回旧节点。
+          if (editable.isConnected) {
+            editable.focus({ preventScroll: true });
+          }
+        });
+    },
+    true
+  );
   document.addEventListener(
     "focusout",
     () => {
@@ -24654,9 +24720,6 @@ async function bootstrap(): Promise<void> {
       });
       const keyboardVisible = iosKeyboardState === "open";
       if (keyboardVisible) {
-        // 键盘已开：点按时间戳使命完成，清掉以免收键盘后 flush
-        // 延后渲染时被「刚点过」误判 refocus 把键盘再弹起来。
-        lastInputTapAt.clear();
         document.documentElement.classList.add("ios-kb-open");
         document.documentElement.style.setProperty("--ios-vv-height", `${Math.round(vv.height)}px`);
         document.documentElement.style.setProperty(
@@ -24664,11 +24727,6 @@ async function bootstrap(): Promise<void> {
           `${Math.max(0, Math.round(vv.offsetTop))}px`
         );
       } else {
-        // 转入 closed = 用户已收键盘（或焦点已离开）：清点按记录，
-        // 之后群回复快照渲染不许凭点按窗口 refocus 把键盘弹回。
-        if (prevKeyboardState !== "closed" && iosKeyboardState === "closed") {
-          lastInputTapAt.clear();
-        }
         // Done/下滑收键盘后 textarea 仍是 first responder：成员
         // 回复渲染/布局变化会让 WKWebView 重新呈现键盘（47s
         // 自动弹、60s 一闪），iOS 为露出输入框滚走的页面偏移
@@ -25197,7 +25255,9 @@ async function saveImChannelFromSettings(
           .then((list) => {
             if (modal === cur && modal.kind === "settings" && JSON.stringify(list) !== JSON.stringify(cur.imStatuses ?? [])) {
               cur.imStatuses = list;
-              render();
+              // 同打开 settings 的异步返回：已切走 integrations 就不
+              // render，避免打断其它 tab 的输入。
+              if (modal.tab === "integrations") render();
             }
           })
           .catch(() => {});

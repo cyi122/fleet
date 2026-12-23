@@ -1557,15 +1557,12 @@ impl SessionManager {
   }
 
   pub(super) fn invalidate_windows_protocol_cookie_cache(&self, key: &AccountKey) {
-    #[cfg(windows)]
-    {
-      if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
-        cache.remove(key);
-      }
-    }
-    #[cfg(not(windows))]
-    {
-      let _ = key;
+    // 缓存字段全平台存在，且轮询带缓存读会在各平台回填，故
+    // invalidate 不再限 Windows；key 与 base_key 双删，调用方传
+    // 哪种形态都能清掉（缓存以 base_key 为主、直读以原 key 写入）。
+    if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
+      cache.remove(key);
+      cache.remove(&base_account_key(key));
     }
   }
 

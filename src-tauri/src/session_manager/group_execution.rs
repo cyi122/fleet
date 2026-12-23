@@ -1804,11 +1804,13 @@ break;
           {
             // Mobile web members (ChatGPT/Qwen/Grok/...): drive an
             // offscreen account WebView (same profile as single chat)
-            // with the same send/poll JS as desktop. Serialized: one
-            // hidden WebView turn at a time to bound memory.
+            // with the same send/poll JS as desktop. Parallel dispatch:
+            // one permit per member (same cap as desktop), hidden
+            // sessions are per-account so members send/poll at once;
+            // the same account stays serialized by member_guard above.
             let _ = fallback_stage_instruction;
             if let Ok(_permit) = Arc::clone(&self.group_worker_semaphore)
-              .acquire_many_owned(GROUP_MAX_CONCURRENT_WORKERS as u32)
+              .acquire_owned()
               .await
             {
               self
@@ -2676,6 +2678,14 @@ break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
       }
+      // 桌面专属：隐藏网页成员发送 JS 的 composer.focus() 会抢走
+      // 键盘焦点，派活后把焦点还给 manager，用户才能继续打字。
+      // iOS/Android 绝不程序化 set_focus：manager 的 textarea 仍
+      // DOM 聚焦时（收键盘动画中/状态未确认 closed）set_focus 会
+      // 让 WKWebView 重新呈现软键盘——成员同时回复时残留的那次
+      // 「弹出立马收回去」正是绕过前端全部焦点门控的这条路径。
+      // 移动端键盘只认用户亲手点输入框。
+      #[cfg(desktop)]
       {
         let should_refocus_manager = {
           let locked = self.inner.lock().await;
@@ -2683,6 +2693,11 @@ break;
         };
         if should_refocus_manager {
           if let Some(mgr_wv) = app.get_webview("manager") {
+            // Windows 裸 set_focus 会与隐藏成员 WebView 抢焦抖动，
+            // 走三重守卫 MoveFocus；macOS 保持原 set_focus。
+            #[cfg(windows)]
+            platform::focus_desktop_webview(&mgr_wv);
+            #[cfg(not(windows))]
             let _ = mgr_wv.set_focus();
           }
         }

@@ -6,12 +6,24 @@ import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.net.Uri
+import android.net.http.SslError
 import android.os.Build
+import android.os.Message
 import android.os.PersistableBundle
 import android.os.SystemClock
 import android.provider.Settings
+import android.view.KeyEvent
+import android.webkit.ClientCertRequest
+import android.webkit.HttpAuthHandler
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.SslErrorHandler
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
@@ -19,6 +31,7 @@ import androidx.browser.customtabs.CustomTabsClient
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.core.content.FileProvider
 import androidx.webkit.ProfileStore
+import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
@@ -229,36 +242,209 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
     @Volatile
     private var backCallbackInstalled: Boolean = false
 
+    // Wraps Tauri's own WebViewClient so a renderer-process death
+    // (Android 16 reclaims renderers aggressively) recreates the host
+    // activity instead of crashing the whole app. Every callback is
+    // forwarded to the delegate unchanged; only onRenderProcessGone
+    // is handled here. Recreate is circuit-broken (max 3 per 60s,
+    // process-wide) so a renderer that keeps dying cannot loop.
+    private class CrashSafeWebViewClient(
+        private val delegate: WebViewClient,
+        private val hostActivity: Activity,
+    ) : WebViewClient() {
+        override fun shouldInterceptRequest(
+            view: WebView,
+            request: WebResourceRequest,
+        ): WebResourceResponse? = delegate.shouldInterceptRequest(view, request)
+
+        @Suppress("DEPRECATION")
+        override fun shouldInterceptRequest(
+            view: WebView,
+            url: String,
+        ): WebResourceResponse? = delegate.shouldInterceptRequest(view, url)
+
+        override fun shouldOverrideUrlLoading(
+            view: WebView,
+            request: WebResourceRequest,
+        ): Boolean = delegate.shouldOverrideUrlLoading(view, request)
+
+        @Suppress("DEPRECATION")
+        override fun shouldOverrideUrlLoading(
+            view: WebView,
+            url: String,
+        ): Boolean = delegate.shouldOverrideUrlLoading(view, url)
+
+        override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+            delegate.onPageStarted(view, url, favicon)
+        }
+
+        override fun onPageFinished(view: WebView, url: String?) {
+            delegate.onPageFinished(view, url)
+        }
+
+        override fun onPageCommitVisible(view: WebView, url: String?) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                delegate.onPageCommitVisible(view, url)
+            }
+        }
+
+        override fun onLoadResource(view: WebView, url: String?) {
+            delegate.onLoadResource(view, url)
+        }
+
+        override fun onReceivedError(
+            view: WebView,
+            request: WebResourceRequest,
+            error: WebResourceError,
+        ) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                delegate.onReceivedError(view, request, error)
+            }
+        }
+
+        @Suppress("DEPRECATION")
+        override fun onReceivedError(
+            view: WebView,
+            errorCode: Int,
+            description: String?,
+            failingUrl: String?,
+        ) {
+            delegate.onReceivedError(view, errorCode, description, failingUrl)
+        }
+
+        override fun onReceivedHttpError(
+            view: WebView,
+            request: WebResourceRequest,
+            errorResponse: WebResourceResponse,
+        ) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                delegate.onReceivedHttpError(view, request, errorResponse)
+            }
+        }
+
+        override fun onReceivedSslError(
+            view: WebView,
+            handler: SslErrorHandler,
+            error: SslError,
+        ) {
+            delegate.onReceivedSslError(view, handler, error)
+        }
+
+        override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
+            delegate.doUpdateVisitedHistory(view, url, isReload)
+        }
+
+        override fun onFormResubmission(view: WebView, dontResend: Message, resend: Message) {
+            delegate.onFormResubmission(view, dontResend, resend)
+        }
+
+        override fun onReceivedHttpAuthRequest(
+            view: WebView,
+            handler: HttpAuthHandler,
+            host: String,
+            realm: String,
+        ) {
+            delegate.onReceivedHttpAuthRequest(view, handler, host, realm)
+        }
+
+        override fun onReceivedClientCertRequest(view: WebView, request: ClientCertRequest) {
+            delegate.onReceivedClientCertRequest(view, request)
+        }
+
+        override fun onScaleChanged(view: WebView, oldScale: Float, newScale: Float) {
+            delegate.onScaleChanged(view, oldScale, newScale)
+        }
+
+        override fun onUnhandledKeyEvent(view: WebView, event: KeyEvent) {
+            delegate.onUnhandledKeyEvent(view, event)
+        }
+
+        override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+            runCatching { RecentAccountPages.discardAll() }
+            if (!hostActivity.isFinishing && !hostActivity.isDestroyed) {
+                hostActivity.runOnUiThread {
+                    if (!hostActivity.isFinishing && !hostActivity.isDestroyed &&
+                        tryAcquireRecreate()
+                    ) {
+                        runCatching { hostActivity.recreate() }
+                    }
+                }
+            }
+            return true
+        }
+
+        companion object {
+            private const val RECREATE_WINDOW_MS = 60_000L
+            private const val RECREATE_MAX_IN_WINDOW = 3
+            private val recreateTimestamps = java.util.ArrayDeque<Long>()
+
+            @Synchronized
+            private fun tryAcquireRecreate(): Boolean {
+                val now = SystemClock.elapsedRealtime()
+                while (!recreateTimestamps.isEmpty() &&
+                    now - recreateTimestamps.peekFirst() >= RECREATE_WINDOW_MS
+                ) {
+                    recreateTimestamps.removeFirst()
+                }
+                if (recreateTimestamps.size >= RECREATE_MAX_IN_WINDOW) return false
+                recreateTimestamps.addLast(now)
+                return true
+            }
+        }
+    }
+
     override fun load(webView: WebView) {
         if (backCallbackInstalled) return
         val compActivity = activity as? ComponentActivity ?: return
         backCallbackInstalled = true
         activity.runOnUiThread {
-            compActivity.onBackPressedDispatcher.addCallback(
-                compActivity,
-                object : OnBackPressedCallback(true) {
-                    override fun handleOnBackPressed() {
-                        webView.evaluateJavascript(
-                            "(function(){ try { return typeof window.__maamHandleAndroidBack === 'function' ? Boolean(window.__maamHandleAndroidBack()) : false; } catch (_) { return false; } })()"
-                        ) { result ->
-                            if (result != "true") {
-                                val now = SystemClock.elapsedRealtime()
-                                if (lastBackPressMs > 0L && now - lastBackPressMs <= 2000L) {
-                                    lastBackPressMs = 0L
-                                    activity.moveTaskToBack(true)
-                                } else {
-                                    lastBackPressMs = now
-                                    Toast.makeText(
-                                        activity,
-                                        AccountSessionLanguage.text("再按一次返回退出应用", "Press back again to exit"),
-                                        Toast.LENGTH_SHORT
-                                    ).show()
+            if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                runCatching {
+                    webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                }
+            }
+            runCatching {
+                val existing = WebViewCompat.getWebViewClient(webView)
+                if (existing !is CrashSafeWebViewClient) {
+                    webView.webViewClient = CrashSafeWebViewClient(existing, activity)
+                }
+            }
+            runCatching {
+                compActivity.onBackPressedDispatcher.addCallback(
+                    compActivity,
+                    object : OnBackPressedCallback(true) {
+                        override fun handleOnBackPressed() {
+                            if (activity.isFinishing || activity.isDestroyed) return
+                            runCatching {
+                                webView.evaluateJavascript(
+                                    "(function(){ try { return typeof window.__maamHandleAndroidBack === 'function' ? Boolean(window.__maamHandleAndroidBack()) : false; } catch (_) { return false; } })()"
+                                ) { result ->
+                                    if (activity.isFinishing || activity.isDestroyed) {
+                                        return@evaluateJavascript
+                                    }
+                                    if (result != "true") {
+                                        val now = SystemClock.elapsedRealtime()
+                                        if (lastBackPressMs > 0L && now - lastBackPressMs <= 2000L) {
+                                            lastBackPressMs = 0L
+                                            runCatching { activity.moveTaskToBack(true) }
+                                        } else {
+                                            lastBackPressMs = now
+                                            runCatching {
+                                                Toast.makeText(
+                                                    activity,
+                                                    AccountSessionLanguage.text("再按一次返回退出应用", "Press back again to exit"),
+                                                    Toast.LENGTH_SHORT
+                                                ).show()
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
-                }
-            )
+                )
+            }
         }
     }
 
@@ -403,23 +589,33 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                 )
                 return@runOnUiThread
             }
-            wv.evaluateJavascript(args.script) { raw ->
-                // evaluateJavascript returns a JSON-encoded value; unwrap
-                // one level so Rust receives the script's string result.
-                val result = try {
-                    if (raw == null || raw == "null") {
+            val evalStarted = runCatching {
+                wv.evaluateJavascript(args.script) { raw ->
+                    // evaluateJavascript returns a JSON-encoded value; unwrap
+                    // one level so Rust receives the script's string result.
+                    val result = try {
+                        if (raw == null || raw == "null") {
+                            null
+                        } else {
+                            org.json.JSONTokener(raw).nextValue() as? String
+                        }
+                    } catch (t: Throwable) {
                         null
-                    } else {
-                        org.json.JSONTokener(raw).nextValue() as? String
                     }
-                } catch (t: Throwable) {
-                    null
+                    val ret = JSObject().apply {
+                        put("result", result)
+                        put("url", runCatching { wv.url }.getOrNull())
+                    }
+                    invoke.resolve(ret)
                 }
-                val ret = JSObject().apply {
-                    put("result", result)
-                    put("url", wv.url)
-                }
-                invoke.resolve(ret)
+            }.isSuccess
+            if (!evalStarted) {
+                invoke.reject(
+                    AccountSessionLanguage.text(
+                        "隐藏会话页面已被系统回收，请重新打开",
+                        "Hidden session page was reclaimed by the system. Please reopen.",
+                    ),
+                )
             }
         }
     }

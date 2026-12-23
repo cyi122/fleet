@@ -1499,8 +1499,9 @@ private final class HttpsOnlyRedirectDelegate: NSObject, URLSessionTaskDelegate 
 // sign-in. The view sits in the key window at an offscreen frame with
 // interaction disabled: it stays "visible" to WebKit (timers/rAF/SSE
 // keep running while the app is foregrounded) but is never seen.
-// Sequential use only (Rust serializes turns); app backgrounding still
-// suspends it, same limit as foreground web members.
+// Per-account views, so group dispatch sends to members in parallel
+// (Rust caps concurrency; same account stays serialized); app
+// backgrounding still suspends it, same limit as foreground members.
 final class HiddenAccountSessions: NSObject, WKNavigationDelegate {
   static let shared = HiddenAccountSessions()
   private var views: [String: WKWebView] = [:]

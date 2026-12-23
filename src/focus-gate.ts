@@ -3,36 +3,25 @@
 // （scripts/test-frontend-logic.mjs）。
 
 // 全量渲染后是否允许恢复输入框焦点。
-// iOS 上用户下滑收起键盘后元素仍是 activeElement，后台消息渲染若
-// refocus 会把键盘重新弹起（群成员回复自动拉起输入法 bug）。
-// 只允许两种情况恢复：键盘确实开着，或用户刚刚亲手点了这个输入框
-// （渲染重建 DOM 丢焦点的瞬间）。navigator.userActivation 不能用：
-// 任意点按后数秒内都为 true，成员回复恰好落在这个窗口就会误弹。
+// iOS 一律不恢复（2026-12-22 yi 批准的结构性关法）：键盘只认
+// 用户亲手点输入框（pointerdown 处理器），渲染/成员回复/流式/
+// 汇总全程不自动 refocus。此前三态+点按窗口门控修了多轮仍残留
+// 一次弹出：状态判定（vv 基准/动画时序）与真实键盘总有竞态
+// 窗口，open/unknown+点按窗口任一误判即弹。输入中不丢内容靠
+// 两条既有结构保证：聚焦时全量渲染延后、消息区局部更新不重建
+// textarea；force 渲染（手势导航/弹窗）重建后草稿由 groupDrafts
+// 等状态回填，用户点输入框再弹键盘。非 iOS（桌面/Android）
+// 无此软键盘问题，保持恢复。
 export function mayRestoreInputFocus(opts: {
   platform: string;
   keyboardOpen: boolean;
   msSinceInputTap: number | null;
   keyboardState?: KeyboardState;
 }): boolean {
-  if (opts.platform !== "ios") return true;
-  // 三态优先于布尔/点按窗口：closed 是 vv 确认用户已收键盘，
-  // 哪怕刚点过输入框（开着时点光标、随即下滑收起）也不许
-  // refocus 把键盘再弹起来——群回复快照渲染正是落在这个窗口。
-  // 点按窗口只在 unknown（键盘打开动画中）救重建丢焦点。
-  if (opts.keyboardState === "open") return true;
-  if (opts.keyboardState === "closed") return false;
-  if (opts.keyboardState === undefined && opts.keyboardOpen) return true;
-  return opts.msSinceInputTap !== null && opts.msSinceInputTap >= 0 && opts.msSinceInputTap < 1000;
-}
-
-// 是否记录这次点按供焦点恢复判定：键盘已开时点输入框只是移
-// 光标，不是「要键盘」的意图；记录下来会在用户随即收键盘后
-// 被 mayRestore 的点按窗口误用、回复到达时把键盘弹回来。
-export function shouldRecordInputTapForFocusRestore(opts: {
-  platform: string;
-  keyboardState: KeyboardState;
-}): boolean {
-  return opts.platform !== "ios" || opts.keyboardState !== "open";
+  void opts.keyboardOpen;
+  void opts.msSinceInputTap;
+  void opts.keyboardState;
+  return opts.platform !== "ios";
 }
 
 // 用户亲手点输入框时是否需要 blur+refocus 才能把键盘拉起来。

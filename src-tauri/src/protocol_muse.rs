@@ -1770,7 +1770,10 @@ fn build_muse_approval_request(item: &Value, approval_id: String) -> DirectAppro
         .get("server_presentation")
         .and_then(|sp| sp.get("decision_options"))
         .and_then(|v| v.as_array())
-    });
+    })
+    .or_else(|| item.get("allowed_decisions").and_then(|v| v.as_array()))
+    .or_else(|| item.get("available_decisions").and_then(|v| v.as_array()))
+    .or_else(|| item.get("actions").and_then(|v| v.as_array()));
   if let Some(arr) = raw_opts {
     for opt in arr {
       if resolved_scope.is_none() {
@@ -1835,10 +1838,43 @@ fn build_muse_approval_request(item: &Value, approval_id: String) -> DirectAppro
     .or_else(|| item.get("expected_message_revision"))
     .and_then(|v| v.as_i64());
 
-  let hint_parts: Vec<&str> = ["approval_type", "tool_name", "action_type"]
+  let mut hint_parts: Vec<String> = ["approval_type", "tool_name", "action_type"]
     .into_iter()
-    .filter_map(|k| item.get(k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()))
+    .filter_map(|k| {
+      item
+        .get(k)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+    })
     .collect();
+  if item
+    .get("credential_selection_required")
+    .or_else(|| item.get("credentialSelectionRequired"))
+    .and_then(|v| v.as_bool())
+    == Some(true)
+  {
+    hint_parts.push("credential_selection_required".to_string());
+  }
+  if item
+    .get("requires_vault_preapproval")
+    .or_else(|| item.get("vault_preapproval"))
+    .and_then(|v| v.as_bool())
+    == Some(true)
+    || item.get("vault_preapproval").is_some_and(|v| v.is_object())
+  {
+    hint_parts.push("vault_preapproval".to_string());
+  }
+  if let Some(conn_slug) = item
+    .get("connector_slug")
+    .or_else(|| item.get("connector"))
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+  {
+    hint_parts.push(conn_slug.to_string());
+  }
   let display_hint = if hint_parts.is_empty() {
     None
   } else {
@@ -2219,8 +2255,11 @@ async fn connect_muse_noise(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
 ) -> ProtocolOutcome<MuseNoiseConn> {
-  let mut connected_ws = None;
   let mut last_ws_err = None;
+  // 整个握手（WS 连接 + Noise Msg1/2/3）纳入 3 次 attempt：
+  // 任一步传输失败都换新 keypair/request_id 重连，attempt>0
+  // 刷新 creds 并切默认网关。密钥生成/Msg1 构造/confidential
+  // 是确定性失败，不重试直接回。
   for attempt in 0..3 {
     if attempt > 0 {
       tokio::time::sleep(Duration::from_millis(800)).await;
@@ -2262,87 +2301,135 @@ async fn connect_muse_noise(
       }
     };
 
-    match tokio::time::timeout(
+    let mut ws = match tokio::time::timeout(
       Duration::from_secs(12),
       tokio_tungstenite::client_async_tls(ws_url.as_str(), tcp_stream),
     )
     .await
     {
-      Ok(Ok((ws, _))) => {
-        connected_ws = Some(ws);
-        break;
-      }
+      Ok(Ok((ws, _))) => ws,
       Ok(Err(e)) => {
         last_ws_err = Some(format!("Muse Noise WS 连接失败: {e}"));
+        continue;
       }
       Err(_) => {
         last_ws_err = Some("Muse Noise WS 连接超时".to_string());
+        continue;
       }
+    };
+
+    let builder = snow::Builder::new(NOISE_PATTERN.parse().unwrap());
+    let keypair = match builder.generate_keypair() {
+      Ok(kp) => kp,
+      Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise 密钥生成失败: {e}")),
+    };
+    let mut hs = match builder.local_private_key(&keypair.private).build_initiator() {
+      Ok(h) => h,
+      Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise 初始化失败: {e}")),
+    };
+
+    let mut buf = vec![0u8; 65535];
+    let len1 = match hs.write_message(&[], &mut buf) {
+      Ok(n) => n,
+      Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise Msg1 失败: {e}")),
+    };
+    if ws.send(Message::Binary(buf[..len1].to_vec().into())).await.is_err() {
+      last_ws_err = Some("Muse Noise Msg1 发送失败".to_string());
+      continue;
     }
+
+    // Msg2：15s 总 deadline 内循环收帧——Ping 回 Pong，
+    // Pong/其他帧跳过，Close/错误/流结束判失败重试。
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let msg2 = loop {
+      let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+      if remaining.is_zero() {
+        last_ws_err = Some("Muse Noise Msg2 读取超时".to_string());
+        break None;
+      }
+      match tokio::time::timeout(remaining, ws.next()).await {
+        Ok(Some(Ok(Message::Binary(b)))) => break Some(b),
+        Ok(Some(Ok(Message::Ping(p)))) => {
+          if ws.send(Message::Pong(p)).await.is_err() {
+            last_ws_err = Some("Muse Noise Msg2 Ping 回复失败".to_string());
+            break None;
+          }
+        }
+        Ok(Some(Ok(Message::Pong(_)))) => continue,
+        Ok(Some(Ok(Message::Close(_)))) => {
+          last_ws_err = Some("Muse Noise Msg2 读取失败（连接已关闭）".to_string());
+          break None;
+        }
+        Ok(Some(Ok(_))) => continue,
+        Ok(Some(Err(e))) => {
+          last_ws_err = Some(format!("Muse Noise Msg2 读取失败: {e}"));
+          break None;
+        }
+        Ok(None) => {
+          last_ws_err = Some("Muse Noise Msg2 读取失败（流结束）".to_string());
+          break None;
+        }
+        Err(_) => {
+          last_ws_err = Some("Muse Noise Msg2 读取超时".to_string());
+          break None;
+        }
+      }
+    };
+    let Some(msg2) = msg2 else {
+      let _ = ws.close(None).await;
+      continue;
+    };
+
+    let len2 = match hs.read_message(&msg2, &mut buf) {
+      Ok(n) => n,
+      Err(e) => {
+        last_ws_err = Some(format!("Noise Msg2 解密失败: {e}"));
+        let _ = ws.close(None).await;
+        continue;
+      }
+    };
+    let payload2 = &buf[..len2];
+    if payload2.windows(12).any(|w| w == b"confidential") {
+      return ProtocolOutcome::FallbackWebView("Muse CVM 机密实例需走网页端".to_string());
+    }
+
+    let len3 = match hs.write_message(&[], &mut buf) {
+      Ok(n) => n,
+      Err(e) => {
+        last_ws_err = Some(format!("Noise Msg3 失败: {e}"));
+        let _ = ws.close(None).await;
+        continue;
+      }
+    };
+    if ws.send(Message::Binary(buf[..len3].to_vec().into())).await.is_err() {
+      last_ws_err = Some("Muse Noise Msg3 发送失败".to_string());
+      continue;
+    }
+
+    let transport = match hs.into_stateless_transport_mode() {
+      Ok(t) => t,
+      Err(e) => {
+        last_ws_err = Some(format!("Noise 切换传输态失败: {e}"));
+        continue;
+      }
+    };
+
+    return ProtocolOutcome::Ok(MuseNoiseConn {
+      ws,
+      transport,
+      send_nonce: 0,
+      recv_nonce: 0,
+      assemblies: HashMap::new(),
+      next_stream_id: 2,
+      sub_line_buf: Vec::new(),
+      queued_sub_lines: VecDeque::new(),
+      ended_stream_ids: HashSet::new(),
+    });
   }
 
-  let Some(mut ws) = connected_ws else {
-    return ProtocolOutcome::FallbackWebView(
-      last_ws_err.unwrap_or_else(|| "Muse Noise WS 连接失败".to_string()),
-    );
-  };
-
-  let builder = snow::Builder::new(NOISE_PATTERN.parse().unwrap());
-  let keypair = match builder.generate_keypair() {
-    Ok(kp) => kp,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise 密钥生成失败: {e}")),
-  };
-  let mut hs = match builder.local_private_key(&keypair.private).build_initiator() {
-    Ok(h) => h,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise 初始化失败: {e}")),
-  };
-
-  let mut buf = vec![0u8; 65535];
-  let len1 = match hs.write_message(&[], &mut buf) {
-    Ok(n) => n,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise Msg1 失败: {e}")),
-  };
-  if ws.send(Message::Binary(buf[..len1].to_vec().into())).await.is_err() {
-    return ProtocolOutcome::FallbackWebView("Muse Noise Msg1 发送失败".to_string());
-  }
-
-  let msg2 = match tokio::time::timeout(Duration::from_secs(15), ws.next()).await {
-    Ok(Some(Ok(Message::Binary(b)))) => b,
-    _ => return ProtocolOutcome::FallbackWebView("Muse Noise Msg2 读取失败".to_string()),
-  };
-  let len2 = match hs.read_message(&msg2, &mut buf) {
-    Ok(n) => n,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise Msg2 解密失败: {e}")),
-  };
-  let payload2 = &buf[..len2];
-  if payload2.windows(12).any(|w| w == b"confidential") {
-    return ProtocolOutcome::FallbackWebView("Muse CVM 机密实例需走网页端".to_string());
-  }
-
-  let len3 = match hs.write_message(&[], &mut buf) {
-    Ok(n) => n,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise Msg3 失败: {e}")),
-  };
-  if ws.send(Message::Binary(buf[..len3].to_vec().into())).await.is_err() {
-    return ProtocolOutcome::FallbackWebView("Muse Noise Msg3 发送失败".to_string());
-  }
-
-  let transport = match hs.into_stateless_transport_mode() {
-    Ok(t) => t,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise 切换传输态失败: {e}")),
-  };
-
-  ProtocolOutcome::Ok(MuseNoiseConn {
-    ws,
-    transport,
-    send_nonce: 0,
-    recv_nonce: 0,
-    assemblies: HashMap::new(),
-    next_stream_id: 2,
-    sub_line_buf: Vec::new(),
-    queued_sub_lines: VecDeque::new(),
-    ended_stream_ids: HashSet::new(),
-  })
+  ProtocolOutcome::FallbackWebView(
+    last_ws_err.unwrap_or_else(|| "Muse Noise WS 连接失败".to_string()),
+  )
 }
 
 fn is_muse_idle_activity(code: &str) -> bool {
@@ -6068,44 +6155,74 @@ pub async fn poll_and_decide_pending_approvals<F>(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
   pick_decision: F,
-) -> Result<usize, String>
+) -> Result<(usize, bool), String>
 where
   F: Fn(&DirectApprovalRequest) -> Option<String>,
 {
   if cookie_header.trim().is_empty() {
-    return Ok(0);
+    return Ok((0, false));
   }
   let client = build_protocol_http_client(proxy_url, 15)?;
   let mut conn = match connect_muse_noise(&client, proxy_url, cookie_header).await {
     ProtocolOutcome::Ok(c) => c,
     ProtocolOutcome::NeedsAuth(m) | ProtocolOutcome::FallbackWebView(m) => return Err(m),
-    ProtocolOutcome::NeedsApproval { .. } => return Ok(0),
+    ProtocolOutcome::NeedsApproval { .. } => return Ok((0, false)),
   };
   let pending = conn.fetch_all_pending_approvals().await;
   if pending.is_empty() {
-    return Ok(0);
+    return Ok((0, false));
   }
+  // 整轮 28s deadline（watcher 热目标外层超时 38s，留连接余量）；
+  // 超时未处理完置 has_more，watcher 睡 800ms 后续扫。
+  let deadline = std::time::Instant::now() + Duration::from_secs(28);
   let mut resolved_count = 0usize;
+  let mut has_more = false;
   for req in pending {
+    if std::time::Instant::now() >= deadline {
+      has_more = true;
+      break;
+    }
     let Some(raw_decision) = pick_decision(&req) else {
       continue;
     };
-    if let Ok((status, _)) = conn
+    // 本地 decide_approval 直接回 (status, Value)，按状态分流
+    // （上游 reliable 包装的降级 allow_once 不引入）：
+    // 2xx 已解决、401/403 需重新认证、404/410 已被别处解决、
+    // 其他状态跳过该条、Err 为传输错误。
+    match conn
       .decide_approval(
         &req.approval_id,
         &raw_decision,
         req.message_revision,
         req.allow_always_scope.as_deref(),
-        Duration::from_secs(10),
+        Duration::from_secs(6),
       )
       .await
     {
-      if (200..300).contains(&status) {
+      Ok((status, _)) if (200..300).contains(&status) => {
         resolved_count += 1;
+      }
+      Ok((401 | 403, _)) => {
+        if resolved_count == 0 {
+          return Err("muse_approval_needs_auth".to_string());
+        }
+        // 已有解决进展：不报错，置 has_more 让 watcher 续扫
+        // （偏离上游：上游 NeedsAuth 已解决时只 break 不置 has_more）。
+        has_more = true;
+        break;
+      }
+      Ok((404 | 410, _)) => {}
+      Ok(_) => {}
+      Err(err) => {
+        if resolved_count == 0 {
+          return Err(err);
+        }
+        has_more = true;
+        break;
       }
     }
   }
-  Ok(resolved_count)
+  Ok((resolved_count, has_more))
 }
 
 #[cfg(test)]

@@ -588,12 +588,61 @@ impl SessionManager {
           .as_deref()
           .and_then(|t| platform::parse_account_timezone(t).ok().flatten());
 
+        // 活跃登录守卫（v0.9.11 三层防线之一）：本机正在登录的账号（active_slot
+        // 且 warm entry 有身份提示或 120s 内用过），其本地登录态可能还没落到
+        // auth_state/auth_updated_at_ms，此时旧的远端包不许覆盖。守卫值取
+        // last_used_ms 作为「本地登录发生时间」的下界与 incoming 时间戳比较。
+        #[cfg(desktop)]
+        let active_login_guard_ms: Option<u64> = {
+          let acc_key = AccountKey {
+            provider_id: incoming.provider_id.clone(),
+            uuid: incoming.uuid.clone(),
+          };
+          if locked
+            .active_slot
+            .as_ref()
+            .is_some_and(|slot| slot.account_key == acc_key)
+          {
+            locked.warm_pool.get(&acc_key).and_then(|entry| {
+              (entry.captured_identity_hint.is_some()
+                || now_ms().saturating_sub(entry.last_used_ms) < 120_000)
+                .then_some(entry.last_used_ms)
+            })
+          } else {
+            None
+          }
+        };
+        #[cfg(not(desktop))]
+        let active_login_guard_ms: Option<u64> = None;
+
         if let Some(existing) = locked.store.accounts.iter_mut().find(|a| {
           a.provider_id == incoming.provider_id && a.uuid == incoming.uuid
         }) {
-          let accept_cookie = existing.auth_state != AuthState::Authenticated
-            || incoming.auth_updated_at_ms > existing.auth_updated_at_ms
-            || (incoming.auth_updated_at_ms == 0 && existing.auth_updated_at_ms == 0);
+          // accept 矩阵（防线之二）：按本地 auth_state 分档比较时间戳，
+          // 非 Authenticated 的 incoming（custom provider 除外，其登录态不走
+          // auth_state）一律不接受，避免远端 LoggedOut/Unknown 旧包冲掉本地登录。
+          let incoming_authenticated =
+            incoming.auth_state == AuthState::Authenticated || incoming.provider_id.is_custom();
+          let blocked_by_active_login = existing.auth_state != AuthState::Authenticated
+            && active_login_guard_ms.is_some_and(|login_ts| {
+              incoming.auth_updated_at_ms == 0 || incoming.auth_updated_at_ms < login_ts
+            });
+          let accept_cookie = if blocked_by_active_login {
+            false
+          } else if existing.auth_state == AuthState::Authenticated {
+            incoming_authenticated
+              && (incoming.auth_updated_at_ms > existing.auth_updated_at_ms
+                || (incoming.auth_updated_at_ms == 0 && existing.auth_updated_at_ms == 0))
+          } else if existing.auth_state == AuthState::LoggedOut {
+            // 本地已明确登出：只有更新的远端登录才能恢复，旧包不许复活。
+            incoming_authenticated
+              && (incoming.auth_updated_at_ms > existing.auth_updated_at_ms
+                || (incoming.auth_updated_at_ms == 0 && existing.auth_updated_at_ms == 0))
+          } else {
+            incoming_authenticated
+              && (incoming.auth_updated_at_ms >= existing.auth_updated_at_ms
+                || existing.auth_updated_at_ms == 0)
+          };
           if accept_cookie {
             accepted_cookie_ts.insert(
               (incoming.provider_id.clone(), incoming.uuid.clone()),
@@ -1154,6 +1203,15 @@ impl SessionManager {
     let mut cookie_ok_keys: HashSet<AccountKey> = HashSet::new();
 
     for (key, spec, proxy_raw, profile_dir, specs) in pending_cookie_writes {
+      // pending 写入前复查（防线之三）：合并判定与真正写 cookie 之间隔着
+      // 落盘/代理同步等 await，期间本机可能刚完成登录；本地已有不旧于
+      // incoming 的 Authenticated 时跳过写入，不覆盖新登录态。
+      if self
+        .local_auth_newer_than_accepted(&key, &accepted_cookie_ts)
+        .await
+      {
+        continue;
+      }
       let Ok(url) = Url::parse(&spec.info.entry_url) else {
         skipped_cookie_accounts += 1;
         continue;
@@ -1182,6 +1240,13 @@ impl SessionManager {
     }
 
     for (key, profile_dir, creds) in pending_dot_writes {
+      // 同 cookie：dot OAuth 凭证写入前同样复查本地新登录。
+      if self
+        .local_auth_newer_than_accepted(&key, &accepted_cookie_ts)
+        .await
+      {
+        continue;
+      }
       match crate::protocol_dot::save_oauth_credentials(&profile_dir, &creds) {
         Ok(_) => {
           cookie_ok_keys.insert(key.clone());
@@ -1326,7 +1391,7 @@ impl SessionManager {
       .build_sync_bundle_payload(app, include_proxy, account_keys.as_deref(), true)
       .await?;
     let account_count = payload.accounts.len();
-    let bundle_json = crate::sync_bundle::encrypt_sync_bundle(&payload, &passphrase)?;
+    let bundle_json = Self::encrypt_sync_bundle_async(payload, passphrase.clone()).await?;
     if bundle_json.len() > crate::sync_bundle::MAX_SYNC_BODY_BYTES {
       return Err("加密备份超过 16 MB 导入上限，请分批选择账号导出".to_string());
     }
@@ -1378,7 +1443,7 @@ impl SessionManager {
     passphrase: String,
     include_proxy: bool,
   ) -> Result<ImportSyncBundleResponse, String> {
-    let payload = crate::sync_bundle::decrypt_sync_bundle(&bundle_json, &passphrase)?;
+    let payload = Self::decrypt_sync_bundle_async(bundle_json, passphrase).await?;
     self.apply_sync_bundle(app, payload, include_proxy).await
   }
 
@@ -1400,7 +1465,7 @@ impl SessionManager {
       .build_sync_bundle_payload(app, include_proxy, account_keys.as_deref(), false)
       .await?;
     let account_count = payload.accounts.len();
-    let encrypted = crate::sync_bundle::encrypt_sync_bundle(&payload, &pass)?;
+    let encrypted = Self::encrypt_sync_bundle_async(payload, pass.clone()).await?;
     let started = crate::sync_bundle::spawn_lan_sync_server(encrypted, pass.clone(), 3, 180).await?;
 
     {
@@ -1500,7 +1565,7 @@ impl SessionManager {
     }
     let (ip, port, pass) = crate::sync_bundle::parse_lan_target(&address, &passphrase)?;
     let encrypted = crate::sync_bundle::fetch_lan_sync_bundle(ip, port, &pass).await?;
-    let payload = crate::sync_bundle::decrypt_sync_bundle(&encrypted, &pass)?;
+    let payload = Self::decrypt_sync_bundle_async(encrypted, pass).await?;
     self.apply_sync_bundle(app, payload, include_proxy).await
   }
 
@@ -1616,7 +1681,7 @@ impl SessionManager {
       .await?;
     let exported_at = payload.exported_at_ms;
     let account_count = payload.accounts.len();
-    let encrypted = crate::sync_bundle::encrypt_sync_bundle(&payload, &passphrase)?;
+    let encrypted = Self::encrypt_sync_bundle_async(payload, passphrase.clone()).await?;
     let size_bytes = encrypted.len();
     let (remote_url, resolved_gist_id) =
       crate::sync_bundle::upload_cloud_sync_bundle(app, &cfg, encrypted).await?;
@@ -1653,7 +1718,7 @@ impl SessionManager {
     let _ = crate::sync_bundle::validate_sync_passphrase(&passphrase)?;
     let _guard = self.webdav_sync_lock.lock().await;
     let encrypted = crate::sync_bundle::download_cloud_sync_bundle(app, &cfg).await?;
-    let payload = crate::sync_bundle::decrypt_sync_bundle(&encrypted, &passphrase)?;
+    let payload = Self::decrypt_sync_bundle_async(encrypted, passphrase.clone()).await?;
     let exported_at = payload.exported_at_ms;
     let _ = self
       .persist_cloud_sync_config(
@@ -1971,6 +2036,49 @@ impl SessionManager {
       .await
   }
 
+  /// 本地是否已有不旧于本次接受的 incoming 时间戳的 Authenticated 登录态。
+  async fn local_auth_newer_than_accepted(
+    &self,
+    key: &AccountKey,
+    accepted_cookie_ts: &HashMap<(ProviderId, String), u64>,
+  ) -> bool {
+    let incoming_ts = accepted_cookie_ts
+      .get(&(key.provider_id.clone(), key.uuid.clone()))
+      .copied()
+      .unwrap_or(0);
+    let locked = self.inner.lock().await;
+    locked.store.accounts.iter().any(|a| {
+      a.provider_id == key.provider_id
+        && a.uuid == key.uuid
+        && a.auth_state == AuthState::Authenticated
+        && a.auth_updated_at_ms > 0
+        && a.auth_updated_at_ms >= incoming_ts
+    })
+  }
+
+  /// 同步包加解密是 CPU 密集活（KDF+AEAD），放 spawn_blocking 不堵 async 运行时。
+  async fn encrypt_sync_bundle_async(
+    payload: crate::sync_bundle::SyncBundlePayload,
+    passphrase: String,
+  ) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+      crate::sync_bundle::encrypt_sync_bundle(&payload, &passphrase)
+    })
+    .await
+    .map_err(|e| format!("加密任务中断: {e}"))?
+  }
+
+  async fn decrypt_sync_bundle_async(
+    bundle_json: String,
+    passphrase: String,
+  ) -> Result<crate::sync_bundle::SyncBundlePayload, String> {
+    tokio::task::spawn_blocking(move || {
+      crate::sync_bundle::decrypt_sync_bundle(&bundle_json, &passphrase)
+    })
+    .await
+    .map_err(|e| format!("解密任务中断: {e}"))?
+  }
+
   pub(super) async fn update_webdav_sync_meta(
     &self,
     app: &AppHandle,
@@ -1982,22 +2090,36 @@ impl SessionManager {
     let snap_opt = {
       let mut locked = self.inner.lock().await;
       let w = &mut locked.store.settings.webdav;
-      if let Some(ts) = sync_at_ms {
-        w.last_sync_at_ms = ts;
-      }
-      if let Some(rts) = remote_exported_at_ms {
-        if rts > w.last_remote_exported_at_ms {
-          w.last_remote_exported_at_ms = rts;
-        }
-      }
-      if let Some(gid) = resolved_gist_id.map(str::trim).filter(|s| !s.is_empty()) {
-        w.gist_id = gid.to_string();
-      }
-      w.last_sync_status = status;
-      if locked.persist_metadata().is_ok() {
-        Some(Self::snapshot_from_locked(&locked))
-      } else {
+      // 无变化不落盘不 emit：自动拉取/推送的周期性「已是最新」等同文案
+      // 状态反复写盘+刷 UI 是空转。sync_at_ms 有值视为有变化（调用方
+      // 明确报了一次同步完成），其余字段逐项比对。
+      let gist_changed = resolved_gist_id
+        .map(str::trim)
+        .is_some_and(|gid| !gid.is_empty() && w.gist_id != gid);
+      let remote_ts_changed =
+        remote_exported_at_ms.is_some_and(|rts| rts > w.last_remote_exported_at_ms);
+      let changed =
+        sync_at_ms.is_some() || remote_ts_changed || gist_changed || w.last_sync_status != status;
+      if !changed {
         None
+      } else {
+        if let Some(ts) = sync_at_ms {
+          w.last_sync_at_ms = ts;
+        }
+        if let Some(rts) = remote_exported_at_ms {
+          if rts > w.last_remote_exported_at_ms {
+            w.last_remote_exported_at_ms = rts;
+          }
+        }
+        if let Some(gid) = resolved_gist_id.map(str::trim).filter(|s| !s.is_empty()) {
+          w.gist_id = gid.to_string();
+        }
+        w.last_sync_status = status;
+        if locked.persist_metadata().is_ok() {
+          Some(Self::snapshot_from_locked(&locked))
+        } else {
+          None
+        }
       }
     };
     if let Some(snap) = snap_opt {
@@ -2058,29 +2180,31 @@ impl SessionManager {
     });
   }
 
-  pub(crate) async fn run_cloud_auto_pull(self: &Arc<Self>, app: &AppHandle, is_startup: bool) {
+  /// 返回 true 表示该次拉取已处理完（合并成功 / 本地已最新 / 云端无备份），
+  /// 供 self-hosted welcome 按 snapshotRevision 去重标记；false 为跳过/失败，可重试。
+  pub(crate) async fn run_cloud_auto_pull(self: &Arc<Self>, app: &AppHandle, is_startup: bool) -> bool {
     let cfg = {
       let locked = self.inner.lock().await;
       if !locked.conflicts.is_empty() {
-        return;
+        return false;
       }
       locked.store.settings.webdav.clone()
     };
     if !cfg.auto_sync_enabled || cfg.sync_passphrase.trim().len() < 4 {
-      return;
+      return false;
     }
     if is_startup && !cfg.auto_pull_on_startup {
-      return;
+      return false;
     }
     if !is_startup
       && !cfg.auto_pull_on_resume
       && !(cfg.provider == CloudSyncProvider::SelfHosted && cfg.sync_realtime_enabled)
     {
-      return;
+      return false;
     }
     let req_cfg = crate::sync_bundle::CloudSyncRequestConfig::from_webdav_config(&cfg);
     if crate::sync_bundle::validate_cloud_sync_request_config(&req_cfg, true).is_err() {
-      return;
+      return false;
     }
     let prefix = if is_startup { "启动" } else { "恢复" };
     let _guard = self.webdav_sync_lock.lock().await;
@@ -2097,6 +2221,7 @@ impl SessionManager {
               None,
             )
             .await;
+          return true;
         } else {
           self
             .update_webdav_sync_meta(
@@ -2107,17 +2232,17 @@ impl SessionManager {
               None,
             )
             .await;
+          return false;
         }
-        return;
       }
     };
-    let payload = match crate::sync_bundle::decrypt_sync_bundle(&encrypted, &cfg.sync_passphrase) {
+    let payload = match Self::decrypt_sync_bundle_async(encrypted, cfg.sync_passphrase.clone()).await {
       Ok(p) => p,
       Err(err) => {
         self
           .update_webdav_sync_meta(app, None, None, format!("自动解密失败：{err}"), None)
           .await;
-        return;
+        return false;
       }
     };
     let remote_ts = payload.exported_at_ms;
@@ -2131,7 +2256,7 @@ impl SessionManager {
           None,
         )
         .await;
-      return;
+      return true;
     }
     match self
       .apply_sync_bundle(app, payload, cfg.auto_include_proxy)
@@ -2155,6 +2280,7 @@ impl SessionManager {
             None,
           )
           .await;
+        true
       }
       Err(err) => {
         self
@@ -2166,6 +2292,7 @@ impl SessionManager {
             None,
           )
           .await;
+        false
       }
     }
   }
@@ -2206,7 +2333,7 @@ impl SessionManager {
         crate::sync_bundle::download_cloud_sync_bundle(app, &req_cfg).await
       {
         if let Ok(remote_payload) =
-          crate::sync_bundle::decrypt_sync_bundle(&encrypted_remote, &cfg.sync_passphrase)
+          Self::decrypt_sync_bundle_async(encrypted_remote, cfg.sync_passphrase.clone()).await
         {
           if remote_payload.exported_at_ms > remote_ts_seen {
             remote_ts_seen = remote_payload.exported_at_ms;
@@ -2253,7 +2380,7 @@ impl SessionManager {
       }
     };
     let new_exported_at = payload.exported_at_ms;
-    let encrypted = match crate::sync_bundle::encrypt_sync_bundle(&payload, &cfg.sync_passphrase) {
+    let encrypted = match Self::encrypt_sync_bundle_async(payload, cfg.sync_passphrase.clone()).await {
       Ok(b) => b,
       Err(err) => {
         self

@@ -451,6 +451,40 @@ impl SessionManager {
     }
   }
 
+  /// 轮询专用带缓存读：max_age_ms 内直接回缓存头，免每轮真读
+  /// Cookie（Windows WebView2 / macOS / 移动端导出都不便宜）。
+  /// 仅自动批准轮询使用；发送路径仍走 read_protocol_cookie_header_for_key
+  /// 直读，绝不拿缓存头去发消息。cue/xiaodou 有各自的 Cookie
+  /// 路径，不进此缓存。直读成功后回填缓存（本仓只有 Windows
+  /// 直读自带回填，不回填则其它平台缓存永不命中）；轮询出错由
+  /// 调用方 invalidate，下轮强制直读。
+  pub(super) async fn read_protocol_cookie_header_cached_for_key(
+    &self,
+    app: &AppHandle,
+    key: &AccountKey,
+    max_age_ms: u64,
+  ) -> Result<String, String> {
+    if key.provider_id.is_cue() || key.provider_id.is_xiaodou() {
+      return self.read_protocol_cookie_header_for_key(app, key).await;
+    }
+    let base_key = base_account_key(key);
+    let now = now_ms();
+    if let Ok(cache) = self.windows_protocol_cookie_cache.lock() {
+      if let Some((cached, ts)) = cache.get(&base_key).or_else(|| cache.get(key)) {
+        if now.saturating_sub(*ts) < max_age_ms && !cached.trim().is_empty() {
+          return Ok(cached.clone());
+        }
+      }
+    }
+    let header = self.read_protocol_cookie_header_for_key(app, key).await?;
+    if !header.trim().is_empty() {
+      if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
+        cache.insert(base_key, (header.clone(), now_ms()));
+      }
+    }
+    Ok(header)
+  }
+
   pub(super) fn is_direct_thread_url(provider_id: &ProviderId, raw_url: &str) -> bool {
     let Ok(u) = Url::parse(raw_url.trim()) else {
       return false;
