@@ -1750,7 +1750,7 @@ impl SessionManager {
             locked.store.group_chats[g_idx]
               .messages
               .iter()
-              .any(|m| m.id == *rid && !m.content.trim().is_empty())
+              .any(|m| m.id == *rid && (!m.content.trim().is_empty() || !m.media.is_empty()))
           })
           .map(ToString::to_string);
         let user_id = Uuid::new_v4().hyphenated().to_string();
@@ -2188,11 +2188,46 @@ impl SessionManager {
       }));
       next += 1;
     }
-    Some(replies.into_iter()
-      .filter(|reply| reply.status == GroupReplyStatus::Done && !reply.content.trim().is_empty())
-      .map(|reply| reply.content.as_str())
-      .collect::<Vec<_>>()
-      .join("\n\n"))
+    // 纯媒体产出也要进汇总文本（上游 v0.9.13）：指挥官靠
+    // [已附带产出文件: 名 (kind)] 知道附件已随汇总传入。
+    let mut media_names: Vec<String> = Vec::new();
+    let mut text_parts: Vec<&str> = Vec::new();
+    for reply in replies {
+      if reply.status != GroupReplyStatus::Done {
+        continue;
+      }
+      if !reply.content.trim().is_empty() {
+        text_parts.push(reply.content.as_str());
+      }
+      for m in &reply.media {
+        if m.local_path.as_deref().is_some_and(|s| !s.trim().is_empty())
+          || m.name.as_deref().is_some_and(|s| !s.trim().is_empty())
+        {
+          let label = m
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| m.local_path.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .unwrap_or("attachment");
+          let tagged = format!("{label} ({})", m.kind);
+          if !media_names.contains(&tagged) {
+            media_names.push(tagged);
+          }
+        }
+      }
+    }
+    let mut joined = text_parts.join("\n\n");
+    if !media_names.is_empty() {
+      let note = format!("[已附带产出文件: {}]", media_names.join(", "));
+      if joined.is_empty() {
+        joined = note;
+      } else {
+        joined.push_str("\n\n");
+        joined.push_str(&note);
+      }
+    }
+    Some(joined)
   }
 
   pub(super) fn commander_worker_results(
@@ -4157,7 +4192,7 @@ impl SessionManager {
       .and_then(|um| um.reply_to_id.as_deref())
       .and_then(|rid| group.messages[..cutoff].iter().find(|m| m.id == rid));
     let quoted_block = quoted_msg_opt.and_then(|qm| {
-      let text = if qm.role == "user" {
+      let mut text_opt = if qm.role == "user" {
         let stripped = Self::strip_routing_mentions(&qm.content, &member_pairs);
         let trimmed = stripped.trim();
         if trimmed.is_empty() {
@@ -4167,7 +4202,29 @@ impl SessionManager {
         }
       } else {
         Self::sanitize_history_assistant_text_with_limit(&qm.content, 2000)
-      }?;
+      };
+      if !qm.media.is_empty() {
+        let media_summary = qm
+          .media
+          .iter()
+          .map(|m| {
+            let lbl = m
+              .name
+              .as_deref()
+              .map(str::trim)
+              .filter(|s| !s.is_empty())
+              .unwrap_or("attachment");
+            format!("{lbl} ({})", m.kind)
+          })
+          .collect::<Vec<_>>()
+          .join(", ");
+        let media_note = format!("[附带媒体: {media_summary}]");
+        text_opt = Some(match text_opt {
+          Some(existing) if !existing.trim().is_empty() => format!("{existing}\n{media_note}"),
+          _ => media_note,
+        });
+      }
+      let text = text_opt?;
       let speaker = if qm.role == "user" {
         "用户".to_string()
       } else {
@@ -4224,10 +4281,32 @@ impl SessionManager {
               && m.id != msg_id
               && m.status == GroupReplyStatus::Done
               && m.sender.as_ref().is_some_and(|s| s == mk)
-              && !m.content.trim().is_empty()
+              && (!m.content.trim().is_empty() || !m.media.is_empty())
           })
         {
-          if let Some(full_text) = Self::sanitize_history_assistant_text_with_limit(&latest.content, 2000) {
+          let mut block_text = Self::sanitize_history_assistant_text_with_limit(&latest.content, 2000);
+          if !latest.media.is_empty() {
+            let media_summary = latest
+              .media
+              .iter()
+              .map(|m| {
+                let lbl = m
+                  .name
+                  .as_deref()
+                  .map(str::trim)
+                  .filter(|s| !s.is_empty())
+                  .unwrap_or("attachment");
+                format!("{lbl} ({})", m.kind)
+              })
+              .collect::<Vec<_>>()
+              .join(", ");
+            let media_note = format!("[产出媒体: {media_summary}]");
+            block_text = Some(match block_text {
+              Some(existing) if !existing.trim().is_empty() => format!("{existing}\n{media_note}"),
+              _ => media_note,
+            });
+          }
+          if let Some(full_text) = block_text {
             seen_speakers.insert(base_mk);
             mentioned_msg_ids.insert(latest.id.clone());
             mentioned_blocks.push(if is_hark {

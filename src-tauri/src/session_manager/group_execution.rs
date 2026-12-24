@@ -783,20 +783,17 @@ break;
     let followup_atts = crate::desktop_tools::take_group_followup_attachments(msg_id);
     let user_uploads: Vec<crate::protocol_client::DirectUploadAttachment> = if !followup_atts.is_empty() {
       followup_atts
+    } else if attachment.is_some() {
+      // 本地既有语义保留：handoff 附件已内联进 stage 指令时
+      // 不再重复附带本轮媒体（上游此处改为合并附带，未跟）。
+      Vec::new()
     } else {
-      let should_attach_uploads = self
-        .should_attach_user_uploads_for_msg(group_id, msg_id, hop_depth, attachment.is_some())
-        .await;
-      if should_attach_uploads {
-        self
-          .load_user_turn_attachments(group_id, user_msg_id)
-          .await
-          .into_iter()
-          .map(|(att, _)| att)
-          .collect()
-      } else {
-        Vec::new()
-      }
+      self
+        .load_turn_attachments_for_msg(group_id, msg_id, user_msg_id, hop_depth, true)
+        .await
+        .into_iter()
+        .map(|(att, _)| att)
+        .collect()
     };
     let prompt = if !user_uploads.is_empty()
       && !member_key.provider_id.capabilities().native_uploads
@@ -1994,15 +1991,12 @@ break;
     // 工具续跑截图附件：协议路径会 take，external 路径旧逻辑
     // 永不取，截图在 map 里泄漏、API 成员第二轮看不到图。
     let followup_atts = crate::desktop_tools::take_group_followup_attachments(msg_id);
-    let should_attach_uploads = self
-      .should_attach_user_uploads_for_msg(group_id, msg_id, hop_depth, false)
-      .await;
     let user_uploads_with_paths = if !followup_atts.is_empty() {
       followup_atts.into_iter().map(|att| (att, std::path::PathBuf::new())).collect()
-    } else if should_attach_uploads {
-      self.load_user_turn_attachments(group_id, user_msg_id).await
     } else {
-      Vec::new()
+      self
+        .load_turn_attachments_for_msg(group_id, msg_id, user_msg_id, hop_depth, true)
+        .await
     };
 
     if !self
@@ -2638,12 +2632,9 @@ break;
             }
           }
         }
-      } else if self
-        .should_attach_user_uploads_for_msg(group_id, msg_id, hop_depth, false)
-        .await
-      {
+      } else {
         let uploads: Vec<crate::protocol_client::DirectUploadAttachment> = self
-          .load_user_turn_attachments(group_id, user_msg_id)
+          .load_turn_attachments_for_msg(group_id, msg_id, user_msg_id, hop_depth, true)
           .await
           .into_iter()
           .map(|(att, _)| att)
@@ -3527,6 +3518,8 @@ break;
         let alias = Self::resolve_member_alias_locked(&locked, &target_key)
           .unwrap_or_else(|| target_key.uuid.chars().take(6).collect());
         let reply_msg_id = Uuid::new_v4().hyphenated().to_string();
+        let mut relay_task = GroupReplyTask::new(&user_msg_id, &relay_prompt, GroupTaskKind::A2aRelay);
+        relay_task.source_msg_id = Some(msg_id.clone());
         locked.store.group_chats[g_idx].messages.push(GroupChatMessage {
           id: reply_msg_id.clone(),
           role: "assistant".to_string(),
@@ -3545,7 +3538,7 @@ break;
           remote_id: None,
           note_actions: Vec::new(),
           reply_to_id: None,
-          task: Some(Box::new(GroupReplyTask::new(&user_msg_id, &relay_prompt, GroupTaskKind::A2aRelay))),
+          task: Some(Box::new(relay_task)),
         });
         spawned.push((target_key, reply_msg_id, relay_prompt.clone()));
       }

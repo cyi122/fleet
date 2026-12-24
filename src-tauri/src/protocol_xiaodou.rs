@@ -963,18 +963,96 @@ fn first_nonempty_str<'a>(map: &'a serde_json::Map<String, Value>, keys: &[&str]
   None
 }
 
+/// 小豆视频 URL 常以 base64（标准/urlsafe、有无 padding）
+/// 编码下发（main_play_url 等）；解出 http(s) URL 才认，
+/// 解不出/不是 URL 一律 None，不误认普通字符串。
+fn decode_possible_base64_http_url(raw: &str) -> Option<String> {
+  let trimmed = raw.trim();
+  if trimmed.is_empty() {
+    return None;
+  }
+  let low = trimmed.to_ascii_lowercase();
+  if low.starts_with("https://") || low.starts_with("http://") || low.starts_with("data:") {
+    return Some(trimmed.to_string());
+  }
+  if trimmed.len() < 12
+    || !trimmed
+      .bytes()
+      .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_' | b'='))
+  {
+    return None;
+  }
+  let normalized = trimmed.replace('-', "+").replace('_', "/");
+  let pad = (4 - (normalized.len() % 4)) % 4;
+  let padded = format!("{normalized}{}", "=".repeat(pad));
+  let bytes = base64::engine::general_purpose::STANDARD
+    .decode(padded.as_bytes())
+    .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(trimmed.as_bytes()))
+    .ok()?;
+  let decoded = String::from_utf8(bytes).ok()?;
+  let dec_trimmed = decoded.trim();
+  let dec_low = dec_trimmed.to_ascii_lowercase();
+  if (dec_low.starts_with("https://") || dec_low.starts_with("http://"))
+    && !dec_trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+  {
+    Some(dec_trimmed.to_string())
+  } else {
+    None
+  }
+}
+
+/// 从媒体子容器（play_addr / video_ori_raw / image_ori_raw
+/// 等）取首个可用 URL：字符串本身、数组首个可用项、对象
+/// 的 main_url/url/... 或 url_list 首个可用项，均过
+/// base64 解码。只取首个，避免同一媒体多变体重复入列。
+fn first_url_from_container(val: &Value) -> Option<String> {
+  match val {
+    Value::String(s) => decode_possible_base64_http_url(s),
+    Value::Array(arr) => arr.iter().find_map(first_url_from_container),
+    Value::Object(obj) => {
+      for k in [
+        "main_url",
+        "url",
+        "origin_url",
+        "raw_url",
+        "play_url",
+        "video_url",
+        "backup_url",
+        "backup_url_1",
+      ] {
+        if let Some(u) = obj
+          .get(k)
+          .and_then(|v| v.as_str())
+          .and_then(decode_possible_base64_http_url)
+        {
+          return Some(u);
+        }
+      }
+      if let Some(list) = obj.get("url_list").and_then(|v| v.as_array()) {
+        for item in list {
+          if let Some(u) = item.as_str().and_then(decode_possible_base64_http_url) {
+            return Some(u);
+          }
+        }
+      }
+      None
+    }
+    _ => None,
+  }
+}
+
 pub(crate) fn collect_xiaodou_media_from_value(
   val: &Value,
   out: &mut Vec<GroupMediaAttachment>,
   depth: u8,
 ) {
-  if depth > 10 || out.len() >= 16 {
+  if depth > 24 || out.len() >= 16 {
     return;
   }
   match val {
     Value::String(s) => {
       let t = s.trim();
-      if (t.starts_with('{') || t.starts_with('[')) && t.len() <= 200_000 {
+      if (t.starts_with('{') || t.starts_with('[')) && t.len() <= 500_000 {
         if let Ok(parsed) = serde_json::from_str::<Value>(t) {
           collect_xiaodou_media_from_value(&parsed, out, depth + 1);
         }
@@ -991,36 +1069,89 @@ pub(crate) fn collect_xiaodou_media_from_value(
       let mime = first_nonempty_str(map, &["mime_type", "mimeType", "content_type"])
         .map(ToString::to_string);
 
-      // Video URLs (highest priority over fallback poster images if same object, though both can be extracted carefully)
-      for vkey in ["main_url", "video_url", "play_url", "backup_url"] {
-        if let Some(u) = map.get(vkey).and_then(|v| v.as_str()) {
-          push_unique_xiaodou_media(out, u, "video", mime.clone(), label.clone());
+      // 视频：同容器只取首个成功 URL（适配上游：main/backup
+      // 等多变体不重复入列）。优先级：主直达键 > 子容器
+      // （play_addr 等原片）> backup 直达键（兜底变体）。
+      let mut picked_video = false;
+      for vkey in [
+        "main_url",
+        "video_url",
+        "play_url",
+        "main_play_url",
+        "mp4_url",
+        "hls_url",
+      ] {
+        if let Some(u) = map
+          .get(vkey)
+          .and_then(|v| v.as_str())
+          .and_then(decode_possible_base64_http_url)
+        {
+          push_unique_xiaodou_media(out, &u, "video", mime.clone(), label.clone());
+          picked_video = true;
+          break;
+        }
+      }
+      if !picked_video {
+        for subkey in [
+          "video_ori_raw",
+          "video_ori",
+          "video_raw",
+          "play_info",
+          "play_addr",
+          "play_addr_h264",
+          "play_addr_bytevc1",
+          "download_addr",
+          "video_preview",
+        ] {
+          if let Some(u) = map.get(subkey).and_then(first_url_from_container) {
+            push_unique_xiaodou_media(out, &u, "video", mime.clone(), label.clone());
+            picked_video = true;
+            break;
+          }
         }
       }
 
-      // Image URLs (prefer original/raw over preview/thumb when inside same block)
-      let raw_img_url = first_nonempty_str(
-        map,
-        &[
-          "origin_image_url",
-          "origin_url",
-          "raw_url",
-          "image_url",
-        ],
-      );
-      let mut picked_image_ori = false;
-      if let Some(u) = raw_img_url {
-        push_unique_xiaodou_media(out, u, "image", mime.clone(), label.clone());
-        picked_image_ori = true;
-      } else {
-        for subkey in ["image_ori", "image_raw", "image_preview"] {
-          if let Some(sub_url) = map
-            .get(subkey)
-            .and_then(|v| v.get("url"))
+      if !picked_video {
+        for vkey in ["backup_url", "backup_url_1", "backup_play_url"] {
+          if let Some(u) = map
+            .get(vkey)
             .and_then(|v| v.as_str())
+            .and_then(decode_possible_base64_http_url)
           {
-            push_unique_xiaodou_media(out, sub_url, "image", mime.clone(), label.clone());
-            picked_image_ori = subkey != "image_preview";
+            push_unique_xiaodou_media(out, &u, "video", mime.clone(), label.clone());
+            picked_video = true;
+            break;
+          }
+        }
+      }
+
+      // 图片：原图键优先（首个成功即停），其次子容器
+      // （image_ori_raw 等用容器取 URL，含 url_list/base64）。
+      let mut picked_image = false;
+      for ikey in [
+        "origin_image_url",
+        "origin_url",
+        "ori_url",
+        "raw_url",
+        "image_url",
+        "large_url",
+        "display_url",
+      ] {
+        if let Some(u) = map
+          .get(ikey)
+          .and_then(|v| v.as_str())
+          .and_then(decode_possible_base64_http_url)
+        {
+          push_unique_xiaodou_media(out, &u, "image", mime.clone(), label.clone());
+          picked_image = true;
+          break;
+        }
+      }
+      if !picked_image {
+        for subkey in ["image_ori_raw", "image_ori", "image_raw", "image_preview"] {
+          if let Some(u) = map.get(subkey).and_then(first_url_from_container) {
+            push_unique_xiaodou_media(out, &u, "image", mime.clone(), label.clone());
+            picked_image = true;
             break;
           }
         }
@@ -1034,20 +1165,35 @@ pub(crate) fn collect_xiaodou_media_from_value(
         }
       }
 
-      // Contextual `url` on explicit media/attachment containers (ignoring user/bot avatars and web citations)
-      if let Some(u) = map.get("url").and_then(|v| v.as_str()) {
+      // 通用 url 回退：url 或 url_list 首项；忽略头像/图标/
+      // 网页引用（无文件元数据且判不出 kind 的不收）。
+      let fallback_url = map
+        .get("url")
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+          map
+            .get("url_list")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.iter().find_map(|x| x.as_str()))
+        })
+        .and_then(decode_possible_base64_http_url);
+      if let Some(u) = fallback_url {
         let lower_u = u.trim().to_ascii_lowercase();
         let explicit_file_name = first_nonempty_str(map, &["file_name", "filename"]);
         let has_file_meta = explicit_file_name.is_some()
           || mime.is_some()
           || map.contains_key("file_size")
           || map.contains_key("size");
-        let kind = classify_media_kind(u, mime.as_deref(), label.as_deref());
-        if (has_file_meta || kind != "file")
+        let kind = classify_media_kind(&u, mime.as_deref(), label.as_deref());
+        // 已取到具体媒体时通用 url 多半是封面/变体，不再入列。
+        if !picked_video
+          && !(picked_image && kind == "image")
+          && (has_file_meta || kind != "file")
           && !lower_u.contains("avatar")
           && !lower_u.contains("headimg")
+          && !lower_u.contains("/icon")
         {
-          push_unique_xiaodou_media(out, u, kind, mime.clone(), label.clone());
+          push_unique_xiaodou_media(out, &u, kind, mime.clone(), label.clone());
         }
       }
 
@@ -1056,10 +1202,34 @@ pub(crate) fn collect_xiaodou_media_from_value(
         if kl.contains("avatar")
           || kl.contains("icon")
           || kl.contains("logo")
-          || (picked_image_ori
+          || (picked_image
             && matches!(
               kl.as_str(),
               "image_preview" | "image_thumb" | "thumb_url" | "preview_url"
+            ))
+          // 已拿到视频：封面/预览帧不再入列，视频子容器也不
+          // 再递归挖 backup 等变体（同容器首个 URL 已取）。
+          || (picked_video
+            && matches!(
+              kl.as_str(),
+              "video_preview"
+                | "cover"
+                | "poster"
+                | "first_frame"
+                | "video_ori_raw"
+                | "video_ori"
+                | "video_raw"
+                | "play_info"
+                | "play_addr"
+                | "play_addr_h264"
+                | "play_addr_bytevc1"
+                | "download_addr"
+            ))
+          // 已拿到图片：图片子容器不再递归挖其他变体。
+          || (picked_image
+            && matches!(
+              kl.as_str(),
+              "image_ori_raw" | "image_ori" | "image_raw" | "image_preview"
             ))
         {
           continue;
@@ -1068,6 +1238,97 @@ pub(crate) fn collect_xiaodou_media_from_value(
       }
     }
     _ => {}
+  }
+}
+
+/// 创作占位探测（上游 v0.9.13）：生图/生视频先下发占位
+/// block（block_type 2010/2014/2074/2075/2080 或
+/// creation_block/gen_video 等键），媒体 URL 随后才到。
+/// 返回 (是否媒体创作, 是否视频创作)。只沿结构化子键
+/// 下探，不扫任意字符串，避免正文提到键名误报。
+fn detect_xiaodou_media_creation_hint(val: &Value, depth: u8) -> (bool, bool) {
+  detect_xiaodou_media_creation_hint_inner(val, depth, false)
+}
+
+fn detect_xiaodou_media_creation_hint_inner(
+  val: &Value,
+  depth: u8,
+  skip_message: bool,
+) -> (bool, bool) {
+  if depth > 8 {
+    return (false, false);
+  }
+  match val {
+    Value::String(s) => {
+      let t = s.trim();
+      if (t.starts_with('{') || t.starts_with('[')) && t.len() <= 200_000 {
+        if let Ok(parsed) = serde_json::from_str::<Value>(t) {
+          return detect_xiaodou_media_creation_hint_inner(&parsed, depth + 1, skip_message);
+        }
+      }
+      (false, false)
+    }
+    Value::Array(arr) => {
+      let mut any_m = false;
+      let mut any_v = false;
+      for item in arr {
+        let (m, v) = detect_xiaodou_media_creation_hint_inner(item, depth + 1, skip_message);
+        any_m |= m;
+        any_v |= v;
+        if any_v {
+          break;
+        }
+      }
+      (any_m, any_v)
+    }
+    Value::Object(map) => {
+      let mut any_m = false;
+      let mut any_v = false;
+      if let Some(bt) = map.get("block_type").and_then(|v| v.as_i64()) {
+        if matches!(bt, 2010 | 2014 | 2074 | 2075 | 2080) {
+          any_m = true;
+          if matches!(bt, 2075 | 2080) {
+            any_v = true;
+          }
+        }
+      }
+      for key in [
+        "creation_block",
+        "image_block",
+        "video_block",
+        "creations",
+        "image_ori",
+        "image_ori_raw",
+        "video_ori",
+        "play_info",
+        "video_info",
+        "video_model",
+        "gen_image",
+        "gen_video",
+      ] {
+        if map.contains_key(key) {
+          any_m = true;
+          if matches!(
+            key,
+            "video_block" | "video_ori" | "play_info" | "video_info" | "video_model" | "gen_video"
+          ) {
+            any_v = true;
+          }
+        }
+      }
+      for key in ["patch_op", "patch_value", "message", "content_block", "content"] {
+        if skip_message && key == "message" {
+          continue;
+        }
+        if let Some(child) = map.get(key) {
+          let (m, v) = detect_xiaodou_media_creation_hint_inner(child, depth + 1, skip_message);
+          any_m |= m;
+          any_v |= v;
+        }
+      }
+      (any_m, any_v)
+    }
+    _ => (false, false),
   }
 }
 
@@ -1087,6 +1348,10 @@ pub struct XiaodouSseAccumulator {
   pending_seal: bool,
   current_message_id: Option<String>,
   pub media: Vec<GroupMediaAttachment>,
+  /// 流中见过助手侧媒体创作占位（生图/生视频）：媒体未到
+  /// 时回拉要等创作完成，不能停在文本稳定。
+  pub saw_media_creation: bool,
+  pub saw_video_creation: bool,
   pub finished: bool,
   pub error_code: Option<i64>,
   pub error_msg: Option<String>,
@@ -1443,6 +1708,41 @@ impl XiaodouSseAccumulator {
           collect_xiaodou_media_from_value(m, &mut media_candidates, 0);
         }
       }
+    }
+    // 创作占位探测必须在 no-payload 门之前：占位帧常无文本
+    // 无媒体，整帧判 no-payload 返回前先把「正在生图/生视频」
+    // 记下，回拉阶段才知道要等媒体。只认助手侧表示：用户
+    // 上传图的回声/镜像不置位（与上面媒体收集同一套门控）；
+    // 错误帧不置位（已失败，不必等创作）。
+    if !is_error {
+      let (hint_media, hint_video) = if !message_echo && !root_echo && !message_mirror && !root_mirror {
+        detect_xiaodou_media_creation_hint(&val, 0)
+      } else {
+        let mut hm = false;
+        let mut hv = false;
+        if let Some(patch) = val.get("patch_op") {
+          let (m, v) = detect_xiaodou_media_creation_hint(patch, 0);
+          hm |= m;
+          hv |= v;
+        }
+        if !root_echo && !root_mirror {
+          // 根表示是助手侧：扫根对象但跳过内层 message
+          // （它可能是用户回声/镜像）。
+          let (m, v) = detect_xiaodou_media_creation_hint_inner(&val, 0, true);
+          hm |= m;
+          hv |= v;
+        }
+        if !message_echo && !message_mirror {
+          if let Some(m_obj) = message_obj {
+            let (m, v) = detect_xiaodou_media_creation_hint(m_obj, 0);
+            hm |= m;
+            hv |= v;
+          }
+        }
+        (hm, hv)
+      };
+      self.saw_media_creation |= hint_media;
+      self.saw_video_creation |= hint_video;
     }
     let has_payload = !patch_chunks.is_empty()
       || !message_text.trim().is_empty()
@@ -2192,20 +2492,56 @@ fn find_assistant_replies_in_recent(
   let target_conv = conversation_id.map(str::trim).filter(|v| !v.is_empty());
   for raw_msg in messages {
     let msg = normalize_recent_message(raw_msg);
-    if msg.get("user_type").and_then(|v| v.as_i64()) != Some(2) { continue; }
+    if msg_user_type(&msg) != Some(2) {
+      continue;
+    }
+    // 媒体与文本气泡同一套定位门（qid/时间窗/会话）：旧逻辑
+    // 只看 user_type+会话，上一轮的旧图会串进本轮回复。
+    let reply_id = msg_str_field(&msg, &["reply_id"]).unwrap_or_default();
+    let create_time = msg
+      .get("create_time")
+      .and_then(|v| v.as_i64())
+      .or_else(|| msg.get("create_time_ms").and_then(|v| v.as_i64()).map(|ms| ms / 1000))
+      .unwrap_or(0);
+    let matches_qid = question_id.is_some_and(|q| !q.is_empty() && reply_id == q);
+    let mut conv_explicit_match = false;
     if let Some(target) = target_conv {
-      if msg_str_field(&msg, &["conversation_id"]).is_some_and(|cid| cid != target) { continue; }
+      match msg_str_field(&msg, &["conversation_id"]) {
+        Some(cid) if cid != target => continue,
+        Some(_) => conv_explicit_match = true,
+        None if !matches_qid => continue,
+        None => {}
+      }
+    }
+    let matches_time = create_time >= started_sec.saturating_sub(2)
+      || (create_time == 0 && conv_explicit_match);
+    if !matches_qid && !matches_time {
+      continue;
     }
     let mut msg_media = Vec::new();
     collect_xiaodou_media_from_value(&msg, &mut msg_media, 0);
+    // markdown 媒体一并合并到回拉路径（纯媒体气泡文本为空
+    // 进不了 bubbles，markdown 图只在这里能捞回）。
+    let txt = extract_text_from_message_obj(&msg);
+    for item in extract_markdown_media(&txt) {
+      if !msg_media.iter().any(|m| m.url == item.url) {
+        msg_media.push(item);
+      }
+    }
     for item in msg_media {
-      if !media.iter().any(|m| m.url == item.url) { media.push(item); }
+      if !media.iter().any(|m| m.url == item.url) {
+        media.push(item);
+      }
     }
   }
   if bubbles.is_empty() && media.is_empty() {
     return None;
   }
-  let joined = bubbles.into_iter().map(|(_, t)| t).collect::<Vec<_>>().join("\n\n");
+  let joined = bubbles
+    .into_iter()
+    .map(|(_, t)| t)
+    .collect::<Vec<_>>()
+    .join("\n\n");
   Some((joined, media))
 }
 
@@ -2654,6 +2990,24 @@ pub async fn send_and_stream_reply(
   // 有没有第二条。连续两轮回拉无增长、且至少等够约 2.5s 才停；
   // 有增长就重置稳定计数继续确认；总上限 12s（空回复 20s 后走 watcher 兜底）。
   {
+    // 媒体创作等待（上游 v0.9.13 适配）：流中见过创作占位
+    // 或短文本提示正在生成、但媒体还没到时，回拉不能停在
+    // 文本稳定——图片等约 24s、视频约 60s，媒体到即停。
+    // 视频判定只认探测位，不靠正文出现「视频」二字（讨论
+    // 视频的普通回复不该被拖等 60s）。
+    let text_hints_media = collected_media.is_empty()
+      && final_text.chars().count() <= 160
+      && (final_text.contains("正在生成")
+        || final_text.contains("绘制中")
+        || final_text.contains("生成中"));
+    let needs_media_poll = collected_media.is_empty()
+      && stream_error.is_none()
+      && (acc.saw_media_creation || text_hints_media);
+    let media_wait_cap = if acc.saw_video_creation {
+      Duration::from_secs(60)
+    } else {
+      Duration::from_secs(24)
+    };
     let pull_started = Instant::now();
     let mut stable_rounds: u32 = 0;
     loop {
@@ -2691,6 +3045,9 @@ pub async fn send_and_stream_reply(
         ProtocolOutcome::NeedsAuth(_) => break,
         _ => {}
       }
+      if needs_media_poll && !collected_media.is_empty() {
+        break;
+      }
       if grew {
         stable_rounds = 0;
       } else {
@@ -2700,12 +3057,17 @@ pub async fn send_and_stream_reply(
       // 异常断流（没收到终帧）时回复可能还在生成：回拉到的
       // 只是生成中途的截断版，两轮稳定就定稿会把尾部丢掉，
       // 故确认窗口拉长；干净结束保持原节奏不拖慢。
-      let cap = if final_text.is_empty() {
+      let base_cap = if final_text.is_empty() {
         Duration::from_secs(20)
       } else if stream_clean_finish {
         Duration::from_secs(12)
       } else {
         Duration::from_secs(45)
+      };
+      let cap = if needs_media_poll && collected_media.is_empty() {
+        base_cap.max(media_wait_cap)
+      } else {
+        base_cap
       };
       if elapsed >= cap {
         break;
@@ -2718,6 +3080,7 @@ pub async fn send_and_stream_reply(
       if stable_rounds >= need_stable
         && elapsed >= need_elapsed
         && !final_text.is_empty()
+        && !(needs_media_poll && collected_media.is_empty())
       {
         break;
       }
@@ -4563,6 +4926,172 @@ mod tests {
     assert!(acc.push_event("STREAM_ERROR", &err.to_string()));
     assert_eq!(acc.combined_text(), "截");
     assert!(acc.finished);
+  }
+
+  #[test]
+  fn decode_possible_base64_http_url_variants() {
+    let url = "https://v3.bytevod.com/abc?token=>>>???";
+    // 标准 base64（含 +/ 与 padding）
+    let std_b64 = base64::engine::general_purpose::STANDARD.encode(url);
+    assert_eq!(
+      decode_possible_base64_http_url(&std_b64).as_deref(),
+      Some(url)
+    );
+    // urlsafe 无 padding
+    let urlsafe = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(url);
+    assert!(urlsafe.contains('-') || urlsafe.contains('_'));
+    assert_eq!(
+      decode_possible_base64_http_url(&urlsafe).as_deref(),
+      Some(url)
+    );
+    // 标准编码去掉 padding
+    let no_pad = std_b64.trim_end_matches('=');
+    assert_eq!(
+      decode_possible_base64_http_url(no_pad).as_deref(),
+      Some(url)
+    );
+    // 明文 URL 原样返回
+    assert_eq!(
+      decode_possible_base64_http_url(url).as_deref(),
+      Some(url)
+    );
+    // 非 URL 的 base64 / 普通字符串不误认
+    let not_url = base64::engine::general_purpose::STANDARD.encode("hello world not a url");
+    assert_eq!(decode_possible_base64_http_url(&not_url), None);
+    assert_eq!(decode_possible_base64_http_url("just_some_text_value"), None);
+    assert_eq!(decode_possible_base64_http_url(""), None);
+    assert_eq!(decode_possible_base64_http_url("short"), None);
+  }
+
+  #[test]
+  fn collect_media_from_play_addr_and_ori_containers() {
+    // play_addr.url_list（base64 项）+ backup 变体只取首个，
+    // 拿到视频后 cover/poster/first_frame 不进列表。
+    let video_url = "https://v3.bytevod.com/movie/abc";
+    let encoded = base64::engine::general_purpose::STANDARD.encode(video_url);
+    let val = json!({
+      "content_block": [{
+        "block_type": 2075,
+        "content": {
+          "video_block": {
+            "play_addr": { "url_list": [encoded, "https://v3.bytevod.com/movie/backup"] },
+            "backup_url_1": "https://v3.bytevod.com/movie/backup1",
+            "cover": { "url": "https://p3.byteimg.com/cover.jpg" },
+            "poster": "https://p3.byteimg.com/poster.jpg",
+            "first_frame": { "url": "https://p3.byteimg.com/first.jpg" },
+            "video_preview": { "url": "https://v3.bytevod.com/preview" }
+          }
+        }
+      }]
+    });
+    let mut out = Vec::new();
+    collect_xiaodou_media_from_value(&val, &mut out, 0);
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0].kind, "video");
+    assert_eq!(out[0].url, video_url);
+
+    // video_ori_raw 子容器 + main_play_url base64 直达键
+    let val = json!({ "video_ori_raw": { "main_url": "https://v.douyinvod.com/ori" } });
+    let mut out = Vec::new();
+    collect_xiaodou_media_from_value(&val, &mut out, 0);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].url, "https://v.douyinvod.com/ori");
+    assert_eq!(out[0].kind, "video");
+
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+      .encode("https://v3.bytevod.com/main-play");
+    let val = json!({
+      "main_play_url": encoded,
+      "backup_play_url": "https://v3.bytevod.com/backup-play"
+    });
+    let mut out = Vec::new();
+    collect_xiaodou_media_from_value(&val, &mut out, 0);
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0].url, "https://v3.bytevod.com/main-play");
+
+    // image_ori_raw 容器（url_list）与 ori_url 键
+    let val = json!({
+      "image_ori_raw": { "url_list": ["https://p3.byteimg.com/ori.png", "https://p3.byteimg.com/ori2.png"] },
+      "image_preview": { "url": "https://p3.byteimg.com/thumb.png" }
+    });
+    let mut out = Vec::new();
+    collect_xiaodou_media_from_value(&val, &mut out, 0);
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0].kind, "image");
+    assert_eq!(out[0].url, "https://p3.byteimg.com/ori.png");
+
+    let val = json!({ "ori_url": "https://p3.byteimg.com/a.image", "large_url": "https://p3.byteimg.com/b.png" });
+    let mut out = Vec::new();
+    collect_xiaodou_media_from_value(&val, &mut out, 0);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].url, "https://p3.byteimg.com/a.image");
+
+    // 通用 url_list 首项回退 + /icon 过滤
+    let val = json!({ "url_list": ["https://p3.byteimg.com/gen.png"], "file_name": "gen.png" });
+    let mut out = Vec::new();
+    collect_xiaodou_media_from_value(&val, &mut out, 0);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].url, "https://p3.byteimg.com/gen.png");
+    let val = json!({ "url": "https://p3.byteimg.com/icon/logo.png", "file_name": "logo.png" });
+    let mut out = Vec::new();
+    collect_xiaodou_media_from_value(&val, &mut out, 0);
+    assert!(out.is_empty(), "{out:?}");
+  }
+
+  #[test]
+  fn creation_placeholder_sets_flags_user_echo_does_not() {
+    // 助手侧生视频占位帧：无文本无媒体（no-payload）也要置位。
+    let mut acc = XiaodouSseAccumulator::new();
+    let frame = json!({
+      "message": { "user_type": 2, "content_block": [
+        { "block_type": 2075, "content": { "video_block": { "video_model": {} } } }
+      ]}
+    });
+    acc.push_event("STREAM_MSG_NOTIFY", &frame.to_string());
+    assert!(acc.saw_media_creation);
+    assert!(acc.saw_video_creation);
+
+    // 助手侧生图占位（creation_block 键）：只置媒体位。
+    let mut acc = XiaodouSseAccumulator::new();
+    let frame = json!({
+      "patch_op": [{ "patch_value": { "content_block": [
+        { "block_type": 2010, "content": { "creation_block": {} } }
+      ]}}]
+    });
+    acc.push_event("STREAM_MSG_NOTIFY", &frame.to_string());
+    assert!(acc.saw_media_creation);
+    assert!(!acc.saw_video_creation);
+
+    // 用户上传图回声（user_type=1 带 image_block）：不置位。
+    let mut acc = XiaodouSseAccumulator::new();
+    let echo = json!({
+      "message": { "user_type": 1, "content_block": [
+        { "block_type": 2010, "content": { "image_block": { "image_ori": { "url": "https://p3.byteimg.com/user.png" } } } }
+      ]}
+    });
+    acc.push_event("STREAM_MSG_NOTIFY", &echo.to_string());
+    assert!(!acc.saw_media_creation);
+    assert!(!acc.saw_video_creation);
+    assert!(acc.media.is_empty());
+  }
+
+  #[test]
+  fn recent_media_filtered_by_qid_and_time_window() {
+    // 上一轮旧图（时间窗外、qid 不符）不串入；本轮图与
+    // markdown 图合并进回拉结果。
+    let msgs = vec![
+      json!({ "user_type": 2, "reply_id": "old-q", "create_time": 50,
+        "content_block": [{ "content": { "image_block": { "ori_url": "https://p3.byteimg.com/old.png" } } }] }),
+      json!({ "user_type": 2, "reply_id": "q1", "create_time": 110,
+        "content": "{\"text\":\"图好了 ![图](https://p3.byteimg.com/md.png)\"}",
+        "content_block": [{ "content": { "image_block": { "ori_url": "https://p3.byteimg.com/new.png" } } }] }),
+    ];
+    let (txt, media) = find_assistant_replies_in_recent(&msgs, Some("q1"), 100, None).unwrap();
+    assert!(txt.contains("图好了"));
+    let urls: Vec<&str> = media.iter().map(|m| m.url.as_str()).collect();
+    assert!(urls.contains(&"https://p3.byteimg.com/new.png"), "{urls:?}");
+    assert!(urls.contains(&"https://p3.byteimg.com/md.png"), "{urls:?}");
+    assert!(!urls.contains(&"https://p3.byteimg.com/old.png"), "{urls:?}");
   }
 
   #[test]

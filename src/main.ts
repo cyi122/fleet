@@ -370,6 +370,11 @@ type ModalMode =
       saving?: boolean;
     }
   | {
+      kind: "group-files";
+      groupId: string;
+      filter: "all" | "video" | "image" | "file";
+    }
+  | {
       kind: "group-knowledge";
       group: GroupChatRecord;
       tab: "context" | "skills" | "roles" | "adapters";
@@ -1140,7 +1145,8 @@ function renderMessageMediaHtml(
     localPath?: string | null;
     textPreview?: string | null;
     sizeBytes?: number | null;
-  }>
+  }>,
+  ctx?: { groupId?: string | null }
 ): string {
   if (!mediaItems || mediaItems.length === 0) return "";
   const cards = mediaItems
@@ -1151,6 +1157,14 @@ function renderMessageMediaHtml(
       const safeCache = m.localPath ? escapeHtml(m.localPath) : "";
       const safeMime = m.mimeType ? escapeHtml(m.mimeType) : "";
       const safePreview = m.textPreview ? escapeHtml(m.textPreview) : "";
+      const rawAbs = m.textPreview?.startsWith("本地大文件路径：")
+        ? m.textPreview.slice("本地大文件路径：".length).trim()
+        : "";
+      const canForwardToGroup = Boolean(ctx?.groupId && (m.localPath || rawAbs));
+      const forwardBtnHtml = (cls: string) =>
+        canForwardToGroup
+          ? `<button class="${cls}" type="button" data-media-attach-group="${escapeHtml(ctx!.groupId!)}" data-media-attach-cache="${safeCache}" data-media-attach-abs="${escapeHtml(rawAbs)}" data-media-attach-name="${safeName}" data-media-attach-mime="${safeMime}" data-media-attach-size="${m.sizeBytes ?? 0}">${tHtml("转发")}</button>`
+          : "";
       const sizeStr = formatFileBytes(m.sizeBytes);
       const readyBlob = m.localPath ? mediaObjectUrlCache.get(m.localPath) ?? "" : "";
       const imgSrc = readyBlob || m.url;
@@ -1178,8 +1192,8 @@ function renderMessageMediaHtml(
               title="${escapeHtml(m.name || t("点击查看大图"))}"
             >${imgTag}</button>
             ${
-              m.localPath
-                ? `<div class="group-media-doc-ops"><button class="mini-link-btn" data-media-save-cache="${safeCache}" data-media-save-name="${safeName}" type="button">${tHtml("保存")}</button></div>`
+              m.localPath || forwardBtnHtml("mini-link-btn")
+                ? `<div class="group-media-doc-ops">${m.localPath ? `<button class="mini-link-btn" data-media-save-cache="${safeCache}" data-media-save-name="${safeName}" type="button">${tHtml("保存")}</button>` : ""}${forwardBtnHtml("mini-link-btn")}</div>`
                 : ""
             }
           </div>
@@ -1195,6 +1209,7 @@ function renderMessageMediaHtml(
             <video class="group-media-video" ${srcAttr} controls preload="metadata"></video>
             <div class="group-media-doc-ops">
               ${m.localPath ? `<button class="mini-btn" data-media-save-cache="${safeCache}" data-media-save-name="${safeName}" type="button">${tHtml("保存到下载")}</button>` : ""}
+              ${forwardBtnHtml("mini-btn")}
               ${!m.localPath && isSafeExternalHttpUrl(m.url) ? `<a class="mini-btn" href="${safeUrl}" target="_blank" rel="noopener noreferrer">${tHtml("打开链接")}</a>` : ""}
             </div>
           </div>
@@ -1209,6 +1224,7 @@ function renderMessageMediaHtml(
           <div class="group-media-audio-wrap">
             <audio class="group-media-audio" ${srcAttr} controls preload="metadata"></audio>
             ${m.localPath ? `<button class="mini-btn" data-media-save-cache="${safeCache}" data-media-save-name="${safeName}" type="button">${tHtml("保存")}</button>` : ""}
+            ${forwardBtnHtml("mini-btn")}
           </div>
         `;
       }
@@ -1240,6 +1256,7 @@ function renderMessageMediaHtml(
                 ? `<button class="mini-btn" type="button" data-media-save-cache="${safeCache}" data-media-save-name="${safeName}">${tHtml("保存")}</button>`
                 : ""
             }
+            ${forwardBtnHtml("mini-btn")}
             ${
               !m.localPath && isSafeExternalHttpUrl(m.url)
                 ? `<a class="mini-btn" href="${safeUrl}" target="_blank" rel="noopener noreferrer">${tHtml("打开")}</a>`
@@ -1251,6 +1268,93 @@ function renderMessageMediaHtml(
     })
     .join("");
   return `<div class="group-msg-media">${cards}</div>`;
+}
+
+type GroupSharedFileItem = {
+  cacheFile: string;
+  absPath: string;
+  name: string;
+  kind: string;
+  mimeType: string;
+  sizeBytes: number;
+  senderName: string;
+  createdAtMs: number;
+  url: string;
+};
+
+function collectGroupSharedFiles(
+  group: GroupChatRecord,
+  state: ManagerSnapshot
+): GroupSharedFileItem[] {
+  const seen = new Set<string>();
+  const out: GroupSharedFileItem[] = [];
+  for (let i = group.messages.length - 1; i >= 0; i -= 1) {
+    const msg = group.messages[i];
+    const media = msg.media ?? [];
+    if (media.length === 0) continue;
+    const senderName =
+      msg.role === "user" ? t("我") : resolveGroupMessageSenderName(state, msg);
+    for (const m of media) {
+      const cacheFile = (m.localPath ?? "").trim();
+      const absPath = m.textPreview?.startsWith("本地大文件路径：")
+        ? m.textPreview.slice("本地大文件路径：".length).trim()
+        : "";
+      if (!cacheFile && !absPath) continue;
+      const dedupKey = cacheFile ? `c:${cacheFile}` : `a:${absPath}`;
+      if (seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
+      out.push({
+        cacheFile,
+        absPath,
+        name: m.name?.trim() || cacheFile || t("附件"),
+        kind: (m.kind || "file").toLowerCase(),
+        mimeType: m.mimeType?.trim() || "application/octet-stream",
+        sizeBytes: m.sizeBytes ?? 0,
+        senderName,
+        createdAtMs: msg.createdAtMs || 0,
+        url: m.url || "",
+      });
+    }
+  }
+  return out;
+}
+
+function attachMediaToGroupComposer(
+  groupId: string,
+  item: {
+    cacheFile?: string;
+    absPath?: string;
+    name: string;
+    mimeType?: string;
+    sizeBytes?: number;
+  }
+): void {
+  const localPath = item.cacheFile
+    ? `cache:${item.cacheFile}`
+    : (item.absPath ?? "").trim();
+  if (!localPath) return;
+  const arr = groupAttachedFiles[groupId] ?? [];
+  if (arr.some((f) => f.localPath === localPath)) {
+    showInlineNotice(t("该附件已在输入框中"));
+    return;
+  }
+  if (arr.length >= 6) {
+    showInlineNotice(t("附件数量已达上限（6 个）"));
+    return;
+  }
+  arr.push({
+    name: item.name || t("附件"),
+    mimeType: item.mimeType || "application/octet-stream",
+    size: item.sizeBytes ?? 0,
+    isBinary: true,
+    dataBase64: "",
+    localPath,
+  });
+  groupAttachedFiles[groupId] = arr;
+  showInlineNotice(t("已附到输入框：{0}", item.name || t("附件")));
+  // iOS 键盘铁律：绝不程序化 focus 输入框，用户亲手点才弹键盘
+  // （上游此处 focus()，本地去掉）。
+  rerenderPreservingScroll();
 }
 
 let directTopicsOpen = false;
@@ -8754,6 +8858,72 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       </div>
     `;
   }
+  if (modal.kind === "group-files") {
+    const fModal = modal;
+    const targetGroup = state.groupChats.find((g) => g.id === fModal.groupId);
+    const allFiles = targetGroup ? collectGroupSharedFiles(targetGroup, state) : [];
+    const filtered = allFiles.filter((it) => {
+      if (fModal.filter === "all") return true;
+      if (fModal.filter === "video") return it.kind === "video";
+      if (fModal.filter === "image") return it.kind === "image";
+      return it.kind !== "video" && it.kind !== "image";
+    });
+    const filterChip = (key: "all" | "video" | "image" | "file", label: string, count: number) =>
+      `<button class="group-target-chip ${fModal.filter === key ? "active" : ""}" data-group-files-filter="${key}" type="button">${escapeHtml(label)} (${count})</button>`;
+    const videoCount = allFiles.filter((it) => it.kind === "video").length;
+    const imageCount = allFiles.filter((it) => it.kind === "image").length;
+    const otherCount = allFiles.length - videoCount - imageCount;
+    const rowsHtml =
+      filtered.length === 0
+        ? `<div class="group-files-empty">${tHtml("当前群聊暂无已缓存的图片、视频或文件")}</div>`
+        : filtered
+            .map((it, idx) => {
+              const kindBadge =
+                it.kind === "video"
+                  ? t("视频")
+                  : it.kind === "image"
+                    ? t("图片")
+                    : it.kind === "audio"
+                      ? t("音频")
+                      : t("文件");
+              const sizeStr = formatFileBytes(it.sizeBytes);
+              const timeStr = it.createdAtMs
+                ? new Date(it.createdAtMs).toLocaleString()
+                : "";
+              const subParts = [it.senderName, sizeStr, timeStr].filter(Boolean).join(" · ");
+              return `
+                <div class="group-files-row">
+                  <span class="group-media-ext-badge">${escapeHtml(kindBadge)}</span>
+                  <div class="group-files-meta">
+                    <div class="group-files-name" title="${escapeHtml(it.name)}">${escapeHtml(it.name)}</div>
+                    <div class="group-files-sub">${escapeHtml(subParts)}</div>
+                  </div>
+                  <div class="group-files-ops">
+                    <button class="mini-btn primary-text" type="button" data-group-file-attach-idx="${idx}">${tHtml("附到输入框")}</button>
+                    ${it.cacheFile ? `<button class="mini-btn" type="button" data-media-save-cache="${escapeHtml(it.cacheFile)}" data-media-save-name="${escapeHtml(it.name)}">${tHtml("保存")}</button>` : ""}
+                  </div>
+                </div>
+              `;
+            })
+            .join("");
+    return `
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+        <div class="modal-card group-files-modal">
+          <div class="modal-title" id="modal-title">${tHtml("群共享文件")}</div>
+          <div class="group-files-filters">
+            ${filterChip("all", t("全部"), allFiles.length)}
+            ${filterChip("video", t("视频"), videoCount)}
+            ${filterChip("image", t("图片"), imageCount)}
+            ${filterChip("file", t("文件"), otherCount)}
+          </div>
+          <div class="group-files-list">${rowsHtml}</div>
+          <div class="modal-footer">
+            <button id="modal-cancel-btn" class="btn" type="button">${tHtml("关闭")}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
   if (modal.kind === "group-knowledge") {
     const kModal = modal;
     const saving = Boolean(kModal.saving);
@@ -13498,23 +13668,27 @@ function renderGroupMessagesHtml(
               const quotedRefMsg = msg.replyToId
                 ? activeGroup.messages.find((m) => m.id === msg.replyToId)
                 : undefined;
-              const quotedRefHtml = quotedRefMsg?.content.trim()
-                ? (() => {
-                    const qSender =
-                      quotedRefMsg.role === "user"
-                        ? t("我")
-                        : resolveGroupMessageSenderName(state, quotedRefMsg);
-                    const qSnippet = stripBubbleMarkers(quotedRefMsg.content).replace(/\s+/g, " ").trim().slice(0, 120);
-                    return `<div class="group-msg-quote-ref"><span class="group-msg-quote-sender">${escapeHtml(qSender)}：</span>${escapeHtml(qSnippet)}</div>`;
-                  })()
-                : "";
-              const userMediaHtml = renderMessageMediaHtml(msg.media ?? []);
+              const quotedRefHtml =
+                quotedRefMsg && (quotedRefMsg.content.trim() || (quotedRefMsg.media?.length ?? 0) > 0)
+                  ? (() => {
+                      const qSender =
+                        quotedRefMsg.role === "user"
+                          ? t("我")
+                          : resolveGroupMessageSenderName(state, quotedRefMsg);
+                      const qSnippet = quotedRefMsg.content.trim()
+                        ? stripBubbleMarkers(quotedRefMsg.content).replace(/\s+/g, " ").trim().slice(0, 120)
+                        : `[${t("媒体")}: ${(quotedRefMsg.media ?? []).map((m) => m.name || m.kind).slice(0, 2).join(", ")}]`;
+                      return `<div class="group-msg-quote-ref"><span class="group-msg-quote-sender">${escapeHtml(qSender)}：</span>${escapeHtml(qSnippet)}</div>`;
+                    })()
+                  : "";
+              const userMediaHtml = renderMessageMediaHtml(msg.media ?? [], { groupId: activeGroup.id });
               const userTextHtml = msg.content.trim()
                 ? `<div class="group-msg-text md-rendered">${renderMessageTextWithMentions(msg.content, memberAliases)}</div>`
                 : !userMediaHtml
                   ? `<div class="group-msg-text md-rendered"></div>`
                   : "";
-              const quoteUserBtnHtml = msg.content.trim()
+              const quoteUserBtnHtml =
+                msg.content.trim() || (msg.media?.length ?? 0) > 0
                 ? `<button class="group-pin-icon-btn" data-quote-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("引用回复")}" aria-label="${tHtml("引用回复")}" type="button">${ICON_QUOTE}</button>`
                 : "";
               return `
@@ -13591,7 +13765,7 @@ function renderGroupMessagesHtml(
               : "";
 
             const mediaItems = msg.media ?? [];
-            const mediaHtml = renderMessageMediaHtml(mediaItems);
+            const mediaHtml = renderMessageMediaHtml(mediaItems, { groupId: activeGroup.id });
 
             const hasNoteActions = (msg.noteActions?.length ?? 0) > 0;
             const displayGroupContent = hasNoteActions
@@ -13677,12 +13851,13 @@ function renderGroupMessagesHtml(
             const pinBtnHtml = msg.content.trim()
               ? `<button class="group-pin-icon-btn" data-pin-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("沉淀到共享上下文")}" aria-label="${tHtml("沉淀到共享上下文")}" type="button">${ICON_PIN}</button>`
               : "";
-            const quoteBtnHtml = msg.content.trim()
-              ? `<button class="group-pin-icon-btn" data-quote-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("引用回复")}" aria-label="${tHtml("引用回复")}" type="button">${ICON_QUOTE}</button>`
-              : "";
+            const quoteBtnHtml =
+              msg.content.trim() || mediaItems.length > 0
+                ? `<button class="group-pin-icon-btn" data-quote-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("引用回复")}" aria-label="${tHtml("引用回复")}" type="button">${ICON_QUOTE}</button>`
+                : "";
             const copyBtnHtml = msg.content.trim()
               ? `${quoteBtnHtml}<button class="group-pin-icon-btn" data-copy-group-msg-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("复制消息")}" aria-label="${tHtml("复制消息")}" type="button">${ICON_COPY}</button><button class="group-pin-icon-btn" data-save-note-group-id="${escapeHtml(msg.id)}" data-tooltip="${tHtml("存到笔记本")}" aria-label="${tHtml("存到笔记本")}" type="button">${ICON_NOTEBOOK_SM}</button>`
-              : "";
+              : quoteBtnHtml;
             const pinHoverAction =
               syncBtnHtml || pinBtnHtml || copyBtnHtml
                 ? `<div class="group-save-ctx-wrap ${isSyncing ? "is-active" : ""}">${copyBtnHtml}${syncBtnHtml}${pinBtnHtml}${msg.content.trim() ? `<span class="msg-char-count">${escapeHtml(charCountLabel(msg.content))}</span>` : ""}</div>`
@@ -13803,7 +13978,9 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
   const draftVal = groupDrafts[activeGroup.id] ?? "";
   const activeQuoteId = groupReplyToMsgId[activeGroup.id] ?? null;
   const activeQuoteMsg = activeQuoteId
-    ? activeGroup.messages.find((m) => m.id === activeQuoteId && Boolean(m.content.trim()))
+    ? activeGroup.messages.find(
+        (m) => m.id === activeQuoteId && (Boolean(m.content.trim()) || (m.media?.length ?? 0) > 0)
+      )
     : undefined;
   if (activeQuoteId && !activeQuoteMsg) {
     groupReplyToMsgId[activeGroup.id] = null;
@@ -13905,6 +14082,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
   const knowledgeCount =
     (activeGroup.sharedContext?.trim() ? 1 : 0) +
     (activeGroup.sharedSkills ?? []).filter((s) => s.enabled).length;
+  const sharedFilesCount = collectGroupSharedFiles(activeGroup, state).length;
   const canPinRound = Boolean(getLatestRoundCompletedReplies(state, activeGroup));
 
   const groupQ = groupSearchQuery.trim().toLowerCase();
@@ -13998,6 +14176,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
       </div>
       <div class="group-header-actions wx-group-hdr-ops">
         <button id="group-search-toggle-btn" class="wx-hdr-btn icon-only ${groupSearchOpen ? "active" : ""}" type="button" title="${tHtml("搜索群聊消息")}">${ICON_SEARCH}</button>
+        <button id="group-files-btn" class="wx-hdr-btn ${sharedFilesCount > 0 ? "active" : ""}" type="button" title="${tHtml("查看并转发本群已缓存的图片、视频与文件")}">${tHtml("群文件{0}", sharedFilesCount > 0 ? ` (${sharedFilesCount})` : "")}</button>
         <button id="group-knowledge-btn" class="wx-hdr-btn ${knowledgeCount > 0 ? "active" : ""}" type="button" title="${tHtml("共享上下文与技能")}">${tHtml("知识库{0}", knowledgeCount > 0 ? ` (${knowledgeCount})` : "")}</button>
       </div>
     </div>
@@ -14133,6 +14312,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                 : `
                   <button id="group-new-topic-btn" class="btn" type="button">${tHtml("新话题")}</button>
                   ${canPinRound ? `<button id="group-pin-round-btn" class="btn knowledge-btn" type="button">${ICON_PIN}<span>${tHtml("沉淀结论")}</span></button>` : ""}
+                  <button id="group-files-btn" class="btn knowledge-btn" type="button">${tHtml("群文件{0}", sharedFilesCount > 0 ? `<span class="count-badge">${sharedFilesCount}</span>` : "")}</button>
                   <button id="group-knowledge-btn" class="btn knowledge-btn" type="button">${tHtml("知识库{0}", knowledgeCount > 0 ? `<span class="count-badge">${knowledgeCount}</span>` : "")}</button>
                   <button id="group-edit-members-btn" class="btn" type="button">${tHtml("编辑成员")}</button>
                   <button id="group-export-md-btn" class="btn" type="button" ${activeGroup.messages.length === 0 ? "disabled" : ""}>${tHtml("导出")}</button>
@@ -14309,7 +14489,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
               ${
                 activeQuoteMsg
                   ? `<div class="group-quote-bar">
-                      <span class="group-quote-bar-text">${tHtml("引用")} <strong>${escapeHtml(activeQuoteMsg.role === "user" ? t("我") : resolveGroupMessageSenderName(state, activeQuoteMsg))}</strong>：${escapeHtml(stripBubbleMarkers(activeQuoteMsg.content).replace(/\s+/g, " ").trim().slice(0, 120))}</span>
+                      <span class="group-quote-bar-text">${tHtml("引用")} <strong>${escapeHtml(activeQuoteMsg.role === "user" ? t("我") : resolveGroupMessageSenderName(state, activeQuoteMsg))}</strong>：${escapeHtml(activeQuoteMsg.content.trim() ? stripBubbleMarkers(activeQuoteMsg.content).replace(/\s+/g, " ").trim().slice(0, 120) : `[${t("媒体")}: ${(activeQuoteMsg.media ?? []).map((m) => m.name || m.kind).slice(0, 2).join(", ")}]`)}</span>
                       <button id="group-quote-clear-btn" class="group-quote-clear" type="button" title="${tHtml("取消引用")}" aria-label="${tHtml("取消引用")}">×</button>
                     </div>`
                   : ""
@@ -14680,11 +14860,33 @@ function bindGroupMsgViewControls(scopeRoot: ParentNode): void {
     });
 }
 
+// 转发按钮防双绑：全量 render（bindEvents）与消息区局部更新
+// （bindGroupMessageRegionEvents）都可能扫到同一节点，双绑会
+// 第二次触发「已在输入框中」误报。dataset 标记只绑一次。
+function bindMediaAttachGroupButtons(scopeRoot: ParentNode): void {
+  scopeRoot.querySelectorAll<HTMLButtonElement>("[data-media-attach-group]").forEach((btn) => {
+    if (btn.dataset.mediaAttachBound === "1") return;
+    btn.dataset.mediaAttachBound = "1";
+    btn.addEventListener("click", () => {
+      const gid = btn.dataset.mediaAttachGroup;
+      if (!gid) return;
+      attachMediaToGroupComposer(gid, {
+        cacheFile: btn.dataset.mediaAttachCache || undefined,
+        absPath: btn.dataset.mediaAttachAbs || undefined,
+        name: btn.dataset.mediaAttachName || t("附件"),
+        mimeType: btn.dataset.mediaAttachMime || "application/octet-stream",
+        sizeBytes: Number(btn.dataset.mediaAttachSize || "0") || 0,
+      });
+    });
+  });
+}
+
 function bindGroupMessageRegionEvents(
   state: ManagerSnapshot,
   scopeRoot: ParentNode
 ): void {
   bindGroupMsgViewControls(scopeRoot);
+  bindMediaAttachGroupButtons(scopeRoot);
   scopeRoot.querySelectorAll<HTMLElement>("[data-open-ext-agent-id]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       if (modal.kind !== "none") return;
@@ -16227,6 +16429,20 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       await callCommand("select_group_chat", { groupId: gid });
     });
   });
+
+  const groupFilesBtn = document.querySelector<HTMLButtonElement>("#group-files-btn");
+  if (groupFilesBtn && groupFilesBtn.dataset.groupFilesBound !== "1") {
+    groupFilesBtn.dataset.groupFilesBound = "1";
+    groupFilesBtn.addEventListener("click", async () => {
+      const activeGroup = state.activeGroupId
+        ? state.groupChats.find((g) => g.id === state.activeGroupId)
+        : undefined;
+      if (activeGroup) {
+        await setModal({ kind: "group-files", groupId: activeGroup.id, filter: "all" });
+      }
+    });
+  }
+  bindMediaAttachGroupButtons(document);
 
   document.querySelector("#group-knowledge-btn")?.addEventListener("click", async () => {
     const activeGroup = state.activeGroupId
@@ -21529,6 +21745,41 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     kModal.error = undefined;
     return true;
   };
+
+  document.querySelectorAll<HTMLButtonElement>("[data-group-files-filter]").forEach((btn) => {
+    if (btn.dataset.groupFilesBound === "1") return;
+    btn.dataset.groupFilesBound = "1";
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "group-files") return;
+      const next = btn.dataset.groupFilesFilter as "all" | "video" | "image" | "file" | undefined;
+      if (!next) return;
+      modal.filter = next;
+      render();
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-group-file-attach-idx]").forEach((btn) => {
+    if (btn.dataset.groupFilesBound === "1") return;
+    btn.dataset.groupFilesBound = "1";
+    btn.addEventListener("click", async () => {
+      if (modal.kind !== "group-files") return;
+      const gid = modal.groupId;
+      const targetGroup = state.groupChats.find((g) => g.id === gid);
+      if (!targetGroup) return;
+      const allFiles = collectGroupSharedFiles(targetGroup, state);
+      const filtered = allFiles.filter((it) => {
+        if (modal.kind !== "group-files" || modal.filter === "all") return true;
+        if (modal.filter === "video") return it.kind === "video";
+        if (modal.filter === "image") return it.kind === "image";
+        return it.kind !== "video" && it.kind !== "image";
+      });
+      const idx = Number(btn.dataset.groupFileAttachIdx ?? "-1");
+      const picked = filtered[idx];
+      if (!picked) return;
+      await setModal({ kind: "none" });
+      attachMediaToGroupComposer(gid, picked);
+    });
+  });
 
   document.querySelectorAll<HTMLButtonElement>("[data-knowledge-tab]").forEach((btn) => {
     btn.addEventListener("click", async () => {

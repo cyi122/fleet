@@ -2027,6 +2027,29 @@
   }
 
   #[test]
+  fn detect_media_mime_from_magic_sniffs_common_formats() {
+    let f = SessionManager::detect_media_mime_from_magic;
+    assert_eq!(f(b"\x89PNG\r\n\x1a\nrest"), Some("image/png"));
+    assert_eq!(f(&[0xff, 0xd8, 0xff, 0xe0]), Some("image/jpeg"));
+    assert_eq!(f(b"GIF89a...."), Some("image/gif"));
+    assert_eq!(f(b"RIFF\x00\x00\x00\x00WEBP"), Some("image/webp"));
+    assert_eq!(f(b"\x00\x00\x00\x18ftypheic"), Some("image/heic"));
+    assert_eq!(f(b"\x00\x00\x00\x18ftypavif"), Some("image/avif"));
+    assert_eq!(f(b"\x00\x00\x00\x18ftypisom"), Some("video/mp4"));
+    assert_eq!(f(&[0x1a, 0x45, 0xdf, 0xa3]), Some("video/webm"));
+    assert_eq!(f(b"ID3\x03\x00"), Some("audio/mpeg"));
+    assert_eq!(f(&[0xff, 0xfb, 0x90]), Some("audio/mpeg"));
+    assert_eq!(f(b"RIFF\x00\x00\x00\x00WAVE"), Some("audio/wav"));
+    assert_eq!(f(b"%PDF-1.7"), Some("application/pdf"));
+    assert_eq!(f(b"plain text"), None);
+    assert_eq!(f(b""), None);
+    // 上限：图片 15MB / 视频 80MB（非上游 200MB）/ 其他 50MB。
+    assert_eq!(SessionManager::media_cache_max_bytes("image"), 15 * 1024 * 1024);
+    assert_eq!(SessionManager::media_cache_max_bytes("video"), 80 * 1024 * 1024);
+    assert_eq!(SessionManager::media_cache_max_bytes("file"), 50 * 1024 * 1024);
+  }
+
+  #[test]
   fn media_cookie_origin_guard_and_cache_prune() {
     assert!(SessionManager::should_send_cookie_for_media_url(
       &ProviderId::cue(),
@@ -2449,4 +2472,260 @@
     assert!(p_first_round.contains("问题：\n首轮提问正文"));
 
     let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+  // ---- 群聊媒体互传（上游 v0.9.13 适配移植）----
+
+  fn gm_media(name: &str, local: Option<&str>) -> GroupMediaAttachment {
+    GroupMediaAttachment {
+      kind: "image".to_string(),
+      url: String::new(),
+      mime_type: Some("image/png".to_string()),
+      name: Some(name.to_string()),
+      local_path: local.map(ToString::to_string),
+      text_preview: None,
+      size_bytes: Some(3),
+      sync_blob_sha256: None,
+    }
+  }
+
+  fn gm_msg(id: &str, role: &str, content: &str) -> GroupChatMessage {
+    GroupChatMessage {
+      id: id.to_string(),
+      role: role.to_string(),
+      sender: None,
+      sender_name: String::new(),
+      content: content.to_string(),
+      created_at_ms: 1,
+      status: GroupReplyStatus::Done,
+      targets: Vec::new(),
+      error: None,
+      stage_label: None,
+      hop_depth: 0,
+      auto_routed_channel: None,
+      media: Vec::new(),
+      pending_approval: None,
+      remote_id: None,
+      note_actions: Vec::new(),
+      reply_to_id: None,
+      task: None,
+    }
+  }
+
+  fn gm_group(id: &str, workflow: GroupWorkflowMode, messages: Vec<GroupChatMessage>) -> GroupChatRecord {
+    GroupChatRecord {
+      id: id.to_string(),
+      name: id.to_string(),
+      members: Vec::new(),
+      created_at_ms: 1,
+      shared_context: String::new(),
+      shared_skills: Vec::new(),
+      member_roles: Vec::new(),
+      workflow_mode: workflow,
+      max_relay_hops: 2,
+      commander: None,
+      thread_bindings: Vec::new(),
+      cross_member_context: false,
+      messages,
+    }
+  }
+
+  #[test]
+  fn validate_media_cache_filename_rejects_traversal_and_colon() {
+    for bad in ["../x.png", "a:b.png", "a/b.png", ".hidden", "a\\b.png", "", "..", "a..b.png"] {
+      assert!(
+        SessionManager::validate_media_cache_filename(bad).is_err(),
+        "should reject {bad:?}"
+      );
+    }
+    assert_eq!(
+      SessionManager::validate_media_cache_filename("abc123.png").unwrap(),
+      "abc123.png"
+    );
+  }
+
+  #[test]
+  fn cache_colon_shared_file_hit_and_missing() {
+    let tmp = std::env::temp_dir().join(format!("maam-gm-cache-{}", Uuid::new_v4()));
+    let cache_dir = tmp.join("media_cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    std::fs::write(cache_dir.join("shared.png"), b"png").unwrap();
+    let att = crate::protocol_client::DirectUploadAttachment {
+      name: "shared.png".to_string(),
+      mime_type: "image/png".to_string(),
+      size: 3,
+      data_base64: String::new(),
+      local_path: Some("cache:shared.png".to_string()),
+    };
+    let out = SessionManager::cache_user_upload_attachments(&tmp, &[att]).unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].local_path.as_deref(), Some("shared.png"));
+    assert_eq!(out[0].size_bytes, Some(3));
+    // 共享同一缓存文件不复制：目录里仍只有一个文件。
+    assert_eq!(std::fs::read_dir(&cache_dir).unwrap().count(), 1);
+
+    let missing = crate::protocol_client::DirectUploadAttachment {
+      name: "nope.png".to_string(),
+      mime_type: "image/png".to_string(),
+      size: 3,
+      data_base64: String::new(),
+      local_path: Some("cache:nope.png".to_string()),
+    };
+    let err = SessionManager::cache_user_upload_attachments(&tmp, &[missing]).unwrap_err();
+    assert!(err.contains("不存在"), "{err}");
+
+    let traversal = crate::protocol_client::DirectUploadAttachment {
+      name: "x.png".to_string(),
+      mime_type: "image/png".to_string(),
+      size: 3,
+      data_base64: String::new(),
+      local_path: Some("cache:../x.png".to_string()),
+    };
+    assert!(SessionManager::cache_user_upload_attachments(&tmp, &[traversal]).is_err());
+    let _ = std::fs::remove_dir_all(&tmp);
+  }
+
+  #[test]
+  fn collect_message_chain_media_bfs_dedup_and_cap() {
+    let mut root = gm_msg("root", "user", "hi");
+    root.media = vec![
+      gm_media("a.png", Some("a.png")),
+      gm_media("b.png", Some("b.png")),
+      // 只有 URL、无本地缓存的不可附带，跳过。
+      GroupMediaAttachment { url: "https://x/y.png".to_string(), ..gm_media("url.png", None) },
+    ];
+    let mut follow = gm_msg("follow", "assistant", "");
+    follow.reply_to_id = Some("root".to_string());
+    follow.media = vec![
+      gm_media("b-again.png", Some("b.png")),
+      gm_media("c.png", Some("c.png")),
+      GroupMediaAttachment {
+        text_preview: Some("本地大文件路径：/tmp/big.mp4".to_string()),
+        ..gm_media("big.mp4", None)
+      },
+    ];
+    let mut deep = gm_msg("deep", "assistant", "");
+    deep.reply_to_id = Some("follow".to_string());
+    deep.media = (0..5)
+      .map(|i| gm_media(&format!("d{i}.png"), Some(&format!("d{i}.png"))))
+      .collect();
+    let group = gm_group("g1", GroupWorkflowMode::Parallel, vec![root, follow, deep]);
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    SessionManager::collect_message_chain_media(&group, "root", &mut out, &mut seen);
+    let names: Vec<&str> = out.iter().filter_map(|m| m.name.as_deref()).collect();
+    // BFS：root(a,b) -> follow(c,big，b 去重) -> deep(d0,d1) 后达上限 6。
+    assert_eq!(names, vec!["a.png", "b.png", "c.png", "big.mp4", "d0.png", "d1.png"]);
+  }
+
+  #[test]
+  fn completed_group_reply_text_pure_media_note() {
+    let mut worker = gm_msg("w1", "assistant", "");
+    worker.media = vec![gm_media("pic.png", Some("pic.png"))];
+    let group = gm_group("g2", GroupWorkflowMode::Commander, vec![worker.clone()]);
+    assert_eq!(
+      SessionManager::completed_group_reply_text(&group, &worker).unwrap(),
+      "[已附带产出文件: pic.png (image)]"
+    );
+    let mut follow = gm_msg("w1f", "assistant", "正文结论");
+    follow.reply_to_id = Some("w1".to_string());
+    let group2 = gm_group("g2", GroupWorkflowMode::Commander, vec![worker.clone(), follow]);
+    let text = SessionManager::completed_group_reply_text(&group2, &worker).unwrap();
+    assert!(text.contains("正文结论"), "{text}");
+    assert!(text.contains("[已附带产出文件: pic.png (image)]"), "{text}");
+  }
+
+  #[tokio::test]
+  async fn load_turn_attachments_branches() {
+    let tmp = std::env::temp_dir().join(format!("maam-gm-turn-{}", Uuid::new_v4()));
+    let cache_dir = tmp.join("media_cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    for f in ["u.png", "q.png", "w.png", "s.png", "r.png", "x.png"] {
+      std::fs::write(cache_dir.join(f), b"png").unwrap();
+    }
+    let mgr = SessionManager::new(tmp.clone());
+    let names = |v: Vec<(crate::protocol_client::DirectUploadAttachment, std::path::PathBuf)>| {
+      let mut n: Vec<String> = v.into_iter().map(|(a, _)| a.name).collect();
+      n.sort();
+      n
+    };
+
+    // hop0：用户媒体 + 被引用消息媒体。
+    let mut quoted = gm_msg("quoted", "assistant", "");
+    quoted.media = vec![gm_media("q.png", Some("q.png"))];
+    let mut user = gm_msg("u1", "user", "看这张");
+    user.reply_to_id = Some("quoted".to_string());
+    user.media = vec![gm_media("u.png", Some("u.png"))];
+    let target = gm_msg("t1", "assistant", "");
+    // CommanderSummary hop1：同轮 worker 产出。
+    let mut worker = gm_msg("wk", "assistant", "");
+    worker.hop_depth = 1;
+    worker.media = vec![gm_media("w.png", Some("w.png"))];
+    worker.task = Some(Box::new(GroupReplyTask::new("u2", "p", GroupTaskKind::CommanderWorker)));
+    let mut summary = gm_msg("sm", "assistant", "");
+    summary.hop_depth = 1;
+    summary.task = Some(Box::new(GroupReplyTask::new("u2", "p", GroupTaskKind::CommanderSummary)));
+    // A2aRelay：source_msg_id 来源产出。
+    let mut source = gm_msg("src", "assistant", "上一跳");
+    source.media = vec![gm_media("s.png", Some("s.png"))];
+    let mut relay = gm_msg("rl", "assistant", "");
+    relay.hop_depth = 1;
+    let mut relay_task = GroupReplyTask::new("u3", "p", GroupTaskKind::A2aRelay);
+    relay_task.source_msg_id = Some("src".to_string());
+    relay.task = Some(Box::new(relay_task));
+    let g_a = gm_group(
+      "ga",
+      GroupWorkflowMode::Commander,
+      vec![quoted, user, target, worker, summary, source, relay],
+    );
+    // Review hop0：本轮此前 Done 产出。
+    let user_r = gm_msg("ur", "user", "评审");
+    let mut earlier = gm_msg("er", "assistant", "初稿");
+    earlier.media = vec![gm_media("r.png", Some("r.png"))];
+    earlier.task = Some(Box::new(GroupReplyTask::new("ur", "p", GroupTaskKind::Reply)));
+    let target_r = gm_msg("tr", "assistant", "");
+    let g_r = gm_group("gr", GroupWorkflowMode::Review, vec![user_r, earlier, target_r]);
+    // cross_member 提及：用户点名别名成员，收其最近带媒体 Done 回复。
+    let k_alias = AccountKey { provider_id: ProviderId::muse(), uuid: "gm-alias-uuid".to_string() };
+    let k_target = AccountKey { provider_id: ProviderId::hark(), uuid: "gm-target-uuid".to_string() };
+    let mut peer = gm_msg("peer", "assistant", "图好了");
+    peer.sender = Some(k_alias.clone());
+    peer.media = vec![gm_media("x.png", Some("x.png"))];
+    let user_x = gm_msg("ux", "user", "小画家画的那张再改改");
+    let mut target_x = gm_msg("tx", "assistant", "");
+    target_x.sender = Some(k_target.clone());
+    let mut g_x = gm_group("gx", GroupWorkflowMode::Parallel, vec![peer, user_x, target_x]);
+    g_x.cross_member_context = true;
+    g_x.members = vec![k_alias.clone(), k_target.clone()];
+
+    {
+      let mut locked = mgr.inner.lock().await;
+      locked.store.accounts.push(make_test_account(ProviderId::muse(), "gm-alias-uuid", "小画家"));
+      locked.store.accounts.push(make_test_account(ProviderId::hark(), "gm-target-uuid", "改图手"));
+      locked.store.group_chats.push(g_a);
+      locked.store.group_chats.push(g_r);
+      locked.store.group_chats.push(g_x);
+    }
+
+    assert_eq!(
+      names(mgr.load_turn_attachments_for_msg("ga", "t1", "u1", 0, true).await),
+      vec!["q.png".to_string(), "u.png".to_string()]
+    );
+    assert_eq!(
+      names(mgr.load_turn_attachments_for_msg("ga", "sm", "u2", 1, true).await),
+      vec!["w.png".to_string()]
+    );
+    assert_eq!(
+      names(mgr.load_turn_attachments_for_msg("ga", "rl", "u3", 1, true).await),
+      vec!["s.png".to_string()]
+    );
+    assert_eq!(
+      names(mgr.load_turn_attachments_for_msg("gr", "tr", "ur", 0, true).await),
+      vec!["r.png".to_string()]
+    );
+    assert_eq!(
+      names(mgr.load_turn_attachments_for_msg("gx", "tx", "ux", 0, true).await),
+      vec!["x.png".to_string()]
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
   }

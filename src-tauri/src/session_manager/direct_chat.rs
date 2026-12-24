@@ -2763,7 +2763,7 @@ impl SessionManager {
       let retry_user_id = user_msg.id.clone();
       let retry_user_media = user_msg.media.clone();
       let retry_atts: Vec<crate::protocol_client::DirectUploadAttachment> =
-        Self::load_cached_attachments_from_media(&locked.app_data_dir, &retry_user_media)
+        Self::load_cached_attachments_from_media(&locked.app_data_dir, &retry_user_media, true)
           .into_iter()
           .map(|(att, _)| att)
           .collect();

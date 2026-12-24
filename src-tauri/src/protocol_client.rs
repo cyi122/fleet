@@ -186,6 +186,7 @@ fn has_any_ext(s: &str, exts: &[&str]) -> bool {
 
 const IMAGE_EXTS: &[&str] = &[
   ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".avif", ".heic", ".heif", ".ico",
+  ".image",
 ];
 const VIDEO_EXTS: &[&str] = &[".mp4", ".webm", ".mov", ".m4v", ".mkv", ".avi"];
 const AUDIO_EXTS: &[&str] = &[".mp3", ".wav", ".ogg", ".m4a", ".aac", ".flac", ".opus"];
@@ -263,6 +264,24 @@ pub fn classify_media_kind(url: &str, mime: Option<&str>, name: Option<&str>) ->
     if has_any_ext(cand, ARCHIVE_EXTS) {
       return "file";
     }
+  }
+  // 字节系 CDN（小豆生图/生视频）URL 常无扩展名，靠 mime_type
+  // 查询参数与 CDN 域名特征判定（上游 v0.9.13）。
+  if url_low.contains("mime_type=video")
+    || url_low.contains("/video/tos/")
+    || url_low.contains("bytevod")
+    || url_low.contains("douyinvod")
+    || url_low.contains("vlabvod")
+    || url_low.contains("flow-vod")
+  {
+    return "video";
+  }
+  if url_low.contains("mime_type=image")
+    || url_low.contains("imagex")
+    || url_low.contains("byteimg")
+    || url_low.contains("image_skill")
+  {
+    return "image";
   }
   "file"
 }
@@ -563,10 +582,10 @@ impl reqwest::dns::Resolve for MediaDnsResolver {
   }
 }
 
-pub fn is_provider_first_party_media_url(
-  provider_id: &crate::providers::ProviderId,
-  raw: &str,
-) -> bool {
+/// 媒体 URL 的 host 是否命中给定域名表（精确或子域名）。
+/// 要求 https 公网地址、无端口、无 userinfo——Cookie/Referer
+/// 外发前的统一门。
+fn media_host_matches_domains(raw: &str, domains: &[&str]) -> bool {
   if !is_safe_public_url(raw, true) {
     return false;
   }
@@ -582,6 +601,18 @@ pub fn is_provider_first_party_media_url(
   else {
     return false;
   };
+  domains
+    .iter()
+    .any(|d| host == *d || host.ends_with(&format!(".{d}")))
+}
+
+/// Cookie 可外发的「第一方」域名。小豆只认原 3 个：上游
+/// v0.9.13 扩到的字节系 CDN 域名只加 Referer（见下），
+/// 不随之扩大 Cookie 外发面。
+pub fn is_provider_first_party_media_url(
+  provider_id: &crate::providers::ProviderId,
+  raw: &str,
+) -> bool {
   let domains: &[&str] = match provider_id.as_str() {
     "muse" => &["muse.ai", "hatch.ai"],
     "cue" => &["manus.im", "cue.ai", "cue.im"],
@@ -590,9 +621,33 @@ pub fn is_provider_first_party_media_url(
     "xiaodou" => &["doubao.com", "bytedance.com", "byteimg.com"],
     _ => &[],
   };
-  domains
-    .iter()
-    .any(|d| host == *d || host.ends_with(&format!(".{d}")))
+  media_host_matches_domains(raw, domains)
+}
+
+/// 小豆媒体 Referer：第一方 + 上游 v0.9.13 的字节系 CDN
+/// 共 11 个域名才带 Referer（防盗链），其余 URL 不带；
+/// Cookie 仍只走上面原 3 个第一方域名。
+pub fn xiaodou_media_referer(
+  provider_id: &crate::providers::ProviderId,
+  raw: &str,
+) -> Option<&'static str> {
+  if !provider_id.is_xiaodou() {
+    return None;
+  }
+  const XIAODOU_MEDIA_DOMAINS: &[&str] = &[
+    "doubao.com",
+    "bytedance.com",
+    "byteimg.com",
+    "bytevod.com",
+    "douyinvod.com",
+    "vlabvod.com",
+    "ibytedtos.com",
+    "bytecdn.cn",
+    "snssdk.com",
+    "365yg.com",
+    "oceancloudapi.com",
+  ];
+  media_host_matches_domains(raw, XIAODOU_MEDIA_DOMAINS).then_some("https://www.doubao.com/")
 }
 
 pub async fn fetch_media_response(
@@ -601,11 +656,23 @@ pub async fn fetch_media_response(
   cookie_header: &str,
   media_url: &str,
 ) -> Option<reqwest::Response> {
+  fetch_media_response_with_timeout(proxy_url, provider_id, cookie_header, media_url, 30).await
+}
+
+/// 带总超时（秒，含重定向链）的媒体拉取：视频传 180、
+/// 其他传 45（上游 v0.9.13）；旧签名保留 30s 兼容旧调用点。
+pub async fn fetch_media_response_with_timeout(
+  proxy_url: Option<&url::Url>,
+  provider_id: &crate::providers::ProviderId,
+  cookie_header: &str,
+  media_url: &str,
+  timeout_secs: u64,
+) -> Option<reqwest::Response> {
   let mut url = url::Url::parse(media_url.trim()).ok()?;
   let system_proxy = proxy_url.is_none().then(
     hyper_util::client::proxy::matcher::Matcher::from_system,
   );
-  let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+  let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs.max(1));
   let mut send_cookie = !cookie_header.trim().is_empty();
   for _ in 0..=5 {
     if !is_safe_public_url(url.as_str(), false)
@@ -645,6 +712,9 @@ pub async fn fetch_media_response(
     let client = builder.build().ok()?;
     send_cookie &= is_provider_first_party_media_url(provider_id, url.as_str());
     let mut request = client.get(url.clone());
+    if let Some(referer) = xiaodou_media_referer(provider_id, url.as_str()) {
+      request = request.header(reqwest::header::REFERER, referer);
+    }
     if send_cookie {
       request = request.header(reqwest::header::COOKIE, cookie_header);
     }
@@ -716,6 +786,68 @@ mod tests {
     assert_eq!(list[2].name.as_deref(), Some("report.txt"));
     assert_eq!(list[3].kind, "document");
     assert_eq!(list[3].name.as_deref(), Some("总结.pdf"));
+  }
+
+  #[test]
+  fn classify_media_kind_recognizes_bytedance_cdn_urls() {
+    // 无扩展名的字节系 CDN URL 靠特征判定（小豆生图/生视频）。
+    for url in [
+      "https://v3.bytevod.com/abc?mime_type=video_mp4",
+      "https://cdn.example.com/video/tos/cn/abc",
+      "https://v.douyinvod.com/abc",
+      "https://v.vlabvod.com/abc",
+      "https://flow-vod.example.com/abc",
+      "https://tos.example.com/abc?mime_type=video",
+    ] {
+      assert_eq!(classify_media_kind(url, None, None), "video", "{url}");
+    }
+    for url in [
+      "https://p3.byteimg.com/abc",
+      "https://imagex.example.com/abc",
+      "https://tos.example.com/image_skill/abc",
+      "https://tos.example.com/abc?mime_type=image_png",
+      "https://tos.example.com/abc.image",
+    ] {
+      assert_eq!(classify_media_kind(url, None, None), "image", "{url}");
+    }
+    assert_eq!(
+      classify_media_kind("https://cdn.example.com/abc", None, None),
+      "file"
+    );
+  }
+
+  #[test]
+  fn xiaodou_cdn_domains_get_referer_but_not_cookie() {
+    let xd = crate::providers::ProviderId::xiaodou();
+    // 原第一方：Cookie + Referer 都可。
+    assert!(is_provider_first_party_media_url(
+      &xd,
+      "https://www.doubao.com/media/1"
+    ));
+    assert_eq!(
+      xiaodou_media_referer(&xd, "https://p3.byteimg.com/abc"),
+      Some("https://www.doubao.com/")
+    );
+    // 上游扩的 CDN 域名：只加 Referer，Cookie 不外扩。
+    for url in [
+      "https://v3.bytevod.com/abc",
+      "https://v.douyinvod.com/abc",
+      "https://tos.ibytedtos.com/abc",
+      "https://x.oceancloudapi.com/abc",
+    ] {
+      assert!(!is_provider_first_party_media_url(&xd, url), "{url}");
+      assert_eq!(xiaodou_media_referer(&xd, url), Some("https://www.doubao.com/"), "{url}");
+    }
+    // 仿冒域名与非小豆成员不带 Referer。
+    assert_eq!(xiaodou_media_referer(&xd, "https://evil-bytevod.com/abc"), None);
+    assert_eq!(xiaodou_media_referer(&xd, "https://cdn.example.com/abc"), None);
+    assert_eq!(
+      xiaodou_media_referer(
+        &crate::providers::ProviderId::muse(),
+        "https://v3.bytevod.com/abc"
+      ),
+      None
+    );
   }
 
   #[test]

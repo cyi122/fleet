@@ -1109,6 +1109,10 @@ pub struct GroupReplyTask {
   pub has_dispatch: bool,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub worker_label: Option<(String, String)>,
+  /// A2A 接力来源消息 id（上游 v0.9.13 群媒体互传）：接力成员
+  /// 据此带上来源消息产出的媒体。旧数据无此字段，default 兼容。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub source_msg_id: Option<String>,
 }
 
 impl GroupReplyTask {
@@ -1127,6 +1131,7 @@ impl GroupReplyTask {
       commander_round_limit: None,
       has_dispatch: false,
       worker_label: None,
+      source_msg_id: None,
     }
   }
 }

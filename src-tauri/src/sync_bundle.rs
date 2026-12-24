@@ -262,7 +262,7 @@ pub fn decrypt_sync_bundle(bundle_json: &str, passphrase: &str) -> Result<SyncBu
     .map_err(|_| "同步口令错误或备份文件已损坏".to_string())?;
 
   serde_json::from_slice::<SyncBundlePayload>(&plaintext)
-    .map_err(|_| "同步备份内容解析失败".to_string())
+    .map_err(|e| format!("同步备份内容解析失败: {e}"))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1579,6 +1579,99 @@ struct GithubGistApiResp {
   files: BTreeMap<String, Option<GithubGistFileEntry>>,
 }
 
+async fn sync_http_request_with_redirects(
+  method: &str,
+  raw_url: &str,
+  mut headers: HashMap<String, String>,
+  body: Option<String>,
+  allow_redirect: bool,
+  user_agent: &str,
+  err_label: &str,
+) -> Result<(u16, String), String> {
+  let timeout_secs = if matches!(method, "GET" | "PUT" | "POST") {
+    180
+  } else {
+    30
+  };
+  let client = crate::platform::new_reqwest_client_builder()
+    .user_agent(user_agent)
+    .redirect(reqwest::redirect::Policy::none())
+    .connect_timeout(Duration::from_secs(15))
+    .timeout(Duration::from_secs(timeout_secs))
+    .build()
+    .map_err(|e| format!("初始化{err_label}请求失败: {e}"))?;
+  let http_method =
+    reqwest::Method::from_bytes(method.as_bytes()).map_err(|_| "不支持的 HTTP 方法".to_string())?;
+  let mut current_url =
+    Url::parse(raw_url.trim()).map_err(|_| format!("{err_label}地址格式无效"))?;
+  let can_follow = allow_redirect && matches!(method, "GET" | "HEAD");
+
+  for hop in 0..=5 {
+    let mut req = client.request(http_method.clone(), current_url.clone());
+    for (k, v) in &headers {
+      req = req.header(k.as_str(), v.as_str());
+    }
+    if hop == 0 {
+      if let Some(ref payload) = body {
+        req = req.body(payload.clone());
+      }
+    }
+    let mut resp = req
+      .send()
+      .await
+      .map_err(|e| format!("连接{err_label}服务失败: {e}"))?;
+    let status = resp.status().as_u16();
+    if can_follow && matches!(status, 301 | 302 | 303 | 307 | 308) {
+      let Some(loc) = resp
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+      else {
+        return Ok((status, String::new()));
+      };
+      if hop == 5 {
+        return Err(format!("{err_label}重定向次数过多"));
+      }
+      let next_url = current_url
+        .join(loc.trim())
+        .map_err(|_| format!("{err_label}重定向地址无效"))?;
+      let next_scheme = next_url.scheme().to_ascii_lowercase();
+      if current_url.scheme().eq_ignore_ascii_case("https") && next_scheme == "http" {
+        return Err(format!("{err_label}重定向降级为非 HTTPS 地址，已拒绝"));
+      }
+      let same_origin = current_url.scheme().eq_ignore_ascii_case(next_url.scheme())
+        && current_url
+          .host_str()
+          .is_some_and(|h| next_url.host_str().is_some_and(|nh| h.eq_ignore_ascii_case(nh)))
+        && current_url.port_or_known_default() == next_url.port_or_known_default();
+      if !same_origin {
+        headers.retain(|k, _| !k.eq_ignore_ascii_case("authorization"));
+      }
+      current_url = next_url;
+      continue;
+    }
+
+    let max_bytes = MAX_SYNC_BODY_BYTES + 1024;
+    if resp.content_length().is_some_and(|len| len > max_bytes as u64) {
+      return Err("远端 WebDAV 备份文件体积超出限制".to_string());
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+      .chunk()
+      .await
+      .map_err(|e| format!("读取{err_label}响应失败: {e}"))?
+    {
+      if buf.len().saturating_add(chunk.len()) > max_bytes {
+        return Err("远端 WebDAV 备份文件体积超出限制".to_string());
+      }
+      buf.extend_from_slice(&chunk);
+    }
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    return Ok((status, text));
+  }
+  Err(format!("{err_label}重定向次数过多"))
+}
+
 pub(crate) async fn cloud_http_request(
   app: &tauri::AppHandle,
   method: &str,
@@ -2173,41 +2266,18 @@ async fn webdav_http_request(
   headers: HashMap<String, String>,
   body: Option<String>,
 ) -> Result<(u16, String), String> {
-  #[cfg(desktop)]
-  {
-    let _ = app;
-    let client = crate::platform::new_reqwest_client_builder()
-      .user_agent("MultiAgentAccountManager/0.2")
-      .redirect(reqwest::redirect::Policy::none())
-      .connect_timeout(Duration::from_secs(15))
-      .timeout(Duration::from_secs(60))
-      .build()
-      .map_err(|e| format!("初始化 WebDAV 请求失败: {e}"))?;
-    let http_method = reqwest::Method::from_bytes(method.as_bytes())
-      .map_err(|_| "不支持的 HTTP 方法".to_string())?;
-    let mut req = client.request(http_method, url);
-    for (k, v) in headers {
-      req = req.header(&k, v);
-    }
-    if let Some(payload) = body {
-      req = req.body(payload);
-    }
-    let resp = req
-      .send()
-      .await
-      .map_err(|e| format!("连接 WebDAV 服务失败: {e}"))?;
-    let status = resp.status().as_u16();
-    let text = resp
-      .text()
-      .await
-      .map_err(|e| format!("读取 WebDAV 响应失败: {e}"))?;
-    Ok((status, text))
-  }
-  #[cfg(mobile)]
-  {
-    let resp = crate::platform::mobile::http_request(app, method, url, headers, body).await?;
-    Ok((resp.status, resp.body))
-  }
+  let _ = app;
+  let follow = matches!(method, "GET" | "HEAD");
+  sync_http_request_with_redirects(
+    method,
+    url,
+    headers,
+    body,
+    follow,
+    "MultiAgentAccountManager/0.2",
+    "WebDAV",
+  )
+  .await
 }
 
 pub async fn test_webdav_connection(
@@ -2564,5 +2634,123 @@ mod tests {
     .is_ok());
     assert!(validate_github_gist_raw_url("http://gist.githubusercontent.com/a").is_err());
     assert!(validate_github_gist_raw_url("https://evil.example.com/raw").is_err());
+  }
+
+  fn spawn_redirect_test_server<F>(handler: F) -> String
+  where
+    F: Fn(&str) -> String + Send + 'static,
+  {
+    use std::io::{Read as _, Write as _};
+    std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
+    std::env::set_var("no_proxy", "127.0.0.1,localhost");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind test server");
+    let addr = listener.local_addr().expect("test server addr");
+    std::thread::spawn(move || {
+      for stream in listener.incoming() {
+        let Ok(mut stream) = stream else { break };
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+          match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+              buf.extend_from_slice(&chunk[..n]);
+              if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+              }
+            }
+            Err(_) => break,
+          }
+        }
+        let request = String::from_utf8_lossy(&buf).into_owned();
+        let response = handler(&request);
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+      }
+    });
+    format!("http://{addr}")
+  }
+
+  fn redirect_response(location: &str) -> String {
+    format!(
+      "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )
+  }
+
+  fn echo_auth_response(request: &str) -> String {
+    let has_auth = request.to_ascii_lowercase().contains("\r\nauthorization:");
+    let body = if has_auth { "auth:yes" } else { "auth:no" };
+    format!(
+      "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+      body.len()
+    )
+  }
+
+  fn auth_headers() -> HashMap<String, String> {
+    HashMap::from([(
+      "Authorization".to_string(),
+      "Basic dGVzdDp0ZXN0".to_string(),
+    )])
+  }
+
+  #[tokio::test]
+  async fn sync_redirect_same_origin_keeps_authorization() {
+    let base = spawn_redirect_test_server(|request| {
+      if request.starts_with("GET /start ") {
+        redirect_response("/final")
+      } else {
+        echo_auth_response(request)
+      }
+    });
+    let (status, body) = sync_http_request_with_redirects(
+      "GET",
+      &format!("{base}/start"),
+      auth_headers(),
+      None,
+      true,
+      "MultiAgentAccountManager/0.2",
+      "WebDAV",
+    )
+    .await
+    .expect("same-origin redirect ok");
+    assert_eq!(status, 200);
+    assert_eq!(body, "auth:yes");
+  }
+
+  #[tokio::test]
+  async fn sync_redirect_cross_origin_strips_authorization() {
+    let target = spawn_redirect_test_server(|request| echo_auth_response(request));
+    let target_url = format!("{target}/final");
+    let base = spawn_redirect_test_server(move |_request| redirect_response(&target_url));
+    let (status, body) = sync_http_request_with_redirects(
+      "GET",
+      &format!("{base}/start"),
+      auth_headers(),
+      None,
+      true,
+      "MultiAgentAccountManager/0.2",
+      "WebDAV",
+    )
+    .await
+    .expect("cross-origin redirect ok");
+    assert_eq!(status, 200);
+    assert_eq!(body, "auth:no");
+  }
+
+  #[tokio::test]
+  async fn sync_redirect_too_many_hops_errors() {
+    let base = spawn_redirect_test_server(|_request| redirect_response("/loop"));
+    let err = sync_http_request_with_redirects(
+      "GET",
+      &format!("{base}/loop"),
+      auth_headers(),
+      None,
+      true,
+      "MultiAgentAccountManager/0.2",
+      "WebDAV",
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("重定向次数过多"), "unexpected error: {err}");
   }
 }
